@@ -17,7 +17,34 @@ use nexus_io::mesh::resources::{
 };
 use nexus_io::storage::blob_bridge::BlobBridge;
 use nexus_io::storage::cas_store::CasStore;
+use std::collections::HashMap;
 use std::sync::Arc;
+
+async fn test_provision_genesis(
+    voter: &VoterNode,
+    group_id: &str,
+    mode: ConsensusMode,
+    members: Vec<GroupMember>,
+) {
+    let (op_sk, op_pk) = nexus_db::auth::ed25519_generate_keypair();
+    let mut ops = HashMap::new();
+    ops.insert("test-op".to_string(), op_pk);
+    let order = GenesisProvisioningOrder::new_signed(
+        group_id,
+        mode,
+        members,
+        "test-op",
+        CoordinationGroup::now_ms(),
+        &op_sk,
+    )
+    .unwrap();
+    voter
+        .clone()
+        .with_authorized_operators(ops)
+        .provision_genesis_signed(&order)
+        .await
+        .unwrap();
+}
 
 #[tokio::test]
 async fn p0_resource_trust_crdt_expiry_membership_digest_and_authenticated_boundary_fencing() {
@@ -1085,9 +1112,7 @@ async fn milestone2_durable_terms_adoption_epoch_install_and_contiguous_takeover
     let voter_c = VoterNode::new("node-c", sk_c.clone(), Arc::new(Database::open_mem())).with_legacy_term_zero_compat();
     let voter_d = VoterNode::new("node-d", sk_d.clone(), Arc::new(Database::open_mem())).with_legacy_term_zero_compat();
     for v in [&voter_a, &voter_b, &voter_c] {
-        v.install_genesis_epoch("pool:m2", ConsensusMode::CftFastPath, epoch1_members.clone())
-            .await
-            .unwrap();
+        test_provision_genesis(v, "pool:m2", ConsensusMode::CftFastPath, epoch1_members.clone()).await;
     }
 
     let t0 = CoordinationGroup::now_ms();
@@ -1452,9 +1477,7 @@ async fn milestone2_1_atomic_cas_dual_quorum_trusted_genesis_and_strict_promises
     let shared_voter_db = Arc::new(Database::open_mem());
     let va_1 = VoterNode::new("node-a", keys[0].clone(), shared_voter_db.clone());
     let va_2 = VoterNode::new("node-a", keys[0].clone(), shared_voter_db.clone());
-    va_1.install_genesis_epoch("pool:m21", ConsensusMode::CftFastPath, old_members.clone())
-        .await
-        .unwrap();
+    test_provision_genesis(&va_1, "pool:m21", ConsensusMode::CftFastPath, old_members.clone()).await;
 
     // 2a. Competing terms 5 vs 6 -> durable promised_term MUST end at 6 (never regress to 5!)
     let b1 = Arc::new(Barrier::new(2));
@@ -1553,9 +1576,7 @@ async fn milestone2_1_atomic_cas_dual_quorum_trusted_genesis_and_strict_promises
     let vr_b = VoterNode::new("node-b", keys[1].clone(), Arc::new(Database::open_mem()));
     let vr_c = VoterNode::new("node-c", keys[2].clone(), Arc::new(Database::open_mem()));
     for v in [&vr_a1, &vr_b, &vr_c] {
-        v.install_genesis_epoch("pool:m21", ConsensusMode::CftFastPath, old_members.clone())
-            .await
-            .unwrap();
+        test_provision_genesis(v, "pool:m21", ConsensusMode::CftFastPath, old_members.clone()).await;
     }
     let p1_a = vr_a1.prepare_term(&PrepareTermRequest { group_id: "pool:m21".into(), epoch: 1, term: 1, leader_id: "c1".into(), from_slot: 1 }).await.unwrap();
     let p1_b = vr_b.prepare_term(&PrepareTermRequest { group_id: "pool:m21".into(), epoch: 1, term: 1, leader_id: "c1".into(), from_slot: 1 }).await.unwrap();
@@ -1613,9 +1634,7 @@ async fn milestone2_1_atomic_cas_dual_quorum_trusted_genesis_and_strict_promises
     //     then form TermCertificate(term=3) from vr_b + vr_c + vr_d (no reported lock on slot 2!),
     //     so term 3 permits a fresh value -> race TWO conflicting proposals at term 3 on vr_a1 vs vr_a2!
     let vr_d = VoterNode::new("node-d", keys[3].clone(), Arc::new(Database::open_mem()));
-    vr_d.install_genesis_epoch("pool:m21", ConsensusMode::CftFastPath, old_members.clone())
-        .await
-        .unwrap();
+    test_provision_genesis(&vr_d, "pool:m21", ConsensusMode::CftFastPath, old_members.clone()).await;
     let p2_b = vr_b.prepare_term(&PrepareTermRequest { group_id: "pool:m21".into(), epoch: 1, term: 2, leader_id: "c2".into(), from_slot: 1 }).await.unwrap();
     let p2_c = vr_c.prepare_term(&PrepareTermRequest { group_id: "pool:m21".into(), epoch: 1, term: 2, leader_id: "c2".into(), from_slot: 1 }).await.unwrap();
     let cert_2 = TermCertificate {
@@ -1688,9 +1707,7 @@ async fn milestone2_1_atomic_cas_dual_quorum_trusted_genesis_and_strict_promises
     for i in 0..8 {
         let v = VoterNode::new(format!("node-{}", ["a","b","c","d","e","f","g","h"][i]), keys[i].clone(), Arc::new(Database::open_mem()));
         if i < 5 {
-            v.install_genesis_epoch("pool:m21", ConsensusMode::CftFastPath, old_members.clone())
-                .await
-                .unwrap();
+            test_provision_genesis(&v, "pool:m21", ConsensusMode::CftFastPath, old_members.clone()).await;
         }
         part_voters.push(v);
     }
@@ -1916,9 +1933,7 @@ async fn milestone2_1_atomic_cas_dual_quorum_trusted_genesis_and_strict_promises
         let vb_b = VoterNode::new("node-b", keys[1].clone(), Arc::new(Database::open_mem()));
         let vb_c = VoterNode::new("node-c", keys[2].clone(), Arc::new(Database::open_mem()));
         for v in [&vb_a, &vb_b, &vb_c] {
-            v.install_genesis_epoch("pool:m22", ConsensusMode::CftFastPath, old_members[0..3].to_vec())
-                .await
-                .unwrap();
+            test_provision_genesis(v, "pool:m22", ConsensusMode::CftFastPath, old_members[0..3].to_vec()).await;
         }
         let pb_a = vb_a.prepare_term(&PrepareTermRequest { group_id: "pool:m22".into(), epoch: 1, term: 1, leader_id: "c1".into(), from_slot: 1 }).await.unwrap();
         let pb_b = vb_b.prepare_term(&PrepareTermRequest { group_id: "pool:m22".into(), epoch: 1, term: 1, leader_id: "c1".into(), from_slot: 1 }).await.unwrap();
@@ -1972,9 +1987,7 @@ async fn milestone2_1_atomic_cas_dual_quorum_trusted_genesis_and_strict_promises
             members: u_old_members.iter().cloned().map(|m| (m.node_id.clone(), m)).collect(),
         };
         for v in [&vu_a, &vu_b, &vu_c] {
-            v.install_genesis_epoch("pool:m22-u", ConsensusMode::CftFastPath, u_old_members.clone())
-                .await
-                .unwrap();
+            test_provision_genesis(v, "pool:m22-u", ConsensusMode::CftFastPath, u_old_members.clone()).await;
         }
         let pu_a = vu_a.prepare_term(&PrepareTermRequest { group_id: "pool:m22-u".into(), epoch: 1, term: 1, leader_id: "c1".into(), from_slot: 1 }).await.unwrap();
         let pu_b = vu_b.prepare_term(&PrepareTermRequest { group_id: "pool:m22-u".into(), epoch: 1, term: 1, leader_id: "c1".into(), from_slot: 1 }).await.unwrap();
@@ -2076,9 +2089,7 @@ async fn milestone2_1_atomic_cas_dual_quorum_trusted_genesis_and_strict_promises
         let vr_c = VoterNode::new("node-c", keys[2].clone(), Arc::new(Database::open_mem()));
         let r_members = old_members[0..3].to_vec();
         for v in [&vr1, &vr_b, &vr_c] {
-            v.install_genesis_epoch("pool:m221-r", ConsensusMode::CftFastPath, r_members.clone())
-                .await
-                .unwrap();
+            test_provision_genesis(v, "pool:m221-r", ConsensusMode::CftFastPath, r_members.clone()).await;
         }
         // Term 1: accept a lower-term Lease lock at slot 1 ONLY on node-a
         let pr1_a = vr1.prepare_term(&PrepareTermRequest { group_id: "pool:m221-r".into(), epoch: 1, term: 1, leader_id: "c1".into(), from_slot: 1 }).await.unwrap();
@@ -2375,4 +2386,153 @@ async fn milestone2_1_atomic_cas_dual_quorum_trusted_genesis_and_strict_promises
         assert_eq!(persisted_op, Some("op-primary".to_string()));
     }
     let _ = std::fs::remove_dir_all(&prov_dir);
+
+    // 10. Milestone 2.2.3:
+    //     (a) Member key rotation: old-key-only receipt MUST NOT satisfy new-epoch quorum;
+    //         providing BOTH old-key and new-key receipts succeeds!
+    let (rot_new_sk, rot_new_pk) = nexus_db::auth::ed25519_generate_keypair();
+    let rot_old_members = vec![gm[0].clone(), gm[1].clone(), gm[2].clone()];
+    let mut gm0_rotated = gm[0].clone();
+    gm0_rotated.ed25519_pubkey = rot_new_pk;
+    let rot_new_members = vec![gm0_rotated, gm[1].clone()]; // quorum = 2 (requires BOTH node-a(new_pk) AND node-b!)
+    let rot_old_cfg = MembershipEpochConfig {
+        mode: ConsensusMode::CftFastPath,
+        members: rot_old_members.iter().cloned().map(|m| (m.node_id.clone(), m)).collect(),
+    };
+    let rva_old = VoterNode::new("node-a", keys[0].clone(), Arc::new(Database::open_mem()));
+    let rvb = VoterNode::new("node-b", keys[1].clone(), Arc::new(Database::open_mem()));
+    let rvc = VoterNode::new("node-c", keys[2].clone(), Arc::new(Database::open_mem()));
+    for v in [&rva_old, &rvb, &rvc] {
+        test_provision_genesis(v, "pool:m223-rot", ConsensusMode::CftFastPath, rot_old_members.clone()).await;
+    }
+    let rp_a = rva_old.prepare_term(&PrepareTermRequest { group_id: "pool:m223-rot".into(), epoch: 1, term: 1, leader_id: "c1".into(), from_slot: 1 }).await.unwrap();
+    let rp_b = rvb.prepare_term(&PrepareTermRequest { group_id: "pool:m223-rot".into(), epoch: 1, term: 1, leader_id: "c1".into(), from_slot: 1 }).await.unwrap();
+    let rot_cert = TermCertificate {
+        group_id: "pool:m223-rot".into(),
+        epoch: 1,
+        term: 1,
+        leader_id: "c1".into(),
+        from_slot: 1,
+        mode: ConsensusMode::CftFastPath,
+        promises: vec![rp_a, rp_b],
+    };
+    let rot_prop = MembershipTransitionProposal::new(
+        "pool:m223-rot",
+        1,
+        2,
+        1,
+        ConsensusMode::CftFastPath,
+        rot_new_members,
+    )
+    .unwrap();
+    let rot_req = VoteRequest::for_membership(rot_prop.clone()).unwrap().with_term(1, "c1", rot_cert);
+    let rot_va = rva_old.cast_vote(&rot_req).await.unwrap();
+    let rot_vb = rvb.cast_vote(&rot_req).await.unwrap();
+    let mut rot_grp = CoordinationGroup::new("pool:m223-rot", ConsensusMode::CftFastPath, rot_old_members);
+    let rot_mdec = rot_grp
+        .reconfigure_membership_with_quorum(&rot_prop, vec![rot_va, rot_vb])
+        .await
+        .unwrap();
+
+    // Install on node-a (old key) and node-b (unchanged key):
+    // old quorum = 2/3 (node-a_old + node-b), BUT new quorum = 1/2 (only node-b, because node-a's key rotated!)
+    let rec_a_old = rva_old.install_membership_epoch(&rot_mdec, &rot_old_cfg).await.unwrap();
+    let rec_b = rvb.install_membership_epoch(&rot_mdec, &rot_old_cfg).await.unwrap();
+    assert!(
+        rot_grp
+            .verify_activation_receipts(&rot_mdec, &rot_old_cfg, &[rec_a_old.clone(), rec_b.clone()])
+            .is_err(),
+        "Old-key-only receipt for key-rotated node-a MUST NOT satisfy new-epoch activation quorum!"
+    );
+    // Now add a receipt signed by node-a's NEW key -> BOTH old (2/3) and new (2/2) quorums succeed!
+    let mut rec_a_new = rec_a_old.clone();
+    let rec_a_new_payload = canonical_epoch_receipt_payload(
+        &rec_a_new.group_id,
+        &rec_a_new.transition_digest,
+        &rec_a_new.voter_node_id,
+        rec_a_new.min_active_epoch,
+        rec_a_new.barrier_slot,
+        &rec_a_new.post_transition_old_locks,
+    )
+    .unwrap();
+    rec_a_new.signature = nexus_db::auth::ed25519_sign(&rot_new_sk, &rec_a_new_payload).unwrap();
+    let rot_pending = rot_grp
+        .verify_activation_receipts(&rot_mdec, &rot_old_cfg, &[rec_a_old, rec_a_new, rec_b])
+        .unwrap();
+    assert_eq!(rot_pending, vec!["node-c".to_string()]);
+
+    // (b) Strict order-digest idempotency (altered issued_at_ms & second authorized operator rejected)
+    //     + concurrent same-order replay through two VoterNode handles sharing one DB!
+    let (op_a_sk, op_a_pk) = nexus_db::auth::ed25519_generate_keypair();
+    let (op_b_sk, op_b_pk) = nexus_db::auth::ed25519_generate_keypair();
+    let mut dual_ops = HashMap::new();
+    dual_ops.insert("op-a".to_string(), op_a_pk);
+    dual_ops.insert("op-b".to_string(), op_b_pk);
+    let shared_prov_db = Arc::new(Database::open_mem());
+    let vp1 = VoterNode::new("node-a", keys[0].clone(), shared_prov_db.clone())
+        .with_authorized_operators(dual_ops.clone());
+    let vp2 = VoterNode::new("node-a", keys[0].clone(), shared_prov_db.clone())
+        .with_authorized_operators(dual_ops);
+
+    let order_a1 = GenesisProvisioningOrder::new_signed(
+        "pool:m223-idem",
+        ConsensusMode::CftFastPath,
+        old_members[0..3].to_vec(),
+        "op-a",
+        t0,
+        &op_a_sk,
+    )
+    .unwrap();
+    let b_prov = Arc::new(Barrier::new(2));
+    let (pr_1, pr_2) = tokio::join!(
+        {
+            let b = b_prov.clone();
+            let v = vp1.clone();
+            let o = order_a1.clone();
+            async move {
+                b.wait().await;
+                v.provision_genesis_signed(&o).await
+            }
+        },
+        {
+            let b = b_prov.clone();
+            let v = vp2.clone();
+            let o = order_a1.clone();
+            async move {
+                b.wait().await;
+                v.provision_genesis_signed(&o).await
+            }
+        }
+    );
+    assert_eq!(pr_1.unwrap(), pr_2.unwrap(), "Concurrent exact-order replay must both succeed idempotently!");
+
+    // Same operator & membership but altered `issued_at_ms` -> REJECTED!
+    let order_a_altered_ts = GenesisProvisioningOrder::new_signed(
+        "pool:m223-idem",
+        ConsensusMode::CftFastPath,
+        old_members[0..3].to_vec(),
+        "op-a",
+        t0 + 1,
+        &op_a_sk,
+    )
+    .unwrap();
+    assert!(
+        vp1.provision_genesis_signed(&order_a_altered_ts).await.is_err(),
+        "Altered issued_at_ms produces different order digest and MUST be rejected!"
+    );
+
+    // Second authorized operator with same membership -> REJECTED!
+    let order_b_same_mem = GenesisProvisioningOrder::new_signed(
+        "pool:m223-idem",
+        ConsensusMode::CftFastPath,
+        old_members[0..3].to_vec(),
+        "op-b",
+        t0,
+        &op_b_sk,
+    )
+    .unwrap();
+    assert!(
+        vp1.provision_genesis_signed(&order_b_same_mem).await.is_err(),
+        "Different authorized operator for already-provisioned genesis MUST be rejected!"
+    );
 }

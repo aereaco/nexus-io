@@ -1407,8 +1407,11 @@ impl VoterNode {
 
     /// Production administrative genesis provisioning: verifies `order` exclusively against
     /// operator public keys locally pinned on this `VoterNode` (`with_authorized_operators`),
-    /// enforces deterministic member validation, idempotency on exact repeat, rejects conflicting
-    /// genesis replacements, and durably records the accepted order digest and operator identity.
+    /// and atomically persists trusted genesis anchor, epoch-1 membership, active state,
+    /// order digest, and operator identity in ONE serialized durable operation!
+    ///
+    /// Strict idempotency: exact repeat of `(order_digest, operator_id, genesis_config)` succeeds;
+    /// any different order digest (including altered `issued_at_ms`) or different operator is rejected!
     pub async fn provision_genesis_signed(&self, order: &GenesisProvisioningOrder) -> Result<String> {
         if self.authorized_operators.is_empty() {
             anyhow::bail!(
@@ -1433,19 +1436,79 @@ impl VoterNode {
                 order.operator_id
             );
         }
+        let genesis_digest = hash_genesis_config(&order.group_id, order.mode, &order.members)?;
         let order_digest = order.order_digest()?;
-        let genesis_digest = self
-            .install_genesis_epoch(&order.group_id, order.mode, order.members.clone())
-            .await?;
+        let mut map = HashMap::new();
+        for m in &order.members {
+            map.insert(m.node_id.clone(), m.clone());
+        }
+        let cfg = MembershipEpochConfig {
+            mode: order.mode,
+            members: map,
+        };
 
         let _tx = self.db.lock_tx().await;
-        if let Some(mut state) = self.load_term_state(&order.group_id).await? {
-            if state.provisioned_order_digest.is_none() {
-                state.provisioned_order_digest = Some(order_digest);
-                state.provisioned_by_operator = Some(order.operator_id.clone());
-                self.persist_term_state(&state).await?;
+        let mut state = match self.load_term_state(&order.group_id).await? {
+            Some(s) => {
+                if let Some(ref pinned) = s.trusted_genesis_digest {
+                    if pinned != &genesis_digest {
+                        return Err(GenesisAnchorError::AnchorMismatch {
+                            voter_node_id: self.node_id.clone(),
+                            group_id: order.group_id.clone(),
+                        }
+                        .into());
+                    }
+                }
+                if let Some(existing_cfg) = s.installed_epochs.get(&1) {
+                    if existing_cfg != &cfg {
+                        anyhow::bail!(
+                            "Conflicting genesis epoch-1 configuration on voter '{}' for '{}'",
+                            self.node_id,
+                            order.group_id
+                        );
+                    }
+                    if s.provisioned_order_digest.as_deref() == Some(order_digest.as_str())
+                        && s.provisioned_by_operator.as_deref() == Some(order.operator_id.as_str())
+                    {
+                        return Ok(genesis_digest);
+                    }
+                    anyhow::bail!(
+                        "Genesis for '{}' on voter '{}' was already provisioned by order ({:?}, {:?}); refusing distinct order ({}, {})",
+                        order.group_id,
+                        self.node_id,
+                        s.provisioned_order_digest,
+                        s.provisioned_by_operator,
+                        order_digest,
+                        order.operator_id
+                    );
+                }
+                s
             }
+            None => DurableVoterTermState {
+                term_key: self.term_state_key(&order.group_id),
+                group_id: order.group_id.clone(),
+                voter_node_id: self.node_id.clone(),
+                promised_term: 0,
+                promised_leader_id: None,
+                min_active_epoch: 1,
+                trusted_genesis_digest: Some(genesis_digest.clone()),
+                provisioned_order_digest: None,
+                provisioned_by_operator: None,
+                epoch_barriers: HashMap::new(),
+                installed_epochs: HashMap::new(),
+            },
+        };
+
+        // Atomically persist ALL five genesis fields (anchor, epoch-1 config, active epoch,
+        // order digest, and operator identity) in ONE durable write!
+        state.trusted_genesis_digest = Some(genesis_digest.clone());
+        state.installed_epochs.insert(1, cfg);
+        if state.min_active_epoch == 0 {
+            state.min_active_epoch = 1;
         }
+        state.provisioned_order_digest = Some(order_digest);
+        state.provisioned_by_operator = Some(order.operator_id.clone());
+        self.persist_term_state(&state).await?;
         Ok(genesis_digest)
     }
 
@@ -1466,9 +1529,9 @@ impl VoterNode {
         }))
     }
 
-    /// Explicitly provision and install the genesis epoch-1 membership configuration on this voter
-    /// so it can independently verify Phase-1 `TermCertificate`s and enforce epoch fencing.
-    pub async fn install_genesis_epoch(
+    /// Internal-only genesis epoch-1 installer used strictly by `install_membership_chain_from_genesis()`
+    /// AFTER verifying against an already-pinned `trusted_genesis_digest`. Never exposed publicly.
+    async fn install_genesis_epoch_internal(
         &self,
         group_id: &str,
         mode: ConsensusMode,
@@ -1481,32 +1544,28 @@ impl VoterNode {
             map.insert(m.node_id.clone(), m);
         }
         let cfg = MembershipEpochConfig { mode, members: map };
-        let mut state = match self.load_term_state(group_id).await? {
-            Some(s) => s,
-            None => DurableVoterTermState {
-                term_key: self.term_state_key(group_id),
-                group_id: group_id.to_string(),
+        let mut state = self.load_term_state(group_id).await?.ok_or_else(|| {
+            GenesisAnchorError::MissingTrustedGenesisAnchor {
                 voter_node_id: self.node_id.clone(),
-                promised_term: 0,
-                promised_leader_id: None,
-                min_active_epoch: 1,
-                trusted_genesis_digest: Some(genesis_digest.clone()),
-                provisioned_order_digest: None,
-                provisioned_by_operator: None,
-                epoch_barriers: HashMap::new(),
-                installed_epochs: HashMap::new(),
-            },
-        };
-        if let Some(ref pinned) = state.trusted_genesis_digest {
-            if pinned != &genesis_digest {
+                group_id: group_id.to_string(),
+            }
+        })?;
+        match state.trusted_genesis_digest.as_deref() {
+            Some(pinned) if pinned == genesis_digest => {}
+            Some(_) => {
                 return Err(GenesisAnchorError::AnchorMismatch {
                     voter_node_id: self.node_id.clone(),
                     group_id: group_id.to_string(),
                 }
                 .into());
             }
-        } else {
-            state.trusted_genesis_digest = Some(genesis_digest.clone());
+            None => {
+                return Err(GenesisAnchorError::MissingTrustedGenesisAnchor {
+                    voter_node_id: self.node_id.clone(),
+                    group_id: group_id.to_string(),
+                }
+                .into());
+            }
         }
         if let Some(existing) = state.installed_epochs.get(&1) {
             if existing != &cfg {
@@ -1562,7 +1621,7 @@ impl VoterNode {
             .into());
         }
         let _ = self
-            .install_genesis_epoch(group_id, genesis_mode, genesis_members.clone())
+            .install_genesis_epoch_internal(group_id, genesis_mode, genesis_members.clone())
             .await?;
 
         let mut prev_cfg = MembershipEpochConfig {
@@ -4209,19 +4268,13 @@ impl CoordinationGroup {
             .iter()
             .map(|m| (m.node_id.as_str(), m))
             .collect();
-        let mut seen_voters = HashSet::new();
+        let mut seen_old_voters = HashSet::new();
+        let mut seen_new_voters = HashSet::new();
         let mut fenced_old = HashSet::new();
         let mut activated_new = HashSet::new();
         let mut unresolved_post_transition: Vec<(String, Vec<u64>)> = Vec::new();
 
         for receipt in receipts {
-            if !seen_voters.insert(receipt.voter_node_id.as_str()) {
-                anyhow::bail!(
-                    "Duplicate EpochInstallReceipt from voter '{}' during epoch {} activation",
-                    receipt.voter_node_id,
-                    mdec.proposal.next_epoch
-                );
-            }
             if receipt.group_id != mdec.proposal.group_id {
                 anyhow::bail!(
                     "EpochInstallReceipt group_id '{}' does not match expected '{}'",
@@ -4239,14 +4292,12 @@ impl CoordinationGroup {
             }
             let old_member_opt = prev_cfg.members.get(&receipt.voter_node_id);
             let new_member_opt = new_members_map.get(receipt.voter_node_id.as_str()).copied();
-            let in_old = old_member_opt.is_some();
-            let in_new = new_member_opt.is_some();
-            let signer_member = old_member_opt.or(new_member_opt).ok_or_else(|| {
-                anyhow!(
+            if old_member_opt.is_none() && new_member_opt.is_none() {
+                anyhow::bail!(
                     "Unauthorized EpochInstallReceipt from non-member voter '{}'",
                     receipt.voter_node_id
-                )
-            })?;
+                );
+            }
             if receipt.barrier_slot != mdec.proposal.slot {
                 anyhow::bail!(
                     "EpochInstallReceipt from '{}' has barrier_slot {} != expected transition slot {}",
@@ -4256,8 +4307,10 @@ impl CoordinationGroup {
                 );
             }
 
-            // Authenticate the receipt signature over `NEXUS-EPOCH-RECEIPT-v1` (which also rejects
-            // duplicate or internally inconsistent lock metadata)!
+            // Explicit role-specific receipt authentication (handles member key rotation cleanly!):
+            // - Unchanged key (`old_pk == new_pk`): one verified receipt may satisfy both roles.
+            // - Rotated key (`old_pk != new_pk`): old-key receipt satisfies ONLY old-epoch fencing;
+            //   new-key receipt satisfies ONLY new-epoch activation!
             let receipt_payload = canonical_epoch_receipt_payload(
                 &receipt.group_id,
                 &receipt.transition_digest,
@@ -4266,14 +4319,52 @@ impl CoordinationGroup {
                 receipt.barrier_slot,
                 &receipt.post_transition_old_locks,
             )?;
-            if !nexus_db::auth::ed25519_verify(
-                &signer_member.ed25519_pubkey,
-                &receipt_payload,
-                &receipt.signature,
-            ) {
+            let valid_old = old_member_opt
+                .map(|m| {
+                    nexus_db::auth::ed25519_verify(
+                        &m.ed25519_pubkey,
+                        &receipt_payload,
+                        &receipt.signature,
+                    )
+                })
+                .unwrap_or(false);
+            let valid_new = new_member_opt
+                .map(|m| {
+                    nexus_db::auth::ed25519_verify(
+                        &m.ed25519_pubkey,
+                        &receipt_payload,
+                        &receipt.signature,
+                    )
+                })
+                .unwrap_or(false);
+            if !valid_old && !valid_new {
                 anyhow::bail!(
                     "Invalid Ed25519 signature on EpochInstallReceipt from voter '{}'",
                     receipt.voter_node_id
+                );
+            }
+            let key_rotated = match (old_member_opt, new_member_opt) {
+                (Some(om), Some(nm)) => om.ed25519_pubkey != nm.ed25519_pubkey,
+                _ => false,
+            };
+            if key_rotated && valid_old && valid_new {
+                anyhow::bail!(
+                    "Ambiguous EpochInstallReceipt signature claiming both rotated keys for '{}'",
+                    receipt.voter_node_id
+                );
+            }
+            if valid_old && !seen_old_voters.insert(receipt.voter_node_id.clone()) {
+                anyhow::bail!(
+                    "Duplicate old-role EpochInstallReceipt from voter '{}' during epoch {} activation",
+                    receipt.voter_node_id,
+                    mdec.proposal.next_epoch
+                );
+            }
+            if valid_new && !seen_new_voters.insert(receipt.voter_node_id.clone()) {
+                anyhow::bail!(
+                    "Duplicate new-role EpochInstallReceipt from voter '{}' during epoch {} activation",
+                    receipt.voter_node_id,
+                    mdec.proposal.next_epoch
                 );
             }
 
@@ -4357,10 +4448,10 @@ impl CoordinationGroup {
             }
 
             if receipt.min_active_epoch >= mdec.proposal.next_epoch {
-                if in_old {
+                if valid_old {
                     fenced_old.insert(receipt.voter_node_id.clone());
                 }
-                if in_new {
+                if valid_new {
                     activated_new.insert(receipt.voter_node_id.clone());
                 }
             }
