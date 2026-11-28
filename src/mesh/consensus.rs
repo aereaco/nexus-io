@@ -441,6 +441,172 @@ impl GenesisProvisioningOrder {
     }
 }
 
+/// Voter-signed attestation proving this voter durably accepted and persisted the exact genesis
+/// provisioning order (`NEXUS-GENESIS-AGREEMENT-v1`).
+///
+/// Binds all six provisioning identity fields (`group_id`, `epoch == 1`, `voter_node_id`,
+/// `genesis_digest`, `order_digest`, `operator_id`) with unambiguous length-prefixing and domain
+/// separation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GenesisAgreementReceipt {
+    pub group_id: String,
+    pub epoch: u64,
+    pub voter_node_id: String,
+    pub genesis_digest: String,
+    pub order_digest: String,
+    pub operator_id: String,
+    pub signature: String,
+}
+
+impl GenesisAgreementReceipt {
+    /// Canonical domain-separated signing payload (`NEXUS-GENESIS-AGREEMENT-v1`) binding all six
+    /// identity fields with unambiguous length-prefixing and fixed-width epoch encoding.
+    pub fn canonical_payload(&self) -> Result<Vec<u8>> {
+        if self.group_id.is_empty()
+            || self.voter_node_id.is_empty()
+            || self.genesis_digest.is_empty()
+            || self.order_digest.is_empty()
+            || self.operator_id.is_empty()
+        {
+            anyhow::bail!("GenesisAgreementReceipt requires all identity fields to be non-empty");
+        }
+        if self.epoch != 1 {
+            anyhow::bail!(
+                "GenesisAgreementReceipt epoch must be 1 (got {})",
+                self.epoch
+            );
+        }
+        let mut out = Vec::with_capacity(256);
+        out.extend_from_slice(b"NEXUS-GENESIS-AGREEMENT-v1");
+        out.extend_from_slice(&self.epoch.to_be_bytes());
+        for field in [
+            self.group_id.as_bytes(),
+            self.voter_node_id.as_bytes(),
+            self.genesis_digest.as_bytes(),
+            self.order_digest.as_bytes(),
+            self.operator_id.as_bytes(),
+        ] {
+            out.extend_from_slice(&(field.len() as u32).to_be_bytes());
+            out.extend_from_slice(field);
+        }
+        Ok(out)
+    }
+}
+
+/// Fail-closed cluster-wide genesis agreement verifier.
+///
+/// Uses the exact initial membership inside `order` as the sole authority (never a caller-supplied
+/// membership list) and requires **exactly one** valid, voter-signed `GenesisAgreementReceipt` per
+/// initial member with no missing members, no extras, no duplicates, and exact agreement on
+/// `(group_id, epoch == 1, genesis_digest, order_digest, operator_id)`.
+///
+/// Scope & Trust Boundary:
+/// - Establishes unanimous genesis agreement over a collected receipt set.
+/// - Does **not** by itself prove every voter is currently reachable or prevent a coordinator from
+///   bypassing the gate if it skips `CoordinationGroup::open_durable_with_verified_genesis()`.
+/// - Does **not** make the genesis operator Byzantine-resistant or establish general BFT.
+pub fn verify_cluster_genesis_agreement(
+    order: &GenesisProvisioningOrder,
+    receipts: &[GenesisAgreementReceipt],
+) -> Result<String> {
+    let expected_genesis_digest = hash_genesis_config(&order.group_id, order.mode, &order.members)?;
+    let expected_order_digest = order.order_digest()?;
+
+    let mut expected_members: HashMap<&str, &GroupMember> = HashMap::with_capacity(order.members.len());
+    for m in &order.members {
+        if expected_members.insert(m.node_id.as_str(), m).is_some() {
+            anyhow::bail!(
+                "Duplicate initial member '{}' in GenesisProvisioningOrder for '{}'",
+                m.node_id,
+                order.group_id
+            );
+        }
+    }
+
+    if receipts.len() != expected_members.len() {
+        anyhow::bail!(
+            "Cluster genesis agreement for '{}' requires exactly {} receipts (one per initial voter), got {}",
+            order.group_id,
+            expected_members.len(),
+            receipts.len()
+        );
+    }
+
+    let mut seen_voters: HashSet<&str> = HashSet::with_capacity(expected_members.len());
+    for r in receipts {
+        let member = expected_members.get(r.voter_node_id.as_str()).ok_or_else(|| {
+            anyhow!(
+                "GenesisAgreementReceipt from unknown/non-initial voter '{}' for '{}'",
+                r.voter_node_id,
+                order.group_id
+            )
+        })?;
+        if !seen_voters.insert(r.voter_node_id.as_str()) {
+            anyhow::bail!(
+                "Duplicate GenesisAgreementReceipt from voter '{}' for '{}'",
+                r.voter_node_id,
+                order.group_id
+            );
+        }
+        if r.group_id != order.group_id {
+            anyhow::bail!(
+                "GenesisAgreementReceipt group_id '{}' from '{}' does not match expected '{}'",
+                r.group_id,
+                r.voter_node_id,
+                order.group_id
+            );
+        }
+        if r.epoch != 1 {
+            anyhow::bail!(
+                "GenesisAgreementReceipt epoch {} from '{}' must be 1",
+                r.epoch,
+                r.voter_node_id
+            );
+        }
+        if r.genesis_digest != expected_genesis_digest {
+            anyhow::bail!(
+                "GenesisAgreementReceipt genesis_digest mismatch from voter '{}' for '{}'",
+                r.voter_node_id,
+                order.group_id
+            );
+        }
+        if r.order_digest != expected_order_digest {
+            anyhow::bail!(
+                "GenesisAgreementReceipt order_digest mismatch from voter '{}' for '{}'",
+                r.voter_node_id,
+                order.group_id
+            );
+        }
+        if r.operator_id != order.operator_id {
+            anyhow::bail!(
+                "GenesisAgreementReceipt operator_id '{}' from '{}' does not match expected '{}'",
+                r.operator_id,
+                r.voter_node_id,
+                order.operator_id
+            );
+        }
+        let payload = r.canonical_payload()?;
+        if !nexus_db::auth::ed25519_verify(&member.ed25519_pubkey, &payload, &r.signature) {
+            anyhow::bail!(
+                "Invalid Ed25519 signature on GenesisAgreementReceipt from voter '{}' for '{}'",
+                r.voter_node_id,
+                order.group_id
+            );
+        }
+    }
+
+    if seen_voters.len() != expected_members.len() {
+        anyhow::bail!(
+            "Incomplete cluster genesis agreement for '{}': got {}/{} initial voters",
+            order.group_id,
+            seen_voters.len(),
+            expected_members.len()
+        );
+    }
+
+    Ok(expected_genesis_digest)
+}
+
 /// Canonical domain-separated signing payload for `EpochInstallReceipt` (`NEXUS-EPOCH-RECEIPT-v1`).
 ///
 /// Sorts `post_transition_old_locks` deterministically by `(epoch, slot, accepted_term, voter_node_id)`
@@ -1276,6 +1442,9 @@ pub struct VoterNode {
     /// `term >= 1` + verifiable `TermCertificate`). Legacy Milestone-1 `term == 0` compatibility
     /// must be explicitly opted into via `with_legacy_term_zero_compat()`.
     allow_legacy_term_zero: bool,
+    /// Default-off, test-only failure injection hook armed via `arm_fail_next_persist_for_test()`.
+    /// Triggers a deterministic error immediately before the atomic term-state write commits.
+    fail_next_persist_for_test: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl VoterNode {
@@ -1286,7 +1455,16 @@ impl VoterNode {
             db,
             authorized_operators: HashMap::new(),
             allow_legacy_term_zero: false,
+            fail_next_persist_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    /// Deterministic test-only fault-injection hook: causes the next `persist_term_state()` call
+    /// to fail immediately before executing the atomic database write (default-off in production).
+    #[doc(hidden)]
+    pub fn arm_fail_next_persist_for_test(&self) {
+        self.fail_next_persist_for_test
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Locally pin authorized bootstrap operator public keys (`operator_id -> ed25519_pubkey`)
@@ -1354,6 +1532,15 @@ impl VoterNode {
     }
 
     async fn persist_term_state(&self, state: &DurableVoterTermState) -> Result<()> {
+        if self
+            .fail_next_persist_for_test
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            anyhow::bail!(
+                "Injected persistence failure before atomic term-state write on voter '{}'",
+                self.node_id
+            );
+        }
         self.ensure_tables().await?;
         let val = serde_json::to_value(state)?;
         self.db
@@ -1529,6 +1716,88 @@ impl VoterNode {
         }))
     }
 
+    /// Produce a voter-signed `GenesisAgreementReceipt` from a single consistent durable snapshot
+    /// of this voter's `DurableVoterTermState`.
+    ///
+    /// Reads all five persisted genesis fields (`trusted_genesis_digest`, `installed_epochs[1]`,
+    /// `min_active_epoch`, `provisioned_order_digest`, `provisioned_by_operator`) under `lock_tx()`,
+    /// validates their mutual consistency without silently reconstructing missing fields, and only
+    /// then signs the receipt.
+    pub async fn genesis_agreement_receipt(&self, group_id: &str) -> Result<GenesisAgreementReceipt> {
+        let _tx = self.db.lock_tx().await;
+        let state = self.load_term_state(group_id).await?.ok_or_else(|| {
+            anyhow!(
+                "Voter '{}' has no durable genesis state for '{}'",
+                self.node_id,
+                group_id
+            )
+        })?;
+        let genesis_digest = state.trusted_genesis_digest.ok_or_else(|| {
+            anyhow!(
+                "Voter '{}' is missing durable trusted_genesis_digest for '{}'",
+                self.node_id,
+                group_id
+            )
+        })?;
+        let epoch1_cfg = state.installed_epochs.get(&1).ok_or_else(|| {
+            anyhow!(
+                "Voter '{}' is missing durable epoch-1 membership config for '{}'",
+                self.node_id,
+                group_id
+            )
+        })?;
+        if state.min_active_epoch < 1 {
+            anyhow::bail!(
+                "Voter '{}' has invalid min_active_epoch={} for '{}'",
+                self.node_id,
+                state.min_active_epoch,
+                group_id
+            );
+        }
+        let order_digest = state.provisioned_order_digest.ok_or_else(|| {
+            anyhow!(
+                "Voter '{}' is missing durable provisioned_order_digest for '{}'",
+                self.node_id,
+                group_id
+            )
+        })?;
+        let operator_id = state.provisioned_by_operator.ok_or_else(|| {
+            anyhow!(
+                "Voter '{}' is missing durable provisioned_by_operator for '{}'",
+                self.node_id,
+                group_id
+            )
+        })?;
+        if !epoch1_cfg.members.contains_key(&self.node_id) {
+            anyhow::bail!(
+                "Voter '{}' is not a member of its durable epoch-1 configuration for '{}'",
+                self.node_id,
+                group_id
+            );
+        }
+        let epoch1_members: Vec<GroupMember> = epoch1_cfg.members.values().cloned().collect();
+        let recomputed_digest = hash_genesis_config(group_id, epoch1_cfg.mode, &epoch1_members)?;
+        if recomputed_digest != genesis_digest {
+            anyhow::bail!(
+                "Inconsistent durable genesis state on voter '{}' for '{}': anchor != epoch-1 digest",
+                self.node_id,
+                group_id
+            );
+        }
+        let mut receipt = GenesisAgreementReceipt {
+            group_id: group_id.to_string(),
+            epoch: 1,
+            voter_node_id: self.node_id.clone(),
+            genesis_digest,
+            order_digest,
+            operator_id,
+            signature: String::new(),
+        };
+        let payload = receipt.canonical_payload()?;
+        receipt.signature = nexus_db::auth::ed25519_sign(&self.ed25519_sk_b64, &payload)?;
+        Ok(receipt)
+    }
+
     /// Internal-only genesis epoch-1 installer used strictly by `install_membership_chain_from_genesis()`
     /// AFTER verifying against an already-pinned `trusted_genesis_digest`. Never exposed publicly.
     async fn install_genesis_epoch_internal(
@@ -1587,7 +1856,8 @@ impl VoterNode {
 
     /// Verify and install a membership-transition chain (`1 -> 2 -> ... -> N`) on a newly admitted
     /// voter strictly against its **independently provisioned** local `trusted_genesis_digest`
-    /// (established via `set_trusted_genesis_anchor()` or `install_genesis_epoch()`).
+    /// (established via the public `provision_genesis_signed()` or `set_trusted_genesis_anchor()`
+    /// boundary; the underlying `install_genesis_epoch_internal()` helper is private).
     ///
     /// Never creates or replaces a trust anchor from caller-supplied chain data; returns typed
     /// `GenesisAnchorError::MissingTrustedGenesisAnchor` on an uninitialized voter!
@@ -2781,6 +3051,26 @@ impl CoordinationGroup {
             equivocations: Vec::new(),
             db: None,
         }
+    }
+
+    /// Production bootstrap gate: verifies unanimous cluster-wide genesis agreement across all
+    /// initial voters in `order` (`verify_cluster_genesis_agreement`) BEFORE opening/initializing
+    /// the durable `CoordinationGroup`. Fails closed on any missing, extra, forged, or mismatched
+    /// voter receipt.
+    pub async fn open_durable_with_verified_genesis(
+        db: Arc<Database>,
+        order: &GenesisProvisioningOrder,
+        receipts: &[GenesisAgreementReceipt],
+    ) -> Result<(Self, String)> {
+        let genesis_digest = verify_cluster_genesis_agreement(order, receipts)?;
+        let group = Self::open_durable(
+            db,
+            order.group_id.clone(),
+            order.mode,
+            order.members.clone(),
+        )
+        .await?;
+        Ok((group, genesis_digest))
     }
 
     pub async fn open_durable(

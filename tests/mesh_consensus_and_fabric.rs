@@ -5,11 +5,11 @@ use nexus_io::iam::idp::{NexusIdp, OrgPolicyPatch};
 use nexus_io::mesh::consensus::{
     canonical_epoch_receipt_payload, hash_genesis_config, hash_lease_proposal,
     hash_membership_change, sign_vote_raw, sign_vote_raw_in_term,
-    verify_term_certificate_and_adoption, AcceptedSlotLock, ConsensusMode, CoordinationGroup,
-    FencedLease, FencedResourceGuard, GenesisAnchorError, GenesisProvisioningOrder, GroupMember,
-    LeaseProposal, MembershipEpochConfig, MembershipTransitionDecision,
-    MembershipTransitionProposal, PrepareTermRequest, QuorumCertificate, SlotProposal,
-    TermCertificate, VoteRequest, VoterNode,
+    verify_cluster_genesis_agreement, verify_term_certificate_and_adoption, AcceptedSlotLock,
+    ConsensusMode, CoordinationGroup, FencedLease, FencedResourceGuard, GenesisAgreementReceipt,
+    GenesisAnchorError, GenesisProvisioningOrder, GroupMember, LeaseProposal,
+    MembershipEpochConfig, MembershipTransitionDecision, MembershipTransitionProposal,
+    PrepareTermRequest, QuorumCertificate, SlotProposal, TermCertificate, VoteRequest, VoterNode,
 };
 use nexus_io::mesh::resources::{
     schedule_and_lease_workload, GpuCapability, NodeAdvertisement, ReservationLedger,
@@ -2535,4 +2535,272 @@ async fn milestone2_1_atomic_cas_dual_quorum_trusted_genesis_and_strict_promises
         vp1.provision_genesis_signed(&order_b_same_mem).await.is_err(),
         "Different authorized operator for already-provisioned genesis MUST be rejected!"
     );
+
+    // 11. Milestone 2.2.4:
+    //     (a) Cluster-wide unanimous genesis agreement gate (`open_durable_with_verified_genesis`)
+    //     (b) Crash/reopen durability across dropped VoterNode + on-disk Database handles
+    //     (c) Injected persistence failure leaves zero partial durable state in DB
+    let (m224_op_sk, m224_op_pk) = nexus_db::auth::ed25519_generate_keypair();
+    let (m224_op2_sk, m224_op2_pk) = nexus_db::auth::ed25519_generate_keypair();
+    let mut m224_ops = HashMap::new();
+    m224_ops.insert("op-cluster".to_string(), m224_op_pk);
+    m224_ops.insert("op-rival".to_string(), m224_op2_pk);
+    let m224_members = vec![gm[0].clone(), gm[1].clone(), gm[2].clone()];
+    let shared_order = GenesisProvisioningOrder::new_signed(
+        "pool:m224-agree",
+        ConsensusMode::CftFastPath,
+        m224_members.clone(),
+        "op-cluster",
+        t0,
+        &m224_op_sk,
+    )
+    .unwrap();
+    let rival_order = GenesisProvisioningOrder::new_signed(
+        "pool:m224-agree",
+        ConsensusMode::CftFastPath,
+        m224_members.clone(),
+        "op-rival",
+        t0,
+        &m224_op2_sk,
+    )
+    .unwrap();
+
+    // Provision node-a & node-b with shared_order, and a divergent node-c with rival_order
+    let va_224 = VoterNode::new("node-a", keys[0].clone(), Arc::new(Database::open_mem()))
+        .with_authorized_operators(m224_ops.clone());
+    let vb_224 = VoterNode::new("node-b", keys[1].clone(), Arc::new(Database::open_mem()))
+        .with_authorized_operators(m224_ops.clone());
+    let vc_224_ok = VoterNode::new("node-c", keys[2].clone(), Arc::new(Database::open_mem()))
+        .with_authorized_operators(m224_ops.clone());
+    let vc_224_rival = VoterNode::new("node-c", keys[2].clone(), Arc::new(Database::open_mem()))
+        .with_authorized_operators(m224_ops.clone());
+
+    va_224.provision_genesis_signed(&shared_order).await.unwrap();
+    vb_224.provision_genesis_signed(&shared_order).await.unwrap();
+    vc_224_ok.provision_genesis_signed(&shared_order).await.unwrap();
+    vc_224_rival.provision_genesis_signed(&rival_order).await.unwrap();
+
+    let ra = va_224.genesis_agreement_receipt("pool:m224-agree").await.unwrap();
+    let rb = vb_224.genesis_agreement_receipt("pool:m224-agree").await.unwrap();
+    let rc_ok = vc_224_ok.genesis_agreement_receipt("pool:m224-agree").await.unwrap();
+    let rc_rival = vc_224_rival.genesis_agreement_receipt("pool:m224-agree").await.unwrap();
+
+    // Missing voter receipt -> fails closed!
+    assert!(
+        CoordinationGroup::open_durable_with_verified_genesis(
+            Arc::new(Database::open_mem()),
+            &shared_order,
+            &[ra.clone(), rb.clone()],
+        )
+        .await
+        .is_err(),
+        "Missing initial voter receipt MUST fail closed!"
+    );
+    // Duplicate receipt -> fails closed!
+    assert!(
+        verify_cluster_genesis_agreement(&shared_order, &[ra.clone(), ra.clone(), rb.clone()])
+            .is_err(),
+        "Duplicate voter receipt MUST fail closed!"
+    );
+    // Extra receipt -> fails closed!
+    assert!(
+        verify_cluster_genesis_agreement(
+            &shared_order,
+            &[ra.clone(), rb.clone(), rc_ok.clone(), rc_ok.clone()]
+        )
+        .is_err(),
+        "Extra receipt beyond initial member set MUST fail closed!"
+    );
+    // Divergent voter provisioned by rival operator/order -> fails closed!
+    assert!(
+        CoordinationGroup::open_durable_with_verified_genesis(
+            Arc::new(Database::open_mem()),
+            &shared_order,
+            &[ra.clone(), rb.clone(), rc_rival],
+        )
+        .await
+        .is_err(),
+        "Cluster genesis disagreement (rival operator/order) MUST fail closed!"
+    );
+    // Forged signature on receipt -> fails closed!
+    let mut rc_forged = rc_ok.clone();
+    rc_forged.signature = ra.signature.clone();
+    assert!(
+        verify_cluster_genesis_agreement(&shared_order, &[ra.clone(), rb.clone(), rc_forged])
+            .is_err(),
+        "Forged receipt signature MUST fail closed!"
+    );
+    // Tampered epoch on receipt -> fails closed!
+    let mut rc_bad_epoch: GenesisAgreementReceipt = rc_ok.clone();
+    rc_bad_epoch.epoch = 2;
+    assert!(
+        verify_cluster_genesis_agreement(&shared_order, &[ra.clone(), rb.clone(), rc_bad_epoch])
+            .is_err(),
+        "Non-genesis epoch receipt MUST fail closed!"
+    );
+    // Unanimous valid receipts -> operational bootstrap gate succeeds!
+    let (bootstrapped_grp, verified_gd) = CoordinationGroup::open_durable_with_verified_genesis(
+        Arc::new(Database::open_mem()),
+        &shared_order,
+        &[ra.clone(), rb.clone(), rc_ok.clone()],
+    )
+    .await
+    .unwrap();
+    assert_eq!(bootstrapped_grp.group_id, "pool:m224-agree");
+    assert_eq!(
+        verified_gd,
+        hash_genesis_config("pool:m224-agree", ConsensusMode::CftFastPath, &m224_members).unwrap()
+    );
+
+    // (b) Actual crash/reopen boundary: drop BOTH VoterNode and on-disk Database handles,
+    //     reopen from disk, verify all 5 fields + receipt validity + epoch-1 voting operability!
+    let reopen_dir =
+        std::env::temp_dir().join(format!("nexus_m224_reopen_{}", uuid::Uuid::new_v4().simple()));
+    let expected_gd =
+        hash_genesis_config("pool:m224-agree", ConsensusMode::CftFastPath, &m224_members).unwrap();
+    let expected_od = shared_order.order_digest().unwrap();
+    {
+        let disk_db = Arc::new(Database::init_in(&reopen_dir).await);
+        let disk_voter = VoterNode::new("node-a", keys[0].clone(), disk_db)
+            .with_authorized_operators(m224_ops.clone());
+        let gd = disk_voter.provision_genesis_signed(&shared_order).await.unwrap();
+        assert_eq!(gd, expected_gd);
+        // Both `disk_voter` and `disk_db` drop here!
+    }
+    {
+        let reopened_db = Arc::new(Database::init_in(&reopen_dir).await);
+        let reopened_voter = VoterNode::new("node-a", keys[0].clone(), reopened_db)
+            .with_authorized_operators(m224_ops.clone());
+        // 1. Audit info (anchor, order_digest, operator_id) survived restart
+        let (gd, od, op) = reopened_voter
+            .genesis_audit_info("pool:m224-agree")
+            .await
+            .unwrap()
+            .expect("All genesis audit fields must survive full DB close & reopen");
+        assert_eq!(gd, expected_gd);
+        assert_eq!(od.as_deref(), Some(expected_od.as_str()));
+        assert_eq!(op.as_deref(), Some("op-cluster"));
+        // 2. Signed agreement receipt from reopened state passes cluster agreement check
+        let ra_reopened = reopened_voter
+            .genesis_agreement_receipt("pool:m224-agree")
+            .await
+            .unwrap();
+        assert_eq!(
+            verify_cluster_genesis_agreement(&shared_order, &[ra_reopened, rb.clone(), rc_ok.clone()])
+                .unwrap(),
+            expected_gd
+        );
+        // 3. Exact replay idempotent after restart; rival order rejected after restart
+        assert_eq!(
+            reopened_voter.provision_genesis_signed(&shared_order).await.unwrap(),
+            expected_gd
+        );
+        assert!(reopened_voter.provision_genesis_signed(&rival_order).await.is_err());
+        // 4. Epoch-1 consensus operation (`prepare_term` + `cast_vote`) works after restart
+        let p_a = reopened_voter
+            .prepare_term(&PrepareTermRequest {
+                group_id: "pool:m224-agree".into(),
+                epoch: 1,
+                term: 1,
+                leader_id: "coord-reopen".into(),
+                from_slot: 1,
+            })
+            .await
+            .unwrap();
+        let p_b = vb_224
+            .prepare_term(&PrepareTermRequest {
+                group_id: "pool:m224-agree".into(),
+                epoch: 1,
+                term: 1,
+                leader_id: "coord-reopen".into(),
+                from_slot: 1,
+            })
+            .await
+            .unwrap();
+        let reopen_cert = TermCertificate {
+            group_id: "pool:m224-agree".into(),
+            epoch: 1,
+            term: 1,
+            leader_id: "coord-reopen".into(),
+            from_slot: 1,
+            mode: ConsensusMode::CftFastPath,
+            promises: vec![p_a, p_b],
+        };
+        let reopen_lease = LeaseProposal {
+            group_id: "pool:m224-agree".into(),
+            lease_id: "lease-after-reopen".into(),
+            resource_key: "res-reopen".into(),
+            holder_node_id: "node-a".into(),
+            workload_id: "wl-reopen".into(),
+            fencing_epoch: 1,
+            issued_at_ms: t0,
+            expires_at_ms: t0 + 30_000,
+        };
+        let v_after = reopened_voter
+            .cast_vote(&VoteRequest::for_lease(1, 1, reopen_lease).with_term(1, "coord-reopen", reopen_cert))
+            .await
+            .unwrap();
+        assert_eq!(v_after.voter_node_id, "node-a");
+        assert_eq!(v_after.epoch, 1);
+    }
+    let _ = std::fs::remove_dir_all(&reopen_dir);
+
+    // (c) Injected persistence failure: verify ZERO partial durable state is written to the DB!
+    let fail_dir =
+        std::env::temp_dir().join(format!("nexus_m224_fail_{}", uuid::Uuid::new_v4().simple()));
+    {
+        let fail_db = Arc::new(Database::init_in(&fail_dir).await);
+        let fail_voter = VoterNode::new("node-a", keys[0].clone(), fail_db.clone())
+            .with_authorized_operators(m224_ops.clone());
+        fail_voter.arm_fail_next_persist_for_test();
+        assert!(
+            fail_voter.provision_genesis_signed(&shared_order).await.is_err(),
+            "Armed persistence failure must abort genesis provisioning!"
+        );
+        // Directly inspect durable `sys_mesh_voter_term` table: MUST have zero rows!
+        let _ = fail_voter.ensure_tables().await;
+        let mut resp = fail_db
+            .client
+            .query("SELECT * FROM sys_mesh_voter_term")
+            .await
+            .unwrap();
+        let rows: Vec<serde_json::Value> = resp.take(0).unwrap_or_default();
+        assert!(
+            rows.is_empty(),
+            "Failed genesis write MUST leave zero durable rows in sys_mesh_voter_term, found: {:?}",
+            rows
+        );
+        assert!(
+            fail_voter.genesis_audit_info("pool:m224-agree").await.unwrap().is_none(),
+            "genesis_audit_info must be None after failed write"
+        );
+        assert!(
+            fail_voter.genesis_agreement_receipt("pool:m224-agree").await.is_err(),
+            "genesis_agreement_receipt must fail closed after failed write"
+        );
+        assert!(
+            fail_voter
+                .prepare_term(&PrepareTermRequest {
+                    group_id: "pool:m224-agree".into(),
+                    epoch: 1,
+                    term: 1,
+                    leader_id: "coord-fail".into(),
+                    from_slot: 1,
+                })
+                .await
+                .is_err(),
+            "Epoch-1 prepare_term must fail closed after failed genesis write"
+        );
+        // Subsequent clean provisioning succeeds atomically!
+        assert_eq!(
+            fail_voter.provision_genesis_signed(&shared_order).await.unwrap(),
+            expected_gd
+        );
+        let ra_after = fail_voter.genesis_agreement_receipt("pool:m224-agree").await.unwrap();
+        assert_eq!(
+            verify_cluster_genesis_agreement(&shared_order, &[ra_after, rb, rc_ok]).unwrap(),
+            expected_gd
+        );
+    }
+    let _ = std::fs::remove_dir_all(&fail_dir);
 }

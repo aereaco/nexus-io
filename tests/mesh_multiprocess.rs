@@ -18,11 +18,11 @@
 
 use nexus_io::db::Database;
 use nexus_io::mesh::consensus::{
-    ConsensusMode, CoordinationGroup, DurableSlotDecision, EpochInstallReceipt, FencedLease,
-    FencedResourceGuard, GenesisProvisioningOrder, GroupMember, LeaseProposal,
-    MembershipEpochConfig, MembershipTransitionDecision, MembershipTransitionProposal,
-    PrepareTermRequest, SignedVote, SlotProposal, TermCertificate, TermPromise, VoteRequest,
-    VoterNode,
+    verify_cluster_genesis_agreement, ConsensusMode, CoordinationGroup, DurableSlotDecision,
+    EpochInstallReceipt, FencedLease, FencedResourceGuard, GenesisAgreementReceipt,
+    GenesisProvisioningOrder, GroupMember, LeaseProposal, MembershipEpochConfig,
+    MembershipTransitionDecision, MembershipTransitionProposal, PrepareTermRequest, SignedVote,
+    SlotProposal, TermCertificate, TermPromise, VoteRequest, VoterNode,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -69,7 +69,10 @@ enum VoterRpcReq {
 enum VoterRpcResp {
     VoteOk { vote: SignedVote },
     PromiseOk { promise: TermPromise },
-    GenesisProvisioned { genesis_digest: String },
+    GenesisProvisioned {
+        genesis_digest: String,
+        receipt: GenesisAgreementReceipt,
+    },
     EpochInstalled { receipt: EpochInstallReceipt },
     LockFound { entry: Option<(SignedVote, Option<SlotProposal>)> },
     ExecOk { accepted_epoch: u64 },
@@ -219,7 +222,17 @@ async fn run_voter_child() {
                 },
                 Ok(VoterRpcReq::AdminProvisionGenesis { order }) => {
                     match voter_c.provision_genesis_signed(&order).await {
-                        Ok(genesis_digest) => VoterRpcResp::GenesisProvisioned { genesis_digest },
+                        Ok(genesis_digest) => {
+                            match voter_c.genesis_agreement_receipt(&order.group_id).await {
+                                Ok(receipt) => VoterRpcResp::GenesisProvisioned {
+                                    genesis_digest,
+                                    receipt,
+                                },
+                                Err(e) => VoterRpcResp::Err {
+                                    message: e.to_string(),
+                                },
+                            }
+                        }
                         Err(e) => VoterRpcResp::Err { message: e.to_string() },
                     }
                 }
@@ -836,16 +849,26 @@ async fn five_process_autonomous_standby_recovery_and_host_clock_fencing() {
         &op_sk,
     )
     .unwrap();
+    let mut genesis_receipts = Vec::new();
     for addr in [&v_addr1, &v_addr2, &v_addr3] {
-        assert!(matches!(
-            send_voter_rpc(
-                addr,
-                &VoterRpcReq::AdminProvisionGenesis { order: valid_order.clone() },
-            )
-            .await,
-            VoterRpcResp::GenesisProvisioned { .. }
-        ));
+        match send_voter_rpc(
+            addr,
+            &VoterRpcReq::AdminProvisionGenesis { order: valid_order.clone() },
+        )
+        .await
+        {
+            VoterRpcResp::GenesisProvisioned { receipt, .. } => genesis_receipts.push(receipt),
+            other => panic!("Expected GenesisProvisioned with signed receipt, got {:?}", other),
+        }
     }
+    // Cluster-wide unanimous genesis agreement over TCP receipts:
+    // partial receipt set fails closed; unanimous set passes!
+    assert!(
+        verify_cluster_genesis_agreement(&valid_order, &genesis_receipts[0..2]).is_err(),
+        "Incomplete cluster genesis receipts over TCP must fail closed!"
+    );
+    verify_cluster_genesis_agreement(&valid_order, &genesis_receipts)
+        .expect("All 3 voter processes must cryptographically agree on the same genesis order");
     let conflicting_order = GenesisProvisioningOrder::new_signed(
         "pool:mp",
         ConsensusMode::CftFastPath,
