@@ -24,6 +24,11 @@ use nexus_io::mesh::consensus::{
     MembershipTransitionDecision, MembershipTransitionProposal, PrepareTermRequest, SignedVote,
     SlotProposal, TermCertificate, TermPromise, VoteRequest, VoterNode,
 };
+use nexus_io::mesh::transport::{
+    serve_framed_consensus_listener, BootstrapRpc, ConsensusRpc, ConsensusTransportConfig,
+    ExecutionRpc, FramedPeerTransport, MeshConsensusClient, WireRequest, WireResponse,
+    MAX_RPC_FRAME_BYTES,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -122,15 +127,95 @@ enum CoordRpcResp {
     Err { message: String },
 }
 
+fn to_wire_request(req: &VoterRpcReq) -> WireRequest {
+    match req {
+        VoterRpcReq::Vote(v) => WireRequest::Consensus(ConsensusRpc::Vote(v.clone())),
+        VoterRpcReq::PrepareTerm(p) => WireRequest::Consensus(ConsensusRpc::PrepareTerm(p.clone())),
+        VoterRpcReq::AdminProvisionGenesis { order } => {
+            WireRequest::Bootstrap(BootstrapRpc::ProvisionGenesis {
+                order: order.clone(),
+            })
+        }
+        VoterRpcReq::InstallMembershipEpoch {
+            decision,
+            prev_members,
+        } => WireRequest::Consensus(ConsensusRpc::InstallMembershipEpoch {
+            decision: decision.clone(),
+            prev_members: prev_members.clone(),
+        }),
+        VoterRpcReq::QueryLock {
+            group_id,
+            epoch,
+            slot,
+        } => WireRequest::Consensus(ConsensusRpc::QueryLock {
+            group_id: group_id.clone(),
+            epoch: *epoch,
+            slot: *slot,
+        }),
+        VoterRpcReq::InstallLeaseNow { lease, members } => {
+            WireRequest::Execution(ExecutionRpc::InstallLeaseNow {
+                lease: lease.clone(),
+                members: members.clone(),
+            })
+        }
+        VoterRpcReq::ExecLocalNow {
+            resource_key,
+            holder_node_id,
+            fencing_epoch,
+        } => WireRequest::Execution(ExecutionRpc::ExecLocalNow {
+            resource_key: resource_key.clone(),
+            holder_node_id: holder_node_id.clone(),
+            fencing_epoch: *fencing_epoch,
+        }),
+    }
+}
+
+fn from_wire_response(resp: WireResponse) -> VoterRpcResp {
+    match resp {
+        WireResponse::VoteOk { vote } => VoterRpcResp::VoteOk { vote },
+        WireResponse::PromiseOk { promise } => VoterRpcResp::PromiseOk { promise },
+        WireResponse::GenesisProvisioned {
+            genesis_digest,
+            receipt,
+        } => VoterRpcResp::GenesisProvisioned {
+            genesis_digest,
+            receipt,
+        },
+        WireResponse::GenesisReceipt { receipt } => VoterRpcResp::GenesisProvisioned {
+            genesis_digest: receipt.genesis_digest.clone(),
+            receipt,
+        },
+        WireResponse::EpochInstalled { receipt } => VoterRpcResp::EpochInstalled { receipt },
+        WireResponse::LockFound { entry } => VoterRpcResp::LockFound { entry },
+        WireResponse::ExecOk { accepted_epoch } => VoterRpcResp::ExecOk { accepted_epoch },
+        WireResponse::Rejected { reason } => VoterRpcResp::Err {
+            message: reason.to_string(),
+        },
+        WireResponse::Err { message } => VoterRpcResp::Err { message },
+    }
+}
+
 async fn send_voter_rpc(addr: &str, req: &VoterRpcReq) -> VoterRpcResp {
-    let mut stream = TcpStream::connect(addr).await.expect("connect to voter TCP socket");
-    let line = format!("{}\n", serde_json::to_string(req).unwrap());
-    stream.write_all(line.as_bytes()).await.unwrap();
-    stream.flush().await.unwrap();
-    let mut reader = BufReader::new(stream);
-    let mut resp_line = String::new();
-    reader.read_line(&mut resp_line).await.unwrap();
-    serde_json::from_str(resp_line.trim()).expect("valid VoterRpcResp JSON")
+    let mut peers = HashMap::new();
+    peers.insert(addr.to_string(), addr.to_string());
+    let cfg = ConsensusTransportConfig::default();
+    let transport = Arc::new(FramedPeerTransport::new(
+        peers,
+        cfg.connect_timeout,
+        cfg.max_frame_bytes,
+        cfg.max_in_flight_per_peer,
+    ));
+    let client = MeshConsensusClient::new(transport, cfg.clone());
+    let deadline = std::time::Instant::now() + cfg.round_timeout;
+    match client
+        .send_single_with_retry(addr, to_wire_request(req), deadline)
+        .await
+    {
+        Ok(resp) => from_wire_response(resp),
+        Err(e) => VoterRpcResp::Err {
+            message: e.to_string(),
+        },
+    }
 }
 
 async fn send_coord_rpc(addr: &str, req: &CoordRpcReq) -> CoordRpcResp {
@@ -145,19 +230,23 @@ async fn send_coord_rpc(addr: &str, req: &CoordRpcReq) -> CoordRpcResp {
 }
 
 async fn fan_out_votes_tcp(addrs: &[String], req: VoteRequest) -> Vec<SignedVote> {
-    let mut set = tokio::task::JoinSet::new();
-    for addr in addrs {
-        let a = addr.clone();
-        let r = req.clone();
-        set.spawn(async move { send_voter_rpc(&a, &VoterRpcReq::Vote(r)).await });
+    let mut peers = HashMap::new();
+    for a in addrs {
+        peers.insert(a.clone(), a.clone());
     }
-    let mut votes = Vec::new();
-    while let Some(res) = set.join_next().await {
-        if let Ok(VoterRpcResp::VoteOk { vote }) = res {
-            votes.push(vote);
-        }
+    let cfg = ConsensusTransportConfig::default();
+    let transport = Arc::new(FramedPeerTransport::new(
+        peers,
+        cfg.connect_timeout,
+        cfg.max_frame_bytes,
+        cfg.max_in_flight_per_peer,
+    ));
+    let client = MeshConsensusClient::new(transport, cfg);
+    let quorum = (addrs.len() / 2) + 1;
+    match client.collect_votes_quorum(addrs, req, quorum).await {
+        Ok(votes) => votes,
+        Err(_) => Vec::new(),
     }
-    votes
 }
 
 async fn run_voter_child() {
@@ -200,84 +289,13 @@ async fn run_voter_child() {
     use std::io::Write as _;
     std::io::stdout().flush().unwrap();
 
-    loop {
-        let Ok((socket, _)) = listener.accept().await else { break };
-        let voter_c = voter.clone();
-        let guard_c = guard.clone();
-        tokio::spawn(async move {
-            let (read_half, mut write_half) = socket.into_split();
-            let mut reader = BufReader::new(read_half);
-            let mut line = String::new();
-            if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
-                return;
-            }
-            let resp = match serde_json::from_str::<VoterRpcReq>(line.trim()) {
-                Ok(VoterRpcReq::Vote(vreq)) => match voter_c.cast_vote(&vreq).await {
-                    Ok(vote) => VoterRpcResp::VoteOk { vote },
-                    Err(e) => VoterRpcResp::Err { message: e.to_string() },
-                },
-                Ok(VoterRpcReq::PrepareTerm(preq)) => match voter_c.prepare_term(&preq).await {
-                    Ok(promise) => VoterRpcResp::PromiseOk { promise },
-                    Err(e) => VoterRpcResp::Err { message: e.to_string() },
-                },
-                Ok(VoterRpcReq::AdminProvisionGenesis { order }) => {
-                    match voter_c.provision_genesis_signed(&order).await {
-                        Ok(genesis_digest) => {
-                            match voter_c.genesis_agreement_receipt(&order.group_id).await {
-                                Ok(receipt) => VoterRpcResp::GenesisProvisioned {
-                                    genesis_digest,
-                                    receipt,
-                                },
-                                Err(e) => VoterRpcResp::Err {
-                                    message: e.to_string(),
-                                },
-                            }
-                        }
-                        Err(e) => VoterRpcResp::Err { message: e.to_string() },
-                    }
-                }
-                Ok(VoterRpcReq::InstallMembershipEpoch { decision, prev_members }) => {
-                    // NEVER call `install_genesis_epoch` from ordinary membership installation!
-                    let prev_cfg = MembershipEpochConfig {
-                        mode: decision.proposal.mode,
-                        members: prev_members.into_iter().map(|m| (m.node_id.clone(), m)).collect(),
-                    };
-                    match voter_c.install_membership_epoch(&decision, &prev_cfg).await {
-                        Ok(receipt) => VoterRpcResp::EpochInstalled { receipt },
-                        Err(e) => VoterRpcResp::Err { message: e.to_string() },
-                    }
-                }
-                Ok(VoterRpcReq::QueryLock { group_id, epoch, slot }) => {
-                    match voter_c.query_slot_lock(&group_id, epoch, slot).await {
-                        Ok(entry) => VoterRpcResp::LockFound { entry },
-                        Err(e) => VoterRpcResp::Err { message: e.to_string() },
-                    }
-                }
-                Ok(VoterRpcReq::InstallLeaseNow { lease, members }) => {
-                    let grp = CoordinationGroup::new(lease.group_id.clone(), lease.qc.mode, members);
-                    match guard_c.install_lease_now(&lease, &grp).await {
-                        Ok(accepted_epoch) => VoterRpcResp::ExecOk { accepted_epoch },
-                        Err(e) => VoterRpcResp::Err { message: e.to_string() },
-                    }
-                }
-                Ok(VoterRpcReq::ExecLocalNow {
-                    resource_key,
-                    holder_node_id,
-                    fencing_epoch,
-                }) => match guard_c
-                    .authorize_local_exec_now(&resource_key, &holder_node_id, fencing_epoch)
-                    .await
-                {
-                    Ok(accepted_epoch) => VoterRpcResp::ExecOk { accepted_epoch },
-                    Err(e) => VoterRpcResp::Err { message: e.to_string() },
-                },
-                Err(e) => VoterRpcResp::Err { message: e.to_string() },
-            };
-            let out = format!("{}\n", serde_json::to_string(&resp).unwrap());
-            let _ = write_half.write_all(out.as_bytes()).await;
-            let _ = write_half.flush().await;
-        });
-    }
+    serve_framed_consensus_listener(
+        listener,
+        Arc::new(voter),
+        Arc::new(guard),
+        MAX_RPC_FRAME_BYTES,
+    )
+    .await;
 }
 
 async fn run_coordinator_child() {

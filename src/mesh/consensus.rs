@@ -363,6 +363,134 @@ impl std::fmt::Display for GenesisAnchorError {
 
 impl std::error::Error for GenesisAnchorError {}
 
+/// Explicit clock-trust model enforced at the resource execution boundary (`FencedResourceGuard`).
+///
+/// Consensus safety (terms, votes, QCs, membership transitions, durable fencing epochs) **never**
+/// depends on wall-clock time. Wall-clock time is used strictly to derive a conservative initial
+/// remaining lifetime at lease installation, which is then enforced using a boot-local monotonic
+/// clock (`std::time::Instant`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum ClockSkewPolicy {
+    /// Bounded pairwise wall-clock offset and relative drift rate between participating nodes:
+    /// - `max_pairwise_skew_ms`: maximum wall-clock difference between any two participating
+    ///   clocks (e.g., `2 * max_utc_offset_ms` when each host is bounded within `±max_utc_offset`).
+    /// - `max_pairwise_drift_ppm`: maximum relative (pairwise) clock drift rate in parts-per-million
+    ///   between any two participating clocks across the full lease validity interval
+    ///   (`expires_at_ms - issued_at_ms`).
+    Bounded {
+        max_pairwise_skew_ms: u64,
+        max_pairwise_drift_ppm: u64,
+    },
+    /// Clock-skew bound cannot be established or trusted: **fail closed** for new lease
+    /// installation (never silently assume clocks are synchronized).
+    Untrusted,
+}
+
+impl ClockSkewPolicy {
+    pub const fn bounded(max_pairwise_skew_ms: u64, max_pairwise_drift_ppm: u64) -> Self {
+        Self::Bounded {
+            max_pairwise_skew_ms,
+            max_pairwise_drift_ppm,
+        }
+    }
+
+    pub const fn untrusted() -> Self {
+        Self::Untrusted
+    }
+
+    /// Compute the conservative initial remaining lifetime (in ms) from local wall-clock `now_wall_ms`,
+    /// deducting both `max_pairwise_skew_ms` and ceiling relative drift over the full lease validity
+    /// interval (`expires_at_ms - issued_at_ms`). Fails closed if `Untrusted` or if remaining == 0.
+    pub fn conservative_remaining_ms(
+        &self,
+        now_wall_ms: u64,
+        issued_at_ms: u64,
+        expires_at_ms: u64,
+    ) -> Result<u64> {
+        let Self::Bounded {
+            max_pairwise_skew_ms,
+            max_pairwise_drift_ppm,
+        } = *self
+        else {
+            anyhow::bail!(
+                "Clock-skew bound is untrusted/unestablished; failing closed for lease installation"
+            );
+        };
+        if expires_at_ms <= issued_at_ms {
+            anyhow::bail!("Invalid lease validity interval: expires_at_ms <= issued_at_ms");
+        }
+        let validity_interval_ms = expires_at_ms - issued_at_ms;
+        // Ceiling integer division for relative drift over the full lease validity interval.
+        let drift_margin_ms = ((validity_interval_ms as u128)
+            .saturating_mul(max_pairwise_drift_ppm as u128)
+            .saturating_add(999_999)
+            / 1_000_000) as u64;
+        let total_margin_ms = max_pairwise_skew_ms.saturating_add(drift_margin_ms);
+        let remaining = expires_at_ms
+            .saturating_sub(now_wall_ms)
+            .saturating_sub(total_margin_ms);
+        if remaining == 0 {
+            anyhow::bail!(
+                "Lease expired or within conservative clock-skew+drift safety margin (now={}, expires_at={}, margin={}ms)",
+                now_wall_ms,
+                expires_at_ms,
+                total_margin_ms
+            );
+        }
+        Ok(remaining)
+    }
+}
+
+/// Structured, typed authority rejection returned by an individual `VoterNode`.
+///
+/// Important protocol distinction: a `StaleTerm` rejection from one voter is an individual voter's
+/// durable observation — **not** proof that a quorum-certified term exists — and triggers
+/// conservative coordinator step-down until fresh quorum-backed authority is established.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum VoterRejectReason {
+    StaleTerm {
+        promised_term: u64,
+        promised_leader_id: Option<String>,
+    },
+    StaleEpoch {
+        min_active_epoch: u64,
+    },
+    EpochBarrier {
+        epoch: u64,
+        barrier_slot: u64,
+    },
+}
+
+impl std::fmt::Display for VoterRejectReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::StaleTerm {
+                promised_term,
+                promised_leader_id,
+            } => write!(
+                f,
+                "Stale term rejected (voter promised_term={}, leader={:?})",
+                promised_term, promised_leader_id
+            ),
+            Self::StaleEpoch { min_active_epoch } => {
+                write!(f, "Stale epoch rejected (voter min_active_epoch={})", min_active_epoch)
+            }
+            Self::EpochBarrier {
+                epoch,
+                barrier_slot,
+            } => write!(
+                f,
+                "Durable old-epoch log barrier at slot {} fences epoch {}",
+                barrier_slot, epoch
+            ),
+        }
+    }
+}
+
+impl std::error::Error for VoterRejectReason {}
+
 /// Verifiable, voter-signed receipt returned by `VoterNode::install_membership_epoch()`,
 /// cryptographically binding group, transition digest, voter identity, minimum active epoch,
 /// durable barrier slot, and a canonical digest of all unresolved post-transition old-epoch locks.
@@ -2209,12 +2337,10 @@ impl VoterNode {
             )
         })?;
         if req.epoch < state.min_active_epoch {
-            anyhow::bail!(
-                "Stale epoch {} rejected on voter '{}' (min_active_epoch={})",
-                req.epoch,
-                self.node_id,
-                state.min_active_epoch
-            );
+            return Err(VoterRejectReason::StaleEpoch {
+                min_active_epoch: state.min_active_epoch,
+            }
+            .into());
         }
         let epoch_cfg = state.installed_epochs.get(&req.epoch).ok_or_else(|| {
             anyhow!(
@@ -2249,16 +2375,34 @@ impl VoterNode {
             .bind(("epoch", req.epoch))
             .await?;
         let updated_rows: Vec<serde_json::Value> = upd.take(0).unwrap_or_default();
-        let committed_raw = updated_rows.first().ok_or_else(|| {
-            anyhow!(
+        let Some(committed_raw) = updated_rows.first() else {
+            if let Ok(Some(cur)) = self.load_term_state(&req.group_id).await {
+                if req.epoch < cur.min_active_epoch {
+                    return Err(VoterRejectReason::StaleEpoch {
+                        min_active_epoch: cur.min_active_epoch,
+                    }
+                    .into());
+                }
+                if cur.promised_term > req.term
+                    || (cur.promised_term == req.term
+                        && cur.promised_leader_id.as_deref() != Some(req.leader_id.as_str()))
+                {
+                    return Err(VoterRejectReason::StaleTerm {
+                        promised_term: cur.promised_term,
+                        promised_leader_id: cur.promised_leader_id,
+                    }
+                    .into());
+                }
+            }
+            anyhow::bail!(
                 "Atomic term promise rejected on voter '{}' for (group={}, epoch={}, term={}, leader={}): stale epoch/term or term already promised to another leader",
                 self.node_id,
                 req.group_id,
                 req.epoch,
                 req.term,
                 req.leader_id
-            )
-        })?;
+            );
+        };
         let committed_state: DurableVoterTermState =
             serde_json::from_value(committed_raw.clone()).map_err(|e| {
                 anyhow!("Failed to parse committed voter term state: {}", e)
@@ -2469,23 +2613,18 @@ impl VoterNode {
                 )
             })?;
             if req.epoch < state.min_active_epoch {
-                anyhow::bail!(
-                    "Stale epoch {} rejected on voter '{}' (min_active_epoch={})",
-                    req.epoch,
-                    self.node_id,
-                    state.min_active_epoch
-                );
+                return Err(VoterRejectReason::StaleEpoch {
+                    min_active_epoch: state.min_active_epoch,
+                }
+                .into());
             }
             if let Some(&barrier_slot) = state.epoch_barriers.get(&req.epoch) {
                 if req.slot > barrier_slot {
-                    anyhow::bail!(
-                        "Durable old-epoch log barrier at slot {} on voter '{}' fences vote for ({}, epoch={}, slot={})",
+                    return Err(VoterRejectReason::EpochBarrier {
+                        epoch: req.epoch,
                         barrier_slot,
-                        self.node_id,
-                        req.group_id,
-                        req.epoch,
-                        req.slot
-                    );
+                    }
+                    .into());
                 }
             }
             let epoch_cfg = state.installed_epochs.get(&req.epoch).ok_or_else(|| {
@@ -2508,14 +2647,11 @@ impl VoterNode {
             if req.term != state.promised_term
                 || state.promised_leader_id.as_deref() != Some(req_leader)
             {
-                anyhow::bail!(
-                    "VoteRequest (term={}, leader={}) does not match active promise (term={}, leader={:?}) on voter '{}'",
-                    req.term,
-                    req_leader,
-                    state.promised_term,
-                    state.promised_leader_id,
-                    self.node_id
-                );
+                return Err(VoterRejectReason::StaleTerm {
+                    promised_term: state.promised_term,
+                    promised_leader_id: state.promised_leader_id.clone(),
+                }
+                .into());
             }
             let cert = req.term_cert.as_ref().ok_or_else(|| {
                 anyhow!(
@@ -2543,31 +2679,26 @@ impl VoterNode {
             }
         } else if let Some(ref state) = term_state_opt {
             if req.epoch < state.min_active_epoch {
-                anyhow::bail!(
-                    "Stale epoch {} rejected on voter '{}' (min_active_epoch={})",
-                    req.epoch,
-                    self.node_id,
-                    state.min_active_epoch
-                );
+                return Err(VoterRejectReason::StaleEpoch {
+                    min_active_epoch: state.min_active_epoch,
+                }
+                .into());
             }
             if let Some(&barrier_slot) = state.epoch_barriers.get(&req.epoch) {
                 if req.slot > barrier_slot {
-                    anyhow::bail!(
-                        "Durable old-epoch log barrier at slot {} on voter '{}' fences vote for ({}, epoch={}, slot={})",
+                    return Err(VoterRejectReason::EpochBarrier {
+                        epoch: req.epoch,
                         barrier_slot,
-                        self.node_id,
-                        req.group_id,
-                        req.epoch,
-                        req.slot
-                    );
+                    }
+                    .into());
                 }
             }
             if state.promised_term > 0 {
-                anyhow::bail!(
-                    "Unfenced term-0 VoteRequest rejected on voter '{}' (promised_term={})",
-                    self.node_id,
-                    state.promised_term
-                );
+                return Err(VoterRejectReason::StaleTerm {
+                    promised_term: state.promised_term,
+                    promised_leader_id: state.promised_leader_id.clone(),
+                }
+                .into());
             }
         }
 
@@ -2772,19 +2903,37 @@ impl VoterNode {
     }
 }
 
+#[derive(Clone)]
+struct CachedFenceLease {
+    rec: AcceptedFenceRecord,
+    /// Boot-local monotonic execution deadline derived from conservative wall-clock conversion at
+    /// installation time. `None` when loaded cold from durable storage after a process restart
+    /// (invalidating execution authority until fresh lease validation/reinstallation succeeds).
+    monotonic_deadline: Option<std::time::Instant>,
+}
+
 /// Authenticated resource-boundary fencing guard enforced directly at the protected resource.
 #[derive(Clone)]
 pub struct FencedResourceGuard {
     db: Arc<Database>,
-    local_accepted: Arc<RwLock<HashMap<String, AcceptedFenceRecord>>>,
+    clock_skew_policy: ClockSkewPolicy,
+    local_accepted: Arc<RwLock<HashMap<String, CachedFenceLease>>>,
 }
 
 impl FencedResourceGuard {
     pub fn new(db: Arc<Database>) -> Self {
         Self {
             db,
+            clock_skew_policy: ClockSkewPolicy::bounded(0, 0),
             local_accepted: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    /// Configure an explicit clock-skew and relative-drift trust policy for lease installation.
+    /// Passing `ClockSkewPolicy::Untrusted` fails closed for all new lease installations.
+    pub fn with_clock_skew_policy(mut self, policy: ClockSkewPolicy) -> Self {
+        self.clock_skew_policy = policy;
+        self
     }
 
     pub async fn ensure_tables(&self) -> Result<()> {
@@ -2796,24 +2945,35 @@ impl FencedResourceGuard {
         Ok(())
     }
 
-    /// Production entrypoint: uses the trusted resource host's own wall clock (`now_ms()`).
+    /// Production entrypoint: converts conservative remaining lifetime using the trusted resource
+    /// host's own wall clock (`now_ms()`) and `ClockSkewPolicy`, then binds a boot-local monotonic
+    /// `Instant` deadline.
     pub async fn install_lease_now(
         &self,
         lease: &FencedLease,
         group: &CoordinationGroup,
     ) -> Result<u64> {
-        self.install_lease_internal(lease, group, now_ms()).await
+        self.install_lease_internal(lease, group, now_ms(), std::time::Instant::now())
+            .await
     }
 
-    /// Production hot-path entrypoint: uses the trusted resource host's own wall clock (`now_ms()`).
+    /// Production hot-path entrypoint: enforces monotonic fencing epoch + boot-local monotonic
+    /// `Instant` deadline (immune to subsequent backward wall-clock jumps, and fails closed after
+    /// restart until fresh lease validation succeeds).
     pub async fn authorize_local_exec_now(
         &self,
         resource_key: &str,
         holder_node_id: &str,
         fencing_epoch: u64,
     ) -> Result<u64> {
-        self.authorize_local_exec_internal(resource_key, holder_node_id, fencing_epoch, now_ms())
-            .await
+        self.authorize_local_exec_internal(
+            resource_key,
+            holder_node_id,
+            fencing_epoch,
+            std::time::Instant::now(),
+            None,
+        )
+        .await
     }
 
     /// Deterministic clock entrypoint strictly for tests (`*_for_test` naming prevents accidental production use).
@@ -2823,7 +2983,21 @@ impl FencedResourceGuard {
         group: &CoordinationGroup,
         now: u64,
     ) -> Result<u64> {
-        self.install_lease_internal(lease, group, now).await
+        self.install_lease_internal(lease, group, now, std::time::Instant::now())
+            .await
+    }
+
+    /// Deterministic dual-clock entrypoint strictly for tests: separates wall-clock installation
+    /// timestamp (`wall_now_ms`) from monotonic clock instant (`mono_now`).
+    pub async fn install_lease_with_clocks_for_test(
+        &self,
+        lease: &FencedLease,
+        group: &CoordinationGroup,
+        wall_now_ms: u64,
+        mono_now: std::time::Instant,
+    ) -> Result<u64> {
+        self.install_lease_internal(lease, group, wall_now_ms, mono_now)
+            .await
     }
 
     /// Deterministic clock entrypoint strictly for tests.
@@ -2834,8 +3008,33 @@ impl FencedResourceGuard {
         fencing_epoch: u64,
         now: u64,
     ) -> Result<u64> {
-        self.authorize_local_exec_internal(resource_key, holder_node_id, fencing_epoch, now)
-            .await
+        self.authorize_local_exec_internal(
+            resource_key,
+            holder_node_id,
+            fencing_epoch,
+            std::time::Instant::now(),
+            Some(now),
+        )
+        .await
+    }
+
+    /// Deterministic monotonic-clock entrypoint strictly for tests: enforces ONLY monotonic deadline
+    /// (independent of any wall-clock jump after installation).
+    pub async fn authorize_local_exec_monotonic_for_test(
+        &self,
+        resource_key: &str,
+        holder_node_id: &str,
+        fencing_epoch: u64,
+        mono_now: std::time::Instant,
+    ) -> Result<u64> {
+        self.authorize_local_exec_internal(
+            resource_key,
+            holder_node_id,
+            fencing_epoch,
+            mono_now,
+            None,
+        )
+        .await
     }
 
     async fn install_lease_internal(
@@ -2843,6 +3042,7 @@ impl FencedResourceGuard {
         lease: &FencedLease,
         group: &CoordinationGroup,
         now: u64,
+        mono_now: std::time::Instant,
     ) -> Result<u64> {
         if lease.group_id != group.group_id {
             anyhow::bail!(
@@ -2865,9 +3065,15 @@ impl FencedResourceGuard {
                 group.max_lease_ttl_ms
             );
         }
-        if now >= lease.expires_at_ms {
-            anyhow::bail!("Cannot install expired lease '{}' at resource boundary", lease.lease_id);
-        }
+        let conservative_remaining_ms = self.clock_skew_policy.conservative_remaining_ms(
+            now,
+            lease.issued_at_ms,
+            lease.expires_at_ms,
+        )?;
+        let bounded_remaining_ms = conservative_remaining_ms.min(group.max_lease_ttl_ms);
+        let monotonic_deadline =
+            mono_now + std::time::Duration::from_millis(bounded_remaining_ms);
+
         group.verify_qc(&lease.qc)?;
         let expected_digest = lease.canonical_digest();
         if lease.qc.proposal_hash != expected_digest {
@@ -2914,9 +3120,10 @@ impl FencedResourceGuard {
                 .query(
                     "UPDATE type::record('sys_mesh_resource_fence', $id) \
                      SET holder_node_id = $holder, highest_epoch = $ep, expires_at_ms = $exp, lease_id = $lid, lease_digest = $dig, updated_at_ms = $now \
-                     WHERE highest_epoch < $ep OR (highest_epoch == $ep AND lease_id == $lid AND lease_digest == $dig);",
+                     WHERE highest_epoch < $ep OR (highest_epoch == $ep AND lease_id == $lid AND lease_digest == $dig AND holder_node_id == $holder AND resource_key == $rkey);",
                 )
                 .bind(("id", key))
+                .bind(("rkey", lease.resource_key.clone()))
                 .bind(("holder", lease.holder_node_id.clone()))
                 .bind(("ep", lease.fencing_epoch))
                 .bind(("exp", lease.expires_at_ms))
@@ -2936,7 +3143,13 @@ impl FencedResourceGuard {
         }
 
         if let Ok(mut map) = self.local_accepted.write() {
-            map.insert(lease.resource_key.clone(), rec);
+            map.insert(
+                lease.resource_key.clone(),
+                CachedFenceLease {
+                    rec,
+                    monotonic_deadline: Some(monotonic_deadline),
+                },
+            );
         }
         Ok(lease.fencing_epoch)
     }
@@ -2946,10 +3159,12 @@ impl FencedResourceGuard {
         resource_key: &str,
         holder_node_id: &str,
         fencing_epoch: u64,
-        now: u64,
+        mono_now: std::time::Instant,
+        test_wall_now_override: Option<u64>,
     ) -> Result<u64> {
         if let Ok(map) = self.local_accepted.read() {
-            if let Some(rec) = map.get(resource_key) {
+            if let Some(entry) = map.get(resource_key) {
+                let rec = &entry.rec;
                 if fencing_epoch < rec.highest_epoch {
                     anyhow::bail!(
                         "Stale fencing_epoch {} rejected on hot path (highest accepted: {})",
@@ -2966,8 +3181,23 @@ impl FencedResourceGuard {
                         rec.highest_epoch
                     );
                 }
-                if now >= rec.expires_at_ms {
-                    anyhow::bail!("Installed lease '{}' has expired", rec.lease_id);
+                let Some(deadline) = entry.monotonic_deadline else {
+                    anyhow::bail!(
+                        "Resource host restarted; execution authority for '{}' (epoch={}) is invalidated until fresh lease validation",
+                        resource_key,
+                        rec.highest_epoch
+                    );
+                };
+                if mono_now >= deadline {
+                    anyhow::bail!(
+                        "Installed lease '{}' has expired (boot-local monotonic deadline reached)",
+                        rec.lease_id
+                    );
+                }
+                if let Some(wall_now) = test_wall_now_override {
+                    if wall_now >= rec.expires_at_ms {
+                        anyhow::bail!("Installed lease '{}' has expired", rec.lease_id);
+                    }
                 }
                 return Ok(rec.highest_epoch);
             }
@@ -2985,19 +3215,31 @@ impl FencedResourceGuard {
             .first()
             .and_then(|v| serde_json::from_value(v.clone()).ok())
             .ok_or_else(|| anyhow!("No authenticated lease installed for '{}'", resource_key))?;
+        // Cold reload after resource-host restart: preserve durable `highest_epoch` for monotonic
+        // fencing (I2), but invalidate boot-local execution authority until fresh lease validation
+        // succeeds (I6: never reconstruct a monotonic deadline from persisted wall-clock expiry!).
         if let Ok(mut map) = self.local_accepted.write() {
-            map.insert(resource_key.to_string(), rec.clone());
+            map.insert(
+                resource_key.to_string(),
+                CachedFenceLease {
+                    rec: rec.clone(),
+                    monotonic_deadline: None,
+                },
+            );
         }
-        if fencing_epoch != rec.highest_epoch || rec.holder_node_id != holder_node_id || now >= rec.expires_at_ms {
+        if fencing_epoch < rec.highest_epoch {
             anyhow::bail!(
-                "Resource boundary rejected execution by '{}' at epoch {} (installed: '{}' @ {})",
-                holder_node_id,
+                "Stale fencing_epoch {} rejected after restart (highest durable epoch: {})",
                 fencing_epoch,
-                rec.holder_node_id,
                 rec.highest_epoch
             );
         }
-        Ok(rec.highest_epoch)
+        anyhow::bail!(
+            "Resource host restarted; execution authority for '{}' (holder='{}', epoch={}) is invalidated until fresh lease validation",
+            resource_key,
+            rec.holder_node_id,
+            rec.highest_epoch
+        )
     }
 }
 
@@ -3008,9 +3250,15 @@ pub struct CoordinationGroup {
     pub mode: ConsensusMode,
     pub membership_epoch: u64,
     pub current_term: u64,
+    /// Highest term observed from an individual voter's `StaleTerm` rejection (distinct from a
+    /// quorum-certified `current_term`; forces conservative step-down and higher candidate term).
+    pub highest_observed_term: u64,
     pub active_term_cert: Option<TermCertificate>,
     pub next_slot: u64,
     pub max_lease_ttl_ms: u64,
+    /// Conservative pairwise clock-skew guardband enforced before superseding another holder's
+    /// lease on wall-clock expiration.
+    pub max_pairwise_skew_ms: u64,
     pub members: HashMap<String, GroupMember>,
     /// Durable per-epoch membership snapshots so historical decisions validate against their
     /// original membership epoch even after subsequent reconfigurations.
@@ -3041,9 +3289,11 @@ impl CoordinationGroup {
             mode,
             membership_epoch: 1,
             current_term: 0,
+            highest_observed_term: 0,
             active_term_cert: None,
             next_slot: 1,
             max_lease_ttl_ms: 300_000,
+            max_pairwise_skew_ms: 0,
             members: map,
             membership_history,
             active_leases: HashMap::new(),
@@ -5131,13 +5381,19 @@ impl CoordinationGroup {
             );
         }
         if let Some(existing) = self.active_leases.get(resource_key) {
-            if existing.expires_at_ms > now && existing.holder_node_id != holder_node_id {
+            if existing
+                .expires_at_ms
+                .saturating_add(self.max_pairwise_skew_ms)
+                > now
+                && existing.holder_node_id != holder_node_id
+            {
                 anyhow::bail!(
-                    "Resource '{}' is exclusively leased by '{}' (fencing_epoch={}) until {}",
+                    "Resource '{}' is exclusively leased by '{}' (fencing_epoch={}) until {} (+{}ms skew guardband)",
                     resource_key,
                     existing.holder_node_id,
                     existing.fencing_epoch,
-                    existing.expires_at_ms
+                    existing.expires_at_ms,
+                    self.max_pairwise_skew_ms
                 );
             }
         }
@@ -5227,6 +5483,28 @@ impl CoordinationGroup {
         self.max_fencing_epoch.insert(resource_key.to_string(), next_fencing);
         self.active_leases.insert(resource_key.to_string(), lease.clone());
         Ok(lease)
+    }
+
+    /// Configure conservative pairwise clock-skew guardband for cross-holder lease superseding.
+    pub fn with_max_pairwise_skew_ms(mut self, max_pairwise_skew_ms: u64) -> Self {
+        self.max_pairwise_skew_ms = max_pairwise_skew_ms;
+        self
+    }
+
+    /// Conservative step-down upon receiving an authenticated higher-term rejection from an
+    /// individual voter. Immediately invalidates `active_term_cert` and records
+    /// `highest_observed_term` **without** treating a single voter's observation as proof of a
+    /// quorum-certified term; resuming requires establishing a new quorum-backed term via Phase 1.
+    pub fn step_down_on_observed_higher_term(&mut self, observed_term: u64) {
+        self.active_term_cert = None;
+        self.highest_observed_term = self.highest_observed_term.max(observed_term);
+    }
+
+    /// Next monotonic candidate term strictly above both `current_term` and `highest_observed_term`.
+    pub fn next_candidate_term(&self) -> u64 {
+        self.current_term
+            .max(self.highest_observed_term)
+            .saturating_add(1)
     }
 
     pub fn expire_lease_for_fault(&mut self, resource_key: &str, now: u64) {

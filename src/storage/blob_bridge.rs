@@ -152,6 +152,13 @@ pub struct BlobBridge {
 }
 
 impl BlobBridge {
+    /// Expose the shared Iroh/QUIC `Endpoint` so `IrohConsensusProtocol` / `IrohConsensusTransport`
+    /// reuse the existing peer identity, QUIC streams, and NAT traversal without a parallel stack.
+    #[cfg(feature = "storage-p2p")]
+    pub fn iroh_endpoint(&self) -> Endpoint {
+        self.node.endpoint.clone()
+    }
+
     pub async fn new(db: Arc<Database>) -> Result<Self> {
         let dir = std::env::var("NEXUS_DATA_DIR").unwrap_or_else(|_| ".nexus".to_string());
         Self::new_in(db, dir).await
