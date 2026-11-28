@@ -19,16 +19,16 @@
 use anyhow::{anyhow, Result};
 use nexus_io::db::Database;
 use nexus_io::mesh::consensus::{
-    ClockSkewPolicy, ConsensusMode, CoordinationGroup, FencedResourceGuard,
-    GenesisProvisioningOrder, GroupMember, LeaseProposal, MembershipEpochConfig,
-    MembershipTransitionProposal, PrepareTermRequest, SlotProposal, TermCertificate, VoteRequest,
-    VoterNode,
+    sign_vote_raw_in_term, ClockSkewPolicy, ConsensusMode, CoordinationGroup, FencedLease,
+    FencedResourceGuard, GenesisProvisioningOrder, GroupMember, LeaseProposal,
+    MembershipEpochConfig, MembershipTransitionProposal, PrepareTermRequest, QuorumCertificate,
+    TermCertificate, VoteRequest, VoterNode,
 };
 use nexus_io::mesh::transport::{
     read_bounded_frame, serve_framed_consensus_listener, write_bounded_frame, ConsensusPeerChannel,
-    ConsensusRpc, ConsensusTransportConfig, ConsensusTransportError, FramedPeerTransport,
-    MeshConsensusClient, WireEnvelope, WireRequest, WireResponse, MAX_RPC_FRAME_BYTES,
-    WIRE_PROTOCOL_VERSION,
+    ConsensusRpc, ConsensusTransportConfig, ConsensusTransportError, ExecutionRpc,
+    FramedPeerTransport, MeshConsensusClient, ServerTransportLimits, WireEnvelope, WireRequest,
+    WireResponse, MAX_RPC_FRAME_BYTES, WIRE_PROTOCOL_VERSION,
 };
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -50,6 +50,10 @@ struct FaultState {
     drop_next_response_peers: HashMap<String, usize>,
     /// Peers returning a deliberately wrong correlation ID once (simulates late/stale reply).
     corrupt_next_req_id_peers: HashSet<String>,
+    /// Peers whose next promise/vote has its `voter_node_id` spoofed to another voter.
+    spoof_voter_id_peers: HashMap<String, String>,
+    /// Peers whose next promise/vote has its Ed25519 signature corrupted.
+    corrupt_sig_peers: HashSet<String>,
     /// Per-peer artificial delay.
     delay_ms: HashMap<String, u64>,
     /// Counter of total fault-injected transport attempts.
@@ -128,6 +132,27 @@ impl<C: ConsensusPeerChannel> ConsensusPeerChannel for FaultInjectingChannel<C> 
             if corrupt_id {
                 reply.request_id = reply.request_id.wrapping_add(9999);
             }
+            let (spoof_id, corrupt_sig) = {
+                let mut st = self.faults.write().unwrap();
+                (
+                    st.spoof_voter_id_peers.remove(peer_id),
+                    st.corrupt_sig_peers.remove(peer_id),
+                )
+            };
+            if let Some(fake_vid) = spoof_id {
+                match &mut reply.body {
+                    WireResponse::PromiseOk { promise } => promise.voter_node_id = fake_vid,
+                    WireResponse::VoteOk { vote } => vote.voter_node_id = fake_vid,
+                    _ => {}
+                }
+            }
+            if corrupt_sig {
+                match &mut reply.body {
+                    WireResponse::PromiseOk { promise } => promise.signature = "forged_sig".into(),
+                    WireResponse::VoteOk { vote } => vote.signature = "forged_sig".into(),
+                    _ => {}
+                }
+            }
             Ok(reply)
         })
     }
@@ -188,7 +213,9 @@ async fn spawn_test_cluster(group_id: &str, count: usize) -> TestCluster {
         let voter = Arc::new(
             VoterNode::new(nid.clone(), sk, db.clone()).with_authorized_operators(ops.clone()),
         );
-        let guard = Arc::new(FencedResourceGuard::new(db));
+        let guard = Arc::new(
+            FencedResourceGuard::new(db).with_clock_skew_policy(ClockSkewPolicy::bounded(0, 0)),
+        );
         voter.provision_genesis_signed(&order).await.unwrap();
         receipts.push(voter.genesis_agreement_receipt(group_id).await.unwrap());
 
@@ -198,7 +225,7 @@ async fn spawn_test_cluster(group_id: &str, count: usize) -> TestCluster {
             listener,
             voter.clone(),
             guard,
-            MAX_RPC_FRAME_BYTES,
+            ServerTransportLimits::default(),
         ));
         server_handles.push(h);
         peer_ids.push(nid.clone());
@@ -253,6 +280,15 @@ async fn m3_wan_partitions_quorum_safety_timeouts_stepdown_and_dual_quorum() {
     .await
     .unwrap();
     let quorum = coord.quorum_size(); // 2 of 3
+    let epoch1_cfg = MembershipEpochConfig {
+        mode: ConsensusMode::CftFastPath,
+        members: cluster
+            .members
+            .iter()
+            .cloned()
+            .map(|m| (m.node_id.clone(), m))
+            .collect(),
+    };
     let t0 = CoordinationGroup::now_ms();
 
     // 1. PARTIAL DURABLE PREPARE (I3):
@@ -272,7 +308,7 @@ async fn m3_wan_partitions_quorum_safety_timeouts_stepdown_and_dual_quorum() {
         from_slot: 1,
     };
     let err_t2 = client
-        .prepare_term_quorum(&cluster.peer_ids, prep_t2, ConsensusMode::CftFastPath, quorum)
+        .prepare_term_quorum(&cluster.peer_ids, prep_t2, &epoch1_cfg, quorum)
         .await
         .unwrap_err();
     assert!(
@@ -315,7 +351,7 @@ async fn m3_wan_partitions_quorum_safety_timeouts_stepdown_and_dual_quorum() {
                 leader_id: "coord-a".into(),
                 from_slot: 1,
             },
-            ConsensusMode::CftFastPath,
+            &epoch1_cfg,
             quorum,
         )
         .await
@@ -347,7 +383,7 @@ async fn m3_wan_partitions_quorum_safety_timeouts_stepdown_and_dual_quorum() {
     };
     let vreq_s1 = VoteRequest::for_lease(1, 1, lease_s1.clone()).with_term(3, "coord-a", cert_t3.clone());
     let votes_s1 = client
-        .collect_votes_quorum(&cluster.peer_ids, vreq_s1, quorum)
+        .collect_votes_quorum(&cluster.peer_ids, vreq_s1, &epoch1_cfg, quorum)
         .await
         .unwrap();
     let committed_s1 = coord
@@ -375,18 +411,19 @@ async fn m3_wan_partitions_quorum_safety_timeouts_stepdown_and_dual_quorum() {
         VoteRequest::for_lease(1, 1, conflict_s1).with_term(3, "coord-a", cert_t3.clone());
     assert!(
         client
-            .collect_votes_quorum(&cluster.peer_ids, conflict_req, quorum)
+            .collect_votes_quorum(&cluster.peer_ids, conflict_req, &epoch1_cfg, quorum)
             .await
             .is_err(),
         "Conflicting slot-1 proposal at term 3 must be rejected!"
     );
 
-    // 4. MINORITY HIGHER-TERM OBSERVATION & CONSERVATIVE STEP-DOWN (I5):
+    // 4. MINORITY HIGHER-TERM OBSERVATION & PRODUCTION COORDINATOR STEP-DOWN (I5 + M3.6):
     //    Heal node-3; ONLY node-1 durably promises term 4 (no term-4 quorum exists!).
-    //    Partition node-2 & node-3 briefly so coord-a (at term 3) gets StaleTerm(4) from node-1.
-    //    Verify coord-a steps down (clears active_term_cert) WITHOUT treating term 4 as
-    //    quorum-certified (`current_term` stays 3, `highest_observed_term` becomes 4,
-    //    `next_candidate_term()` == 5), then heals and establishes quorum-backed term 5!
+    //    Partition node-2 & node-3 briefly so coord-a (at term 3) calls production
+    //    `propose_and_commit_lease_with_quorum()` and receives StaleTerm(4) from node-1.
+    //    Verify production workflow AUTOMATICALLY clears active_term_cert WITHOUT treating
+    //    term 4 as quorum-certified (`current_term` stays 3, `highest_observed_term` == 4),
+    //    blocks a follow-up Phase-2 call, then establishes term 5 via `prepare_term_for_coordinator`!
     {
         let mut st = faults.write().unwrap();
         st.blackholed_peers.clear();
@@ -413,61 +450,51 @@ async fn m3_wan_partitions_quorum_safety_timeouts_stepdown_and_dual_quorum() {
         issued_at_ms: t0,
         expires_at_ms: t0 + 60_000,
     };
-    let stale_vreq =
-        VoteRequest::for_lease(1, 2, lease_s2.clone()).with_term(3, "coord-a", cert_t3.clone());
     let stale_err = client
-        .collect_votes_quorum(&cluster.peer_ids, stale_vreq, quorum)
+        .propose_and_commit_lease_with_quorum(&mut coord, &cluster.peer_ids, "coord-a", &lease_s2, t0)
         .await
         .unwrap_err();
-    match stale_err {
-        ConsensusTransportError::StaleAuthority {
-            highest_observed_term: Some(obs_term),
-            ..
-        } => {
-            assert_eq!(obs_term, 4);
-            coord.step_down_on_observed_higher_term(obs_term);
-            assert!(
-                coord.active_term_cert.is_none(),
-                "Higher-term observation MUST clear active_term_cert"
-            );
-            assert_eq!(
-                coord.current_term, 3,
-                "Single voter's higher-term observation MUST NOT be treated as quorum-certified current_term"
-            );
-            assert_eq!(coord.highest_observed_term, 4);
-            assert_eq!(coord.next_candidate_term(), 5);
-        }
-        other => panic!("Expected StaleAuthority(term=4), got {:?}", other),
-    }
+    assert!(
+        matches!(stale_err, ConsensusTransportError::StaleAuthority { highest_observed_term: Some(4), .. }),
+        "Expected StaleAuthority(term=4), got {:?}",
+        stale_err
+    );
+    assert!(
+        coord.active_term_cert.is_none(),
+        "Production coordinator workflow MUST automatically clear active_term_cert on StaleAuthority"
+    );
+    assert_eq!(
+        coord.current_term, 3,
+        "Single voter's higher-term observation MUST NOT be treated as quorum-certified current_term"
+    );
+    assert_eq!(coord.highest_observed_term, 4);
+    assert_eq!(coord.next_candidate_term(), 5);
+    // Subsequent Phase-2 attempt MUST fail closed until Phase 1 establishes fresh authority!
+    assert!(
+        client
+            .propose_and_commit_lease_with_quorum(&mut coord, &cluster.peer_ids, "coord-a", &lease_s2, t0)
+            .await
+            .is_err(),
+        "Stepped-down coordinator MUST refuse Phase-2 commits until Phase 1 succeeds"
+    );
 
     // 5. LATE / CORRUPTED CORRELATION-ID RESPONSE & FLAPPING PEER RECOVERY:
     //    Heal all peers, inject a corrupted correlation ID once on node-2 + flap node-3,
-    //    verify client discards mismatched correlation ID, retries idempotently, and forms term 5!
+    //    verify `prepare_term_for_coordinator()` discards mismatched correlation ID, retries
+    //    idempotently, and forms term 5!
     {
         let mut st = faults.write().unwrap();
         st.blocked_peers.clear();
         st.corrupt_next_req_id_peers.insert("node-2".into());
         st.drop_next_response_peers.insert("node-3".into(), 1);
     }
-    let next_term = coord.next_candidate_term(); // 5
     let cert_t5 = client
-        .prepare_term_quorum(
-            &cluster.peer_ids,
-            PrepareTermRequest {
-                group_id: cluster.group_id.clone(),
-                epoch: 1,
-                term: next_term,
-                leader_id: "coord-a".into(),
-                from_slot: 1,
-            },
-            ConsensusMode::CftFastPath,
-            quorum,
-        )
+        .prepare_term_for_coordinator(&mut coord, &cluster.peer_ids, "coord-a")
         .await
         .unwrap();
     assert_eq!(cert_t5.term, 5);
-    coord.current_term = 5;
-    coord.active_term_cert = Some(cert_t5.clone());
+    assert_eq!(coord.current_term, 5);
+    assert!(coord.active_term_cert.is_some());
 
     // 6. RECOVERY LOCK COLLECTION WITH UNAVAILABLE NONESSENTIAL PEER:
     //    Blackhole node-3; query_slot_locks_for_recovery still gathers locks from reachable
@@ -511,7 +538,7 @@ async fn m3_wan_partitions_quorum_safety_timeouts_stepdown_and_dual_quorum() {
         .unwrap()
         .with_term(5, "coord-a", cert_t5);
     let m_votes = client
-        .collect_votes_quorum(&cluster.peer_ids, mv_req, quorum)
+        .collect_votes_quorum(&cluster.peer_ids, mv_req, &epoch1_cfg, quorum)
         .await
         .unwrap();
     let mdec = coord
@@ -566,6 +593,16 @@ async fn m3_concurrent_quorum_rounds_at_most_one_commits() {
     .await
     .unwrap();
 
+    let epoch1_cfg = MembershipEpochConfig {
+        mode: ConsensusMode::CftFastPath,
+        members: cluster
+            .members
+            .iter()
+            .cloned()
+            .map(|m| (m.node_id.clone(), m))
+            .collect(),
+    };
+
     // Two coordinators race term 1 concurrently -> at most ONE can form a TermCertificate!
     let (res_a, res_b) = tokio::join!(
         client_a.prepare_term_quorum(
@@ -577,7 +614,7 @@ async fn m3_concurrent_quorum_rounds_at_most_one_commits() {
                 leader_id: "coord-a".into(),
                 from_slot: 1,
             },
-            ConsensusMode::CftFastPath,
+            &epoch1_cfg,
             2,
         ),
         client_b.prepare_term_quorum(
@@ -589,7 +626,7 @@ async fn m3_concurrent_quorum_rounds_at_most_one_commits() {
                 leader_id: "coord-b".into(),
                 from_slot: 1,
             },
-            ConsensusMode::CftFastPath,
+            &epoch1_cfg,
             2,
         ),
     );
@@ -614,7 +651,7 @@ async fn m3_concurrent_quorum_rounds_at_most_one_commits() {
                         leader_id: "coord-a".into(),
                         from_slot: 1,
                     },
-                    ConsensusMode::CftFastPath,
+                    &epoch1_cfg,
                     2,
                 )
                 .await
@@ -637,6 +674,7 @@ async fn m3_concurrent_quorum_rounds_at_most_one_commits() {
         .collect_votes_quorum(
             &cluster.peer_ids,
             VoteRequest::for_lease(1, 1, prop.clone()).with_term(cert.term, winner_id, cert),
+            &epoch1_cfg,
             2,
         )
         .await
@@ -784,21 +822,20 @@ async fn m3_clock_skew_monotonic_enforcement_restart_invalidation_and_i1_indepen
         .await
         .unwrap();
 
-    // I6 — ClockSkewPolicy::Untrusted MUST fail closed for new lease installation!
-    let guard_untrusted = FencedResourceGuard::new(Arc::new(Database::open_mem()))
-        .with_clock_skew_policy(ClockSkewPolicy::Untrusted);
+    // I6 — Default `FencedResourceGuard::new(db)` MUST default to `Untrusted` and fail closed!
+    let guard_default = FencedResourceGuard::new(Arc::new(Database::open_mem()));
     assert!(
-        guard_untrusted
-            .install_lease_with_clocks_for_test(&lease_e1, &coord, ten_years_ms, Instant::now())
+        guard_default
+            .install_lease_with_clocks_for_test(&lease_e1, &coord, ten_years_ms + 2_000, Instant::now())
             .await
             .is_err(),
-        "ClockSkewPolicy::Untrusted MUST fail closed on new lease installation!"
+        "Default FencedResourceGuard::new() MUST fail closed (Untrusted) without explicit clock policy!"
     );
 
-    // I6 — Pairwise skew + relative drift boundary:
+    // I6 — Conservative NOT-BEFORE + pairwise skew + relative drift boundary:
     // validity_interval = 10_000ms, max_pairwise_skew_ms = 1_000ms, max_pairwise_drift_ppm = 1_000 (0.1% -> 10ms)
-    // total_margin = 1_010ms -> at wall_now = expires_at - 1_010ms, conservative_remaining == 0 -> REJECTED!
-    // At wall_now = expires_at - 1_011ms, conservative_remaining == 1ms -> ACCEPTED!
+    // - Not-before: requires now >= issued_at + 1_000ms (rejected at issued_at + 999ms!)
+    // - Expiry margin: total_margin = 1_010ms -> rejected at expires_at - 1_010ms, accepted at expires_at - 1_011ms!
     let policy = ClockSkewPolicy::bounded(1_000, 1_000);
     let guard_dir = std::env::temp_dir().join(format!(
         "nexus_m3_guard_{}",
@@ -808,7 +845,20 @@ async fn m3_clock_skew_monotonic_enforcement_restart_invalidation_and_i1_indepen
     {
         let gdb = Arc::new(Database::init_in(&guard_dir).await);
         let guard = FencedResourceGuard::new(gdb).with_clock_skew_policy(policy);
-        // Just outside allowed bound (remaining == 0ms) -> REJECTED!
+        // Not-before check: 1ms BEFORE `issued_at + max_pairwise_skew_ms` -> REJECTED even with 9s left!
+        assert!(
+            guard
+                .install_lease_with_clocks_for_test(
+                    &lease_e1,
+                    &coord,
+                    lease_e1.issued_at_ms + 999,
+                    mono_t0,
+                )
+                .await
+                .is_err(),
+            "Lease before conservative not-before (issued_at + max_pairwise_skew_ms) MUST be rejected!"
+        );
+        // Just outside expiry bound (remaining == 0ms) -> REJECTED!
         assert!(
             guard
                 .install_lease_with_clocks_for_test(
@@ -884,13 +934,13 @@ async fn m3_clock_skew_monotonic_enforcement_restart_invalidation_and_i1_indepen
                 .is_err(),
             "Expired lease MUST NOT be revived by revalidation after restart!"
         );
-        // Installing higher fencing_epoch=2 succeeds and permanently fences epoch 1!
+        // Installing higher fencing_epoch=2 at `issued_at + max_pairwise_skew_ms` succeeds and permanently fences epoch 1!
         assert_eq!(
             guard_reopened
                 .install_lease_with_clocks_for_test(
                     &lease_e2,
                     &coord,
-                    lease_e2.issued_at_ms,
+                    lease_e2.issued_at_ms + 1_000,
                     mono_t0,
                 )
                 .await
@@ -1004,4 +1054,165 @@ async fn m3_oversized_and_malformed_rpc_frames_fail_closed() {
         assert_eq!(reply.request_id, 42);
         assert!(matches!(reply.body, WireResponse::LockFound { entry: None }));
     }
+}
+
+#[tokio::test]
+async fn m36_p0_forged_install_lease_peer_spoof_sig_rejection_and_slowloris_timeout() {
+    let cluster = spawn_test_cluster("pool:m36-sec", 3).await;
+    let raw = Arc::new(FramedPeerTransport::new(
+        cluster.peer_addrs.clone(),
+        Duration::from_millis(150),
+        MAX_RPC_FRAME_BYTES,
+        8,
+    ));
+    let (fault_chan, faults) = FaultInjectingChannel::new(raw);
+    let client = MeshConsensusClient::new(Arc::new(fault_chan), fast_wan_config());
+    let epoch1_cfg = MembershipEpochConfig {
+        mode: ConsensusMode::CftFastPath,
+        members: cluster
+            .members
+            .iter()
+            .cloned()
+            .map(|m| (m.node_id.clone(), m))
+            .collect(),
+    };
+    let t0 = CoordinationGroup::now_ms();
+
+    // 1. P0 — Self-signed forged FencedLease submitted to ExecutionRpc::InstallLeaseNow MUST fail!
+    //    (Resource host resolves trusted membership strictly from its own verified durable chain!)
+    let (rogue_sk, _rogue_pk) = nexus_db::auth::ed25519_generate_keypair();
+    let forged_prop = LeaseProposal {
+        group_id: cluster.group_id.clone(),
+        lease_id: "lease-forged-p0".into(),
+        resource_key: "gpu:p0:0".into(),
+        holder_node_id: "node-rogue".into(),
+        workload_id: "wl-rogue".into(),
+        fencing_epoch: 1,
+        issued_at_ms: t0,
+        expires_at_ms: t0 + 60_000,
+    };
+    let forged_hash = forged_prop.canonical_digest();
+    let forged_vote =
+        sign_vote_raw_in_term(&cluster.group_id, 1, 1, 1, &forged_hash, "node-rogue", &rogue_sk)
+            .unwrap();
+    let forged_lease = FencedLease {
+        lease_id: forged_prop.lease_id.clone(),
+        group_id: forged_prop.group_id.clone(),
+        resource_key: forged_prop.resource_key.clone(),
+        holder_node_id: forged_prop.holder_node_id.clone(),
+        workload_id: forged_prop.workload_id.clone(),
+        fencing_epoch: forged_prop.fencing_epoch,
+        issued_at_ms: forged_prop.issued_at_ms,
+        expires_at_ms: forged_prop.expires_at_ms,
+        qc: QuorumCertificate {
+            group_id: cluster.group_id.clone(),
+            epoch: 1,
+            term: 1,
+            slot: 1,
+            proposal_hash: forged_hash,
+            mode: ConsensusMode::CftFastPath,
+            votes: vec![forged_vote],
+        },
+    };
+    let p0_resp = client
+        .send_single_with_retry(
+            "node-1",
+            WireRequest::Execution(ExecutionRpc::InstallLeaseNow {
+                lease: forged_lease,
+            }),
+            Instant::now() + Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(p0_resp, WireResponse::Err { .. }),
+        "P0 violation: resource host MUST reject self-signed lease not authorized by local verified chain! Got {:?}",
+        p0_resp
+    );
+
+    // 2. P1 — Spoofed `voter_node_id` & forged Ed25519 signature MUST NOT count toward quorum!
+    {
+        let mut st = faults.write().unwrap();
+        st.blocked_peers.insert("node-3".into());
+        st.spoof_voter_id_peers.insert("node-2".into(), "node-1".into());
+    }
+    let spoof_err = client
+        .prepare_term_quorum(
+            &cluster.peer_ids,
+            PrepareTermRequest {
+                group_id: cluster.group_id.clone(),
+                epoch: 1,
+                term: 1,
+                leader_id: "coord-sec".into(),
+                from_slot: 1,
+            },
+            &epoch1_cfg,
+            2,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(spoof_err, ConsensusTransportError::QuorumUnavailable { received: 1, required: 2, .. }),
+        "Spoofed voter_node_id from node-2 MUST NOT count toward quorum! Got {:?}",
+        spoof_err
+    );
+
+    {
+        let mut st = faults.write().unwrap();
+        st.corrupt_sig_peers.insert("node-2".into());
+    }
+    let forged_sig_err = client
+        .prepare_term_quorum(
+            &cluster.peer_ids,
+            PrepareTermRequest {
+                group_id: cluster.group_id.clone(),
+                epoch: 1,
+                term: 2,
+                leader_id: "coord-sec".into(),
+                from_slot: 1,
+            },
+            &epoch1_cfg,
+            2,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(forged_sig_err, ConsensusTransportError::QuorumUnavailable { received: 1, required: 2, .. }),
+        "Forged Ed25519 signature from node-2 MUST NOT count toward quorum! Got {:?}",
+        forged_sig_err
+    );
+
+    // 3. P1 — Server-side slowloris read timeout & bounded connection admission!
+    let slow_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let slow_addr = slow_listener.local_addr().unwrap();
+    let slow_db = Arc::new(Database::open_mem());
+    let (sk_s, _) = nexus_db::auth::ed25519_generate_keypair();
+    let slow_voter = Arc::new(VoterNode::new("node-slow", sk_s, slow_db.clone()));
+    let slow_guard = Arc::new(FencedResourceGuard::new(slow_db));
+    let _slow_srv = tokio::spawn(serve_framed_consensus_listener(
+        slow_listener,
+        slow_voter,
+        slow_guard,
+        ServerTransportLimits {
+            max_concurrent_connections: 2,
+            read_timeout: Duration::from_millis(120),
+            write_timeout: Duration::from_millis(120),
+            max_frame_bytes: MAX_RPC_FRAME_BYTES,
+        },
+    ));
+
+    // Open a slowloris connection and send 0 bytes -> server MUST close it after ~120ms!
+    let mut stalled = TcpStream::connect(slow_addr).await.unwrap();
+    let start_slow = Instant::now();
+    let mut probe_buf = [0u8; 16];
+    use tokio::io::AsyncReadExt as _;
+    let n = tokio::time::timeout(Duration::from_secs(2), stalled.read(&mut probe_buf))
+        .await
+        .expect("Server must close stalled slowloris connection within read_timeout")
+        .unwrap();
+    assert_eq!(n, 0, "Stalled slowloris socket must receive EOF from server");
+    assert!(
+        start_slow.elapsed() >= Duration::from_millis(80),
+        "Server should close after read_timeout"
+    );
 }

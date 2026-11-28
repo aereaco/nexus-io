@@ -44,8 +44,14 @@ struct BlobNode {
 static BLOB_NODE: Lazy<Arc<RwLock<Option<Arc<BlobNode>>>>> =
     Lazy::new(|| Arc::new(RwLock::new(None)));
 
-/// Initialize or get the global blob store in `data_dir`.
-async fn init_blob_node(data_dir: &std::path::Path) -> Result<Arc<BlobNode>> {
+/// Initialize or get the global blob store in `data_dir`, optionally mounting the Nexus consensus
+/// protocol (`CONSENSUS_ALPN`) onto the SAME shared `iroh::protocol::Router` and `iroh::Endpoint`.
+async fn init_blob_node_with_consensus(
+    data_dir: &std::path::Path,
+    #[cfg(feature = "storage-p2p")] consensus_proto: Option<
+        crate::mesh::transport::IrohConsensusProtocol,
+    >,
+) -> Result<Arc<BlobNode>> {
     let mut node_lock = BLOB_NODE.write().await;
 
     if node_lock.is_none() {
@@ -75,9 +81,11 @@ async fn init_blob_node(data_dir: &std::path::Path) -> Result<Arc<BlobNode>> {
             let node_id = endpoint.id().to_string();
 
             let blobs_proto = BlobsProtocol::new(&store, None);
-            let router = Router::builder(endpoint.clone())
-                .accept(iroh_blobs::ALPN, blobs_proto)
-                .spawn();
+            let mut builder = Router::builder(endpoint.clone()).accept(iroh_blobs::ALPN, blobs_proto);
+            if let Some(cproto) = consensus_proto {
+                builder = builder.accept(crate::mesh::transport::CONSENSUS_ALPN, cproto);
+            }
+            let router = builder.spawn();
 
             println!("✅ iroh-blobs FsStore + P2P Endpoint {} ready at {}", node_id, config.data_dir);
             Arc::new(BlobNode {
@@ -103,6 +111,18 @@ async fn init_blob_node(data_dir: &std::path::Path) -> Result<Arc<BlobNode>> {
     }
 
     Ok(node_lock.as_ref().unwrap().clone())
+}
+
+/// Initialize or get the global blob store in `data_dir`.
+async fn init_blob_node(data_dir: &std::path::Path) -> Result<Arc<BlobNode>> {
+    #[cfg(feature = "storage-p2p")]
+    {
+        init_blob_node_with_consensus(data_dir, None).await
+    }
+    #[cfg(not(feature = "storage-p2p"))]
+    {
+        init_blob_node_with_consensus(data_dir).await
+    }
 }
 
 /// Deterministic Rendezvous (HRW) Hashing over active peer `NodeId`s using `blake3`.
@@ -162,6 +182,29 @@ impl BlobBridge {
     pub async fn new(db: Arc<Database>) -> Result<Self> {
         let dir = std::env::var("NEXUS_DATA_DIR").unwrap_or_else(|_| ".nexus".to_string());
         Self::new_in(db, dir).await
+    }
+
+    /// Initialize `BlobBridge` mounting BOTH `iroh-blobs` AND `IrohConsensusProtocol` (`CONSENSUS_ALPN`)
+    /// onto the single shared `iroh::protocol::Router` and `iroh::Endpoint`.
+    #[cfg(feature = "storage-p2p")]
+    pub async fn new_in_with_consensus(
+        db: Arc<Database>,
+        data_dir: impl AsRef<std::path::Path>,
+        consensus_proto: crate::mesh::transport::IrohConsensusProtocol,
+    ) -> Result<Self> {
+        let node = init_blob_node_with_consensus(data_dir.as_ref(), Some(consensus_proto)).await?;
+        db.client.use_ns("nexus").use_db("system").await?;
+        let _ = db
+            .client
+            .query(
+                "DEFINE TABLE IF NOT EXISTS `sys::bucket` SCHEMALESS;
+                 DEFINE TABLE IF NOT EXISTS `sys::object` SCHEMALESS;
+                 DEFINE TABLE IF NOT EXISTS `sys::node` SCHEMALESS;
+                 UPSERT type::record('sys::node', $id) SET pubkey = $id, status = 'active', updated_at = time::now();",
+            )
+            .bind(("id", node.node_id.clone()))
+            .await;
+        Ok(Self { node, db })
     }
 
     /// Initialize `BlobBridge` inside an explicit writable `data_dir` (required on Android/iOS sandboxes).

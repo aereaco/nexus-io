@@ -18,16 +18,17 @@
 
 use nexus_io::db::Database;
 use nexus_io::mesh::consensus::{
-    verify_cluster_genesis_agreement, ConsensusMode, CoordinationGroup, DurableSlotDecision,
-    EpochInstallReceipt, FencedLease, FencedResourceGuard, GenesisAgreementReceipt,
-    GenesisProvisioningOrder, GroupMember, LeaseProposal, MembershipEpochConfig,
-    MembershipTransitionDecision, MembershipTransitionProposal, PrepareTermRequest, SignedVote,
-    SlotProposal, TermCertificate, TermPromise, VoteRequest, VoterNode,
+    verify_cluster_genesis_agreement, verify_signed_vote_signature, ClockSkewPolicy, ConsensusMode,
+    CoordinationGroup, DurableSlotDecision, EpochInstallReceipt, FencedLease, FencedResourceGuard,
+    GenesisAgreementReceipt, GenesisProvisioningOrder, GroupMember, LeaseProposal,
+    MembershipEpochConfig, MembershipTransitionDecision, MembershipTransitionProposal,
+    PrepareTermRequest, SignedVote, SlotProposal, TermCertificate, TermPromise, VoteRequest,
+    VoterNode,
 };
 use nexus_io::mesh::transport::{
     serve_framed_consensus_listener, BootstrapRpc, ConsensusRpc, ConsensusTransportConfig,
-    ExecutionRpc, FramedPeerTransport, MeshConsensusClient, WireRequest, WireResponse,
-    MAX_RPC_FRAME_BYTES,
+    ExecutionRpc, FramedPeerTransport, MeshConsensusClient, ServerTransportLimits, WireRequest,
+    WireResponse,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -152,10 +153,10 @@ fn to_wire_request(req: &VoterRpcReq) -> WireRequest {
             epoch: *epoch,
             slot: *slot,
         }),
-        VoterRpcReq::InstallLeaseNow { lease, members } => {
+        VoterRpcReq::InstallLeaseNow { lease, .. } => {
+            // P0: never send caller-supplied membership as a trust root!
             WireRequest::Execution(ExecutionRpc::InstallLeaseNow {
                 lease: lease.clone(),
-                members: members.clone(),
             })
         }
         VoterRpcReq::ExecLocalNow {
@@ -229,7 +230,11 @@ async fn send_coord_rpc(addr: &str, req: &CoordRpcReq) -> CoordRpcResp {
     serde_json::from_str(resp_line.trim()).expect("valid CoordRpcResp JSON")
 }
 
-async fn fan_out_votes_tcp(addrs: &[String], req: VoteRequest) -> Vec<SignedVote> {
+async fn fan_out_votes_tcp(
+    addrs: &[String],
+    req: VoteRequest,
+    epoch_cfg: &MembershipEpochConfig,
+) -> Vec<SignedVote> {
     let mut peers = HashMap::new();
     for a in addrs {
         peers.insert(a.clone(), a.clone());
@@ -241,12 +246,24 @@ async fn fan_out_votes_tcp(addrs: &[String], req: VoteRequest) -> Vec<SignedVote
         cfg.max_frame_bytes,
         cfg.max_in_flight_per_peer,
     ));
-    let client = MeshConsensusClient::new(transport, cfg);
-    let quorum = (addrs.len() / 2) + 1;
-    match client.collect_votes_quorum(addrs, req, quorum).await {
-        Ok(votes) => votes,
-        Err(_) => Vec::new(),
+    let client = MeshConsensusClient::new(transport, cfg.clone());
+    let deadline = std::time::Instant::now() + cfg.round_timeout;
+    let mut set = tokio::task::JoinSet::new();
+    for a in addrs {
+        let c = client.clone();
+        let addr = a.clone();
+        let r = WireRequest::Consensus(ConsensusRpc::Vote(req.clone()));
+        set.spawn(async move { c.send_single_with_retry(&addr, r, deadline).await });
     }
+    let mut votes = Vec::new();
+    while let Some(res) = set.join_next().await {
+        if let Ok(Ok(WireResponse::VoteOk { vote })) = res {
+            if verify_signed_vote_signature(&vote, epoch_cfg).is_ok() {
+                votes.push(vote);
+            }
+        }
+    }
+    votes
 }
 
 async fn run_voter_child() {
@@ -279,7 +296,8 @@ async fn run_voter_child() {
     let voter = VoterNode::new(node_id, sk, db.clone())
         .with_authorized_operators(authorized_ops)
         .with_legacy_term_zero_compat();
-    let guard = FencedResourceGuard::new(db.clone());
+    let guard = FencedResourceGuard::new(db.clone())
+        .with_clock_skew_policy(ClockSkewPolicy::bounded(0, 0));
     voter.ensure_tables().await.unwrap();
     guard.ensure_tables().await.unwrap();
 
@@ -293,7 +311,7 @@ async fn run_voter_child() {
         listener,
         Arc::new(voter),
         Arc::new(guard),
-        MAX_RPC_FRAME_BYTES,
+        ServerTransportLimits::default(),
     )
     .await;
 }
@@ -350,10 +368,19 @@ async fn run_coordinator_child() {
                     now,
                     skip_persist,
                 }) => {
-                    let (gid, epoch, slot, next_fence) = {
+                    let (gid, epoch, slot, next_fence, epoch_cfg) = {
                         let g = grp_arc.lock().await;
                         let nf = g.max_fencing_epoch.get(&resource_key).copied().unwrap_or(0) + 1;
-                        (g.group_id.clone(), g.membership_epoch, g.next_slot, nf)
+                        (
+                            g.group_id.clone(),
+                            g.membership_epoch,
+                            g.next_slot,
+                            nf,
+                            MembershipEpochConfig {
+                                mode: g.mode,
+                                members: g.members.clone(),
+                            },
+                        )
                     };
                     let proposal = LeaseProposal {
                         group_id: gid.clone(),
@@ -367,7 +394,7 @@ async fn run_coordinator_child() {
                     };
                     let prop_hash = proposal.canonical_digest();
                     let vreq = VoteRequest::for_lease(epoch, slot, proposal);
-                    let votes = fan_out_votes_tcp(&voter_addrs, vreq).await;
+                    let votes = fan_out_votes_tcp(&voter_addrs, vreq, &epoch_cfg).await;
                     if skip_persist {
                         CoordRpcResp::VotesCollectedOnly {
                             count: votes.len(),
@@ -398,9 +425,18 @@ async fn run_coordinator_child() {
                     new_members,
                     skip_persist,
                 }) => {
-                    let (gid, epoch, slot, mode) = {
+                    let (gid, epoch, slot, mode, epoch_cfg) = {
                         let g = grp_arc.lock().await;
-                        (g.group_id.clone(), g.membership_epoch, g.next_slot, g.mode)
+                        (
+                            g.group_id.clone(),
+                            g.membership_epoch,
+                            g.next_slot,
+                            g.mode,
+                            MembershipEpochConfig {
+                                mode: g.mode,
+                                members: g.members.clone(),
+                            },
+                        )
                     };
                     let prop = match MembershipTransitionProposal::new(
                         gid,
@@ -423,7 +459,7 @@ async fn run_coordinator_child() {
                     };
                     let prop_hash = prop.canonical_digest().unwrap();
                     let vreq = VoteRequest::for_membership(prop.clone()).unwrap();
-                    let votes = fan_out_votes_tcp(&voter_addrs, vreq).await;
+                    let votes = fan_out_votes_tcp(&voter_addrs, vreq, &epoch_cfg).await;
                     if skip_persist {
                         CoordRpcResp::VotesCollectedOnly {
                             count: votes.len(),

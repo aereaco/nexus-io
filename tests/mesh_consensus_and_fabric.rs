@@ -6,10 +6,11 @@ use nexus_io::mesh::consensus::{
     canonical_epoch_receipt_payload, hash_genesis_config, hash_lease_proposal,
     hash_membership_change, sign_vote_raw, sign_vote_raw_in_term,
     verify_cluster_genesis_agreement, verify_term_certificate_and_adoption, AcceptedSlotLock,
-    ConsensusMode, CoordinationGroup, FencedLease, FencedResourceGuard, GenesisAgreementReceipt,
-    GenesisAnchorError, GenesisProvisioningOrder, GroupMember, LeaseProposal,
-    MembershipEpochConfig, MembershipTransitionDecision, MembershipTransitionProposal,
-    PrepareTermRequest, QuorumCertificate, SlotProposal, TermCertificate, VoteRequest, VoterNode,
+    ClockSkewPolicy, ConsensusMode, CoordinationGroup, FencedLease, FencedResourceGuard,
+    GenesisAgreementReceipt, GenesisAnchorError, GenesisProvisioningOrder, GroupMember,
+    LeaseProposal, MembershipEpochConfig, MembershipTransitionDecision,
+    MembershipTransitionProposal, PrepareTermRequest, QuorumCertificate, SlotProposal,
+    TermCertificate, VoteRequest, VoterNode,
 };
 use nexus_io::mesh::resources::{
     schedule_and_lease_workload, GpuCapability, NodeAdvertisement, ReservationLedger,
@@ -200,7 +201,8 @@ async fn p0_resource_trust_crdt_expiry_membership_digest_and_authenticated_bound
     assert_eq!(dec1.selected_node_id, "node-c");
 
     // 2. Host-trusted clock (`install_lease_now` / `authorize_local_exec_now`) + +1ms expiry tamper!
-    let guard = FencedResourceGuard::new(Arc::new(Database::open_mem()));
+    let guard = FencedResourceGuard::new(Arc::new(Database::open_mem()))
+        .with_clock_skew_policy(ClockSkewPolicy::bounded(0, 0));
     guard.install_lease_now(&dec1.lease, &group).await.unwrap();
     guard.install_lease_now(&dec1.lease, &group).await.unwrap(); // Strict idempotency
     guard.authorize_local_exec_now("gpu:us-east:slot-0", "node-c", 1).await.unwrap();

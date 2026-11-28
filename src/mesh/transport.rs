@@ -29,8 +29,9 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 use crate::mesh::consensus::{
-    ConsensusMode, CoordinationGroup, EpochInstallReceipt, FencedLease, FencedResourceGuard,
-    GenesisAgreementReceipt, GenesisProvisioningOrder, GroupMember, MembershipEpochConfig,
+    verify_signed_vote_signature, verify_term_promise_signature, CoordinationGroup,
+    EpochInstallReceipt, FencedLease, FencedResourceGuard, GenesisAgreementReceipt,
+    GenesisProvisioningOrder, GroupMember, LeaseProposal, MembershipEpochConfig,
     MembershipTransitionDecision, PrepareTermRequest, SignedVote, SlotProposal, TermCertificate,
     TermPromise, VoteRequest, VoterNode, VoterRejectReason,
 };
@@ -83,12 +84,15 @@ pub enum ConsensusRpc {
 }
 
 /// Boundary 3: Resource-host execution & fencing RPCs.
+///
+/// Security invariant (P0): `InstallLeaseNow` NEVER carries or trusts a caller-supplied membership
+/// list; the resource host resolves the authoritative `MembershipEpochConfig` for
+/// `(lease.group_id, lease.qc.epoch)` exclusively from its own locally verified durable chain.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ExecutionRpc {
     InstallLeaseNow {
         lease: FencedLease,
-        members: Vec<GroupMember>,
     },
     ExecLocalNow {
         resource_key: String,
@@ -205,13 +209,119 @@ where
     Ok(env)
 }
 
-/// Server-side dispatcher enforcing explicit authorization boundaries and preserving typed
-/// `VoterRejectReason` errors across the wire.
-pub async fn dispatch_wire_request(
+/// Server-side resource bounds enforced on incoming consensus connections.
+#[derive(Debug, Clone)]
+pub struct ServerTransportLimits {
+    pub max_concurrent_connections: usize,
+    pub read_timeout: Duration,
+    pub write_timeout: Duration,
+    pub max_frame_bytes: usize,
+}
+
+impl Default for ServerTransportLimits {
+    fn default() -> Self {
+        Self {
+            max_concurrent_connections: 128,
+            read_timeout: Duration::from_secs(5),
+            write_timeout: Duration::from_secs(5),
+            max_frame_bytes: MAX_RPC_FRAME_BYTES,
+        }
+    }
+}
+
+/// Server-side dispatcher enforcing explicit authorization boundaries, locally trusted membership
+/// resolution for resource execution, optional authenticated transport-peer membership binding,
+/// and typed `VoterRejectReason` propagation across the wire.
+pub async fn dispatch_wire_request_authenticated(
     voter: &VoterNode,
     guard: &FencedResourceGuard,
     req: WireRequest,
+    authenticated_peer_node_id: Option<&str>,
 ) -> WireResponse {
+    // When the transport authenticated a remote peer identity (e.g., Iroh QUIC EndpointId -> node_id),
+    // verify that peer is an authorized member of the target group/epoch before dispatching Consensus RPCs!
+    if let (Some(peer_nid), WireRequest::Consensus(ref crec)) = (authenticated_peer_node_id, &req) {
+        let auth_check: Result<()> = match crec {
+            ConsensusRpc::PrepareTerm(preq) => {
+                voter
+                    .installed_epoch_config(&preq.group_id, preq.epoch)
+                    .await
+                    .and_then(|cfg| {
+                        if cfg.members.contains_key(peer_nid) {
+                            Ok(())
+                        } else {
+                            Err(anyhow!(
+                                "Authenticated peer '{}' is not a member of ('{}', epoch={})",
+                                peer_nid,
+                                preq.group_id,
+                                preq.epoch
+                            ))
+                        }
+                    })
+            }
+            ConsensusRpc::Vote(vreq) => {
+                voter
+                    .installed_epoch_config(&vreq.group_id, vreq.epoch)
+                    .await
+                    .and_then(|cfg| {
+                        if cfg.members.contains_key(peer_nid) {
+                            Ok(())
+                        } else {
+                            Err(anyhow!(
+                                "Authenticated peer '{}' is not a member of ('{}', epoch={})",
+                                peer_nid,
+                                vreq.group_id,
+                                vreq.epoch
+                            ))
+                        }
+                    })
+            }
+            ConsensusRpc::QueryLock {
+                group_id, epoch, ..
+            } => voter
+                .installed_epoch_config(group_id, *epoch)
+                .await
+                .and_then(|cfg| {
+                    if cfg.members.contains_key(peer_nid) {
+                        Ok(())
+                    } else {
+                        Err(anyhow!(
+                            "Authenticated peer '{}' is not a member of ('{}', epoch={})",
+                            peer_nid,
+                            group_id,
+                            epoch
+                        ))
+                    }
+                }),
+            ConsensusRpc::InstallMembershipEpoch { decision, .. } => {
+                let in_new = decision
+                    .proposal
+                    .new_members
+                    .iter()
+                    .any(|m| m.node_id == peer_nid);
+                let in_prev = voter
+                    .installed_epoch_config(&decision.proposal.group_id, decision.proposal.prev_epoch)
+                    .await
+                    .map(|cfg| cfg.members.contains_key(peer_nid))
+                    .unwrap_or(false);
+                if in_prev || in_new {
+                    Ok(())
+                } else {
+                    Err(anyhow!(
+                        "Authenticated peer '{}' is not authorized for membership transition on '{}'",
+                        peer_nid,
+                        decision.proposal.group_id
+                    ))
+                }
+            }
+        };
+        if let Err(e) = auth_check {
+            return WireResponse::Err {
+                message: e.to_string(),
+            };
+        }
+    }
+
     match req {
         WireRequest::Bootstrap(BootstrapRpc::ProvisionGenesis { order }) => {
             match voter.provision_genesis_signed(&order).await {
@@ -295,9 +405,29 @@ pub async fn dispatch_wire_request(
                 },
             }
         }
-        WireRequest::Execution(ExecutionRpc::InstallLeaseNow { lease, members }) => {
-            let grp = CoordinationGroup::new(lease.group_id.clone(), lease.qc.mode, members);
-            match guard.install_lease_now(&lease, &grp).await {
+        WireRequest::Execution(ExecutionRpc::InstallLeaseNow { lease }) => {
+            // P0 trust boundary: resolve authoritative membership for `(lease.group_id, lease.qc.epoch)`
+            // strictly from local verified durable state — NEVER from the caller!
+            let epoch_cfg = match voter
+                .installed_epoch_config(&lease.group_id, lease.qc.epoch)
+                .await
+            {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    return WireResponse::Err {
+                        message: format!(
+                            "Resource host rejected InstallLeaseNow: no locally trusted membership for ('{}', epoch={}): {}",
+                            lease.group_id, lease.qc.epoch, e
+                        ),
+                    };
+                }
+            };
+            let verified_grp = CoordinationGroup::from_verified_epoch_config(
+                lease.group_id.clone(),
+                lease.qc.epoch,
+                epoch_cfg,
+            );
+            match guard.install_lease_now(&lease, &verified_grp).await {
                 Ok(accepted_epoch) => WireResponse::ExecOk { accepted_epoch },
                 Err(e) => WireResponse::Err {
                     message: e.to_string(),
@@ -320,31 +450,60 @@ pub async fn dispatch_wire_request(
     }
 }
 
-/// Serve bounded, versioned consensus RPCs on a `TcpListener` (shared by `core` & multiprocess).
+/// Convenience wrapper for framed/local servers without a transport-layer peer certificate.
+pub async fn dispatch_wire_request(
+    voter: &VoterNode,
+    guard: &FencedResourceGuard,
+    req: WireRequest,
+) -> WireResponse {
+    dispatch_wire_request_authenticated(voter, guard, req, None).await
+}
+
+/// Serve bounded, versioned consensus RPCs on a `TcpListener` with global connection admission
+/// limits and explicit server-side read/write deadlines.
 pub async fn serve_framed_consensus_listener(
     listener: TcpListener,
     voter: Arc<VoterNode>,
     guard: Arc<FencedResourceGuard>,
-    max_frame_bytes: usize,
+    limits: ServerTransportLimits,
 ) {
+    let conn_sem = Arc::new(Semaphore::new(limits.max_concurrent_connections.max(1)));
+    let max_frame_bytes = limits.max_frame_bytes.min(MAX_RPC_FRAME_BYTES);
     loop {
         let Ok((mut stream, _)) = listener.accept().await else {
             break;
         };
+        let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+            // Admission limit reached: drop excess connection immediately rather than spawning unbounded tasks.
+            drop(stream);
+            continue;
+        };
         let v = voter.clone();
         let g = guard.clone();
+        let read_timeout = limits.read_timeout;
+        let write_timeout = limits.write_timeout;
         tokio::spawn(async move {
-            match read_bounded_frame::<_, WireRequest>(&mut stream, max_frame_bytes).await {
-                Ok(env) => {
+            let _permit = permit;
+            let read_res = tokio::time::timeout(
+                read_timeout,
+                read_bounded_frame::<_, WireRequest>(&mut stream, max_frame_bytes),
+            )
+            .await;
+            match read_res {
+                Ok(Ok(env)) => {
                     let body = dispatch_wire_request(&v, &g, env.body).await;
                     let reply = WireEnvelope {
                         version: WIRE_PROTOCOL_VERSION,
                         request_id: env.request_id,
                         body,
                     };
-                    let _ = write_bounded_frame(&mut stream, &reply, max_frame_bytes).await;
+                    let _ = tokio::time::timeout(
+                        write_timeout,
+                        write_bounded_frame(&mut stream, &reply, max_frame_bytes),
+                    )
+                    .await;
                 }
-                Err(e) => {
+                Ok(Err(e)) => {
                     let reply = WireEnvelope {
                         version: WIRE_PROTOCOL_VERSION,
                         request_id: 0,
@@ -352,7 +511,14 @@ pub async fn serve_framed_consensus_listener(
                             message: e.to_string(),
                         },
                     };
-                    let _ = write_bounded_frame(&mut stream, &reply, max_frame_bytes).await;
+                    let _ = tokio::time::timeout(
+                        write_timeout,
+                        write_bounded_frame(&mut stream, &reply, max_frame_bytes),
+                    )
+                    .await;
+                }
+                Err(_) => {
+                    // Server-side read deadline exceeded (slowloris/stalled peer): close cleanly.
                 }
             }
         });
@@ -524,12 +690,23 @@ impl IrohConsensusProtocol {
         }
     }
 
-    fn is_authorized_peer(&self, remote_id: &iroh::EndpointId) -> bool {
+    fn authenticated_node_id(&self, remote_id: &iroh::EndpointId) -> Option<String> {
         self.peer_identities
             .read()
-            .map(|m| m.contains_key(remote_id))
-            .unwrap_or(false)
+            .ok()
+            .and_then(|m| m.get(remote_id).cloned())
     }
+}
+
+/// Mount `IrohConsensusProtocol` onto an existing `iroh::Endpoint` via `iroh::protocol::Router`.
+#[cfg(feature = "storage-p2p")]
+pub fn mount_iroh_consensus_router(
+    endpoint: iroh::Endpoint,
+    proto: IrohConsensusProtocol,
+) -> iroh::protocol::Router {
+    iroh::protocol::Router::builder(endpoint)
+        .accept(CONSENSUS_ALPN, proto)
+        .spawn()
 }
 
 #[cfg(feature = "storage-p2p")]
@@ -539,12 +716,12 @@ impl iroh::protocol::ProtocolHandler for IrohConsensusProtocol {
         connection: iroh::endpoint::Connection,
     ) -> std::result::Result<(), iroh::protocol::AcceptError> {
         let remote_id = connection.remote_id();
-        if !self.is_authorized_peer(&remote_id) {
+        let Some(peer_node_id) = self.authenticated_node_id(&remote_id) else {
             return Err(iroh::protocol::AcceptError::from_err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 format!("Unauthorized Iroh peer '{}' rejected by consensus protocol", remote_id),
             )));
-        }
+        };
         let (mut send, mut recv) = connection.accept_bi().await?;
         let env = read_bounded_frame::<_, WireRequest>(&mut recv, self.max_frame_bytes)
             .await
@@ -554,7 +731,13 @@ impl iroh::protocol::ProtocolHandler for IrohConsensusProtocol {
                     e.to_string(),
                 ))
             })?;
-        let body = dispatch_wire_request(&self.voter, &self.guard, env.body).await;
+        let body = dispatch_wire_request_authenticated(
+            &self.voter,
+            &self.guard,
+            env.body,
+            Some(&peer_node_id),
+        )
+        .await;
         let reply = WireEnvelope {
             version: WIRE_PROTOCOL_VERSION,
             request_id: env.request_id,
@@ -569,6 +752,9 @@ impl iroh::protocol::ProtocolHandler for IrohConsensusProtocol {
                 ))
             })?;
         let _ = send.finish();
+        // Wait until the peer has acknowledged/consumed the reply stream (or closed the connection)
+        // before returning from `ProtocolHandler::accept()`, which closes the QUIC connection.
+        let _ = tokio::time::timeout(Duration::from_secs(2), send.stopped()).await;
         Ok(())
     }
 }
@@ -578,7 +764,7 @@ impl iroh::protocol::ProtocolHandler for IrohConsensusProtocol {
 #[cfg(feature = "storage-p2p")]
 pub struct IrohConsensusTransport {
     endpoint: iroh::Endpoint,
-    peer_endpoints: RwLock<HashMap<String, iroh::EndpointId>>,
+    peer_endpoints: RwLock<HashMap<String, iroh::EndpointAddr>>,
     peer_semaphores: RwLock<HashMap<String, Arc<Semaphore>>>,
     connect_timeout: Duration,
     max_frame_bytes: usize,
@@ -589,7 +775,7 @@ pub struct IrohConsensusTransport {
 impl IrohConsensusTransport {
     pub fn new(
         endpoint: iroh::Endpoint,
-        peer_endpoints: HashMap<String, iroh::EndpointId>,
+        peer_endpoints: HashMap<String, iroh::EndpointAddr>,
         connect_timeout: Duration,
         max_frame_bytes: usize,
         max_in_flight_per_peer: usize,
@@ -619,11 +805,11 @@ impl ConsensusPeerChannel for IrohConsensusTransport {
         timeout: Duration,
     ) -> Pin<Box<dyn Future<Output = Result<WireEnvelope<WireResponse>>> + Send + 'a>> {
         Box::pin(async move {
-            let target_id = self
+            let target_addr = self
                 .peer_endpoints
                 .read()
                 .ok()
-                .and_then(|m| m.get(peer_id).copied())
+                .and_then(|m| m.get(peer_id).cloned())
                 .ok_or_else(|| anyhow!("Unknown Iroh peer '{}'", peer_id))?;
             let sem = self
                 .peer_semaphores
@@ -642,7 +828,7 @@ impl ConsensusPeerChannel for IrohConsensusTransport {
             let endpoint = self.endpoint.clone();
 
             tokio::time::timeout(timeout, async move {
-                let conn = tokio::time::timeout(connect_to, endpoint.connect(target_id, CONSENSUS_ALPN))
+                let conn = tokio::time::timeout(connect_to, endpoint.connect(target_addr, CONSENSUS_ALPN))
                     .await
                     .map_err(|_| anyhow!("Iroh connect timeout to peer '{}'", peer_id))?
                     .map_err(|e| anyhow!("Iroh connect failed to peer '{}': {}", peer_id, e))?;
@@ -908,13 +1094,16 @@ impl<C: ConsensusPeerChannel> MeshConsensusClient<C> {
     }
 
     /// Quorum-eager Phase-1 `PrepareTerm` fan-out.
-    /// Returns a `TermCertificate` as soon as `quorum_size` unique valid promises arrive (aborting
-    /// and draining remaining tasks), or fails fast when quorum becomes unreachable.
+    ///
+    /// Before counting any `TermPromise` toward quorum, independently verifies:
+    /// 1. `promise.voter_node_id == contacted_peer_id` (authenticated peer-to-voter binding).
+    /// 2. `voter_node_id` is an authorized member of `epoch_cfg`.
+    /// 3. The Ed25519 signature over `canonical_term_promise_payload` matches `member.ed25519_pubkey`.
     pub async fn prepare_term_quorum(
         &self,
         peers: &[String],
         req: PrepareTermRequest,
-        mode: ConsensusMode,
+        epoch_cfg: &MembershipEpochConfig,
         quorum_size: usize,
     ) -> std::result::Result<TermCertificate, ConsensusTransportError> {
         let deadline = Instant::now() + self.config.round_timeout;
@@ -947,12 +1136,24 @@ impl<C: ConsensusPeerChannel> MeshConsensusClient<C> {
                     remaining -= 1;
                     match res {
                         Ok(WireResponse::PromiseOk { promise }) => {
-                            if promise.group_id == req.group_id
-                                && promise.epoch == req.epoch
-                                && promise.term == req.term
-                                && promise.leader_id == req.leader_id
-                                && seen_voters.insert(promise.voter_node_id.clone())
+                            if promise.voter_node_id != pid {
+                                errors.push((
+                                    pid.clone(),
+                                    format!(
+                                        "Peer identity mismatch: contacted '{}' but promise claimed '{}'",
+                                        pid, promise.voter_node_id
+                                    ),
+                                ));
+                            } else if promise.group_id != req.group_id
+                                || promise.epoch != req.epoch
+                                || promise.term != req.term
+                                || promise.leader_id != req.leader_id
                             {
+                                errors.push((pid, "TermPromise metadata mismatch".into()));
+                            } else if let Err(e) = verify_term_promise_signature(&promise, epoch_cfg)
+                            {
+                                errors.push((pid, e.to_string()));
+                            } else if seen_voters.insert(promise.voter_node_id.clone()) {
                                 promises.push(promise);
                             }
                         }
@@ -977,7 +1178,7 @@ impl<C: ConsensusPeerChannel> MeshConsensusClient<C> {
                             term: req.term,
                             leader_id: req.leader_id,
                             from_slot: req.from_slot,
-                            mode,
+                            mode: epoch_cfg.mode,
                             promises,
                         });
                     }
@@ -1014,12 +1215,16 @@ impl<C: ConsensusPeerChannel> MeshConsensusClient<C> {
     }
 
     /// Quorum-eager Phase-2 `Vote` fan-out.
-    /// Returns as soon as `quorum_size` unique valid votes arrive (aborting and draining remaining
-    /// tasks), or fails fast with `StaleAuthority` / `QuorumUnavailable` when quorum is unreachable.
+    ///
+    /// Before counting any `SignedVote` toward quorum, independently verifies:
+    /// 1. `vote.voter_node_id == contacted_peer_id` (authenticated peer-to-voter binding).
+    /// 2. `voter_node_id` is an authorized member of `epoch_cfg`.
+    /// 3. The Ed25519 signature over `canonical_vote_payload` matches `member.ed25519_pubkey`.
     pub async fn collect_votes_quorum(
         &self,
         peers: &[String],
         req: VoteRequest,
+        epoch_cfg: &MembershipEpochConfig,
         quorum_size: usize,
     ) -> std::result::Result<Vec<SignedVote>, ConsensusTransportError> {
         let deadline = Instant::now() + self.config.round_timeout;
@@ -1052,13 +1257,24 @@ impl<C: ConsensusPeerChannel> MeshConsensusClient<C> {
                     remaining -= 1;
                     match res {
                         Ok(WireResponse::VoteOk { vote }) => {
-                            if vote.group_id == req.group_id
-                                && vote.epoch == req.epoch
-                                && vote.term == req.term
-                                && vote.slot == req.slot
-                                && vote.proposal_hash == req.proposal_hash
-                                && seen_voters.insert(vote.voter_node_id.clone())
+                            if vote.voter_node_id != pid {
+                                errors.push((
+                                    pid.clone(),
+                                    format!(
+                                        "Peer identity mismatch: contacted '{}' but vote claimed '{}'",
+                                        pid, vote.voter_node_id
+                                    ),
+                                ));
+                            } else if vote.group_id != req.group_id
+                                || vote.epoch != req.epoch
+                                || vote.term != req.term
+                                || vote.slot != req.slot
+                                || vote.proposal_hash != req.proposal_hash
                             {
+                                errors.push((pid, "SignedVote metadata mismatch".into()));
+                            } else if let Err(e) = verify_signed_vote_signature(&vote, epoch_cfg) {
+                                errors.push((pid, e.to_string()));
+                            } else if seen_voters.insert(vote.voter_node_id.clone()) {
                                 votes.push(vote);
                             }
                         }
@@ -1109,6 +1325,120 @@ impl<C: ConsensusPeerChannel> MeshConsensusClient<C> {
             failed: errors.len(),
             errors,
         })
+    }
+
+    /// Production coordinator Phase-1 entrypoint: acquires a quorum-backed `TermCertificate` at
+    /// `coord.next_candidate_term()`, installing `current_term` and `active_term_cert` ONLY on
+    /// quorum success and automatically invoking `step_down_on_observed_higher_term()` on
+    /// `StaleAuthority` (never treating one voter's observation as a quorum-certified term).
+    pub async fn prepare_term_for_coordinator(
+        &self,
+        coord: &mut CoordinationGroup,
+        peers: &[String],
+        leader_id: &str,
+    ) -> std::result::Result<TermCertificate, ConsensusTransportError> {
+        let candidate_term = coord.next_candidate_term();
+        let epoch_cfg = MembershipEpochConfig {
+            mode: coord.mode,
+            members: coord.members.clone(),
+        };
+        let req = PrepareTermRequest {
+            group_id: coord.group_id.clone(),
+            epoch: coord.membership_epoch,
+            term: candidate_term,
+            leader_id: leader_id.to_string(),
+            from_slot: coord.next_slot,
+        };
+        match self
+            .prepare_term_quorum(peers, req, &epoch_cfg, coord.quorum_size())
+            .await
+        {
+            Ok(cert) => {
+                coord.current_term = cert.term;
+                coord.active_term_cert = Some(cert.clone());
+                Ok(cert)
+            }
+            Err(err) => {
+                if let ConsensusTransportError::StaleAuthority {
+                    highest_observed_term: Some(obs_term),
+                    ..
+                } = &err
+                {
+                    coord.step_down_on_observed_higher_term(*obs_term);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Production coordinator Phase-2 lease-commit entrypoint:
+    /// - Refuses immediately if `coord.active_term_cert` is `None` (must run Phase 1 first).
+    /// - Automatically invokes `coord.step_down_on_observed_higher_term()` on `StaleAuthority`,
+    ///   invalidating `active_term_cert` and preventing further Phase-2 commits until Phase 1
+    ///   establishes a fresh quorum-backed term.
+    pub async fn propose_and_commit_lease_with_quorum(
+        &self,
+        coord: &mut CoordinationGroup,
+        peers: &[String],
+        leader_id: &str,
+        lease: &LeaseProposal,
+        now: u64,
+    ) -> std::result::Result<FencedLease, ConsensusTransportError> {
+        let Some(cert) = coord.active_term_cert.clone() else {
+            return Err(ConsensusTransportError::QuorumUnavailable {
+                received: 0,
+                required: coord.quorum_size(),
+                timed_out: 0,
+                failed: 1,
+                errors: vec![(
+                    "coordinator".into(),
+                    "Coordinator has no active TermCertificate; run prepare_term_for_coordinator() first".into(),
+                )],
+            });
+        };
+        let epoch_cfg = MembershipEpochConfig {
+            mode: coord.mode,
+            members: coord.members.clone(),
+        };
+        let req = VoteRequest::for_lease(coord.membership_epoch, coord.next_slot, lease.clone())
+            .with_term(coord.current_term, leader_id.to_string(), cert);
+        let votes = match self
+            .collect_votes_quorum(peers, req, &epoch_cfg, coord.quorum_size())
+            .await
+        {
+            Ok(v) => v,
+            Err(err) => {
+                if let ConsensusTransportError::StaleAuthority {
+                    highest_observed_term: Some(obs_term),
+                    ..
+                } = &err
+                {
+                    coord.step_down_on_observed_higher_term(*obs_term);
+                } else if matches!(err, ConsensusTransportError::StaleAuthority { .. }) {
+                    coord.active_term_cert = None;
+                }
+                return Err(err);
+            }
+        };
+        coord
+            .commit_exclusive_lease(
+                &lease.lease_id,
+                &lease.resource_key,
+                &lease.holder_node_id,
+                &lease.workload_id,
+                lease.issued_at_ms,
+                lease.expires_at_ms,
+                now,
+                votes,
+            )
+            .await
+            .map_err(|e| ConsensusTransportError::QuorumUnavailable {
+                received: 0,
+                required: coord.quorum_size(),
+                timed_out: 0,
+                failed: 1,
+                errors: vec![("commit".into(), e.to_string())],
+            })
     }
 
     /// Recovery lock collection: distinguishes unavailable nonessential peers from missing or

@@ -399,9 +399,12 @@ impl ClockSkewPolicy {
         Self::Untrusted
     }
 
-    /// Compute the conservative initial remaining lifetime (in ms) from local wall-clock `now_wall_ms`,
-    /// deducting both `max_pairwise_skew_ms` and ceiling relative drift over the full lease validity
-    /// interval (`expires_at_ms - issued_at_ms`). Fails closed if `Untrusted` or if remaining == 0.
+    /// Compute the conservative initial remaining lifetime (in ms) from local wall-clock `now_wall_ms`:
+    /// 1. Fails closed if `Untrusted`.
+    /// 2. Enforces conservative not-before: `now_wall_ms >= issued_at_ms + max_pairwise_skew_ms`
+    ///    using the same pairwise clock uncertainty bound (never double-counted).
+    /// 3. Deducts `max_pairwise_skew_ms` plus ceiling relative drift over the full lease validity
+    ///    interval (`expires_at_ms - issued_at_ms`); fails closed if remaining == 0.
     pub fn conservative_remaining_ms(
         &self,
         now_wall_ms: u64,
@@ -419,6 +422,16 @@ impl ClockSkewPolicy {
         };
         if expires_at_ms <= issued_at_ms {
             anyhow::bail!("Invalid lease validity interval: expires_at_ms <= issued_at_ms");
+        }
+        let not_before_ms = issued_at_ms.saturating_add(max_pairwise_skew_ms);
+        if now_wall_ms < not_before_ms {
+            anyhow::bail!(
+                "Lease validity interval has not conservatively begun (now={}, issued_at={}, max_pairwise_skew_ms={}, not_before={})",
+                now_wall_ms,
+                issued_at_ms,
+                max_pairwise_skew_ms,
+                not_before_ms
+            );
         }
         let validity_interval_ms = expires_at_ms - issued_at_ms;
         // Ceiling integer division for relative drift over the full lease validity interval.
@@ -1828,6 +1841,71 @@ impl VoterNode {
         Ok(genesis_digest)
     }
 
+    /// Read and validate the locally trusted, durable `MembershipEpochConfig` for `(group_id, epoch)`.
+    ///
+    /// Acquires `db.lock_tx()`, verifies that this voter holds a pinned `trusted_genesis_digest`,
+    /// validates that epoch 1 matches the pinned genesis anchor, and validates contiguous membership
+    /// history `1..=epoch` without gaps before returning an immutable snapshot of `epoch`.
+    pub async fn installed_epoch_config(
+        &self,
+        group_id: &str,
+        epoch: u64,
+    ) -> Result<MembershipEpochConfig> {
+        if epoch == 0 {
+            anyhow::bail!("Invalid membership epoch 0 for '{}'", group_id);
+        }
+        let _tx = self.db.lock_tx().await;
+        let state = self.load_term_state(group_id).await?.ok_or_else(|| {
+            anyhow!(
+                "Voter '{}' has no locally trusted membership state for '{}'",
+                self.node_id,
+                group_id
+            )
+        })?;
+        let pinned_gd = state.trusted_genesis_digest.as_deref().ok_or_else(|| {
+            GenesisAnchorError::MissingTrustedGenesisAnchor {
+                voter_node_id: self.node_id.clone(),
+                group_id: group_id.to_string(),
+            }
+        })?;
+        let e1_cfg = state.installed_epochs.get(&1).ok_or_else(|| {
+            anyhow!(
+                "Voter '{}' is missing verified epoch-1 genesis configuration for '{}'",
+                self.node_id,
+                group_id
+            )
+        })?;
+        let e1_members: Vec<GroupMember> = e1_cfg.members.values().cloned().collect();
+        let recomputed_gd = hash_genesis_config(group_id, e1_cfg.mode, &e1_members)?;
+        if recomputed_gd != pinned_gd {
+            return Err(GenesisAnchorError::AnchorMismatch {
+                voter_node_id: self.node_id.clone(),
+                group_id: group_id.to_string(),
+            }
+            .into());
+        }
+        for ep in 1..=epoch {
+            let Some(cfg) = state.installed_epochs.get(&ep) else {
+                anyhow::bail!(
+                    "Voter '{}' is missing contiguous membership epoch {} in verified chain for '{}' (requested {})",
+                    self.node_id,
+                    ep,
+                    group_id,
+                    epoch
+                );
+            };
+            if cfg.members.is_empty() {
+                anyhow::bail!(
+                    "Voter '{}' has empty membership configuration at epoch {} for '{}'",
+                    self.node_id,
+                    ep,
+                    group_id
+                );
+            }
+        }
+        Ok(state.installed_epochs[&epoch].clone())
+    }
+
     /// Read the durable genesis anchor & operator provisioning audit trail for `group_id`.
     pub async fn genesis_audit_info(
         &self,
@@ -2921,10 +2999,13 @@ pub struct FencedResourceGuard {
 }
 
 impl FencedResourceGuard {
+    /// Fail-closed default constructor (`ClockSkewPolicy::Untrusted`).
+    /// Production callers MUST explicitly configure `.with_clock_skew_policy(ClockSkewPolicy::bounded(...))`
+    /// before installing leases.
     pub fn new(db: Arc<Database>) -> Self {
         Self {
             db,
-            clock_skew_policy: ClockSkewPolicy::bounded(0, 0),
+            clock_skew_policy: ClockSkewPolicy::Untrusted,
             local_accepted: Arc::new(RwLock::new(HashMap::new())),
         }
     }
@@ -3271,6 +3352,35 @@ pub struct CoordinationGroup {
 }
 
 impl CoordinationGroup {
+    /// Construct a read-only verification `CoordinationGroup` anchored strictly to a locally
+    /// verified `MembershipEpochConfig` for `epoch` (never from caller-supplied RPC membership).
+    pub fn from_verified_epoch_config(
+        group_id: impl Into<String>,
+        epoch: u64,
+        cfg: MembershipEpochConfig,
+    ) -> Self {
+        let mut membership_history = HashMap::new();
+        membership_history.insert(epoch, cfg.clone());
+        Self {
+            group_id: group_id.into(),
+            mode: cfg.mode,
+            membership_epoch: epoch,
+            current_term: 0,
+            highest_observed_term: 0,
+            active_term_cert: None,
+            next_slot: 1,
+            max_lease_ttl_ms: 300_000,
+            max_pairwise_skew_ms: 0,
+            members: cfg.members,
+            membership_history,
+            active_leases: HashMap::new(),
+            max_fencing_epoch: HashMap::new(),
+            seen_votes: HashMap::new(),
+            equivocations: Vec::new(),
+            db: None,
+        }
+    }
+
     pub fn new(group_id: impl Into<String>, mode: ConsensusMode, members: Vec<GroupMember>) -> Self {
         let map: HashMap<String, GroupMember> = members
             .into_iter()
@@ -5516,6 +5626,72 @@ impl CoordinationGroup {
     pub fn now_ms() -> u64 {
         now_ms()
     }
+}
+
+/// Cryptographically verify a single `TermPromise` against an authoritative `MembershipEpochConfig`
+/// before counting it toward Phase-1 quorum.
+pub fn verify_term_promise_signature(
+    promise: &TermPromise,
+    epoch_cfg: &MembershipEpochConfig,
+) -> Result<()> {
+    let member = epoch_cfg.members.get(&promise.voter_node_id).ok_or_else(|| {
+        anyhow!(
+            "TermPromise voter '{}' is not an authorized member of epoch {}",
+            promise.voter_node_id,
+            promise.epoch
+        )
+    })?;
+    let payload = canonical_promise_payload(
+        &promise.group_id,
+        promise.epoch,
+        promise.term,
+        &promise.leader_id,
+        promise.from_slot,
+        &promise.voter_node_id,
+        promise.min_active_epoch,
+        &promise.accepted_locks,
+    );
+    if !nexus_db::auth::ed25519_verify(&member.ed25519_pubkey, &payload, &promise.signature) {
+        anyhow::bail!(
+            "Invalid Ed25519 signature on TermPromise from voter '{}' (term={})",
+            promise.voter_node_id,
+            promise.term
+        );
+    }
+    Ok(())
+}
+
+/// Cryptographically verify a single `SignedVote` against an authoritative `MembershipEpochConfig`
+/// before counting it toward Phase-2 quorum.
+pub fn verify_signed_vote_signature(
+    vote: &SignedVote,
+    epoch_cfg: &MembershipEpochConfig,
+) -> Result<()> {
+    let member = epoch_cfg.members.get(&vote.voter_node_id).ok_or_else(|| {
+        anyhow!(
+            "SignedVote voter '{}' is not an authorized member of epoch {}",
+            vote.voter_node_id,
+            vote.epoch
+        )
+    })?;
+    let payload = canonical_vote_payload_for_term(
+        &vote.group_id,
+        vote.epoch,
+        vote.term,
+        vote.slot,
+        &vote.proposal_hash,
+        &vote.voter_node_id,
+    );
+    if !nexus_db::auth::ed25519_verify(&member.ed25519_pubkey, &payload, &vote.signature) {
+        anyhow::bail!(
+            "Invalid Ed25519 signature on SignedVote from voter '{}' (epoch={}, term={}, slot={})",
+            vote.voter_node_id,
+            vote.epoch,
+            vote.term,
+            vote.slot
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]
