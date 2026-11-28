@@ -1442,8 +1442,8 @@ pub struct VoterNode {
     /// `term >= 1` + verifiable `TermCertificate`). Legacy Milestone-1 `term == 0` compatibility
     /// must be explicitly opted into via `with_legacy_term_zero_compat()`.
     allow_legacy_term_zero: bool,
-    /// Default-off, test-only failure injection hook armed via `arm_fail_next_persist_for_test()`.
-    /// Triggers a deterministic error immediately before the atomic term-state write commits.
+    /// Test-only failure injection hook compiled strictly under `#[cfg(test)]`.
+    #[cfg(test)]
     fail_next_persist_for_test: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -1455,14 +1455,14 @@ impl VoterNode {
             db,
             authorized_operators: HashMap::new(),
             allow_legacy_term_zero: false,
+            #[cfg(test)]
             fail_next_persist_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
-    /// Deterministic test-only fault-injection hook: causes the next `persist_term_state()` call
-    /// to fail immediately before executing the atomic database write (default-off in production).
-    #[doc(hidden)]
-    pub fn arm_fail_next_persist_for_test(&self) {
+    /// Deterministic test-only fault-injection hook (compiled strictly under `#[cfg(test)]`).
+    #[cfg(test)]
+    fn arm_fail_next_persist_for_test(&self) {
         self.fail_next_persist_for_test
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
@@ -1532,6 +1532,7 @@ impl VoterNode {
     }
 
     async fn persist_term_state(&self, state: &DurableVoterTermState) -> Result<()> {
+        #[cfg(test)]
         if self
             .fail_next_persist_for_test
             .swap(false, std::sync::atomic::Ordering::SeqCst)
@@ -3053,40 +3054,92 @@ impl CoordinationGroup {
         }
     }
 
-    /// Production bootstrap gate: verifies unanimous cluster-wide genesis agreement across all
-    /// initial voters in `order` (`verify_cluster_genesis_agreement`) BEFORE opening/initializing
-    /// the durable `CoordinationGroup`. Fails closed on any missing, extra, forged, or mismatched
-    /// voter receipt.
+    /// Production bootstrap & verified-reopen gate: verifies unanimous cluster-wide genesis
+    /// agreement across all initial voters in `order` (`verify_cluster_genesis_agreement`) BEFORE
+    /// initializing a fresh durable `CoordinationGroup` or reopening an existing one.
+    ///
+    /// When reopening an already-initialized database (including groups that have legitimately
+    /// transitioned to epochs `2+`), this method validates the durable epoch-1 configuration
+    /// (`group_id`, `mode`, complete sorted member list including public keys, and recomputed
+    /// genesis digest) against `order` and fails closed on any mismatch.
     pub async fn open_durable_with_verified_genesis(
         db: Arc<Database>,
         order: &GenesisProvisioningOrder,
         receipts: &[GenesisAgreementReceipt],
     ) -> Result<(Self, String)> {
-        let genesis_digest = verify_cluster_genesis_agreement(order, receipts)?;
-        let group = Self::open_durable(
+        let expected_genesis_digest = verify_cluster_genesis_agreement(order, receipts)?;
+        let group = Self::open_durable_internal(
             db,
             order.group_id.clone(),
-            order.mode,
-            order.members.clone(),
+            Some((order.mode, order.members.clone())),
         )
         .await?;
-        Ok((group, genesis_digest))
+
+        // Always validate durable epoch-1 history against the verified order (never compare
+        // against current membership, which may have legitimately transitioned to epoch 2+).
+        let epoch1_cfg = group.membership_history.get(&1).ok_or_else(|| {
+            anyhow!(
+                "Durable coordination group '{}' is missing epoch-1 genesis configuration",
+                group.group_id
+            )
+        })?;
+        if group.group_id != order.group_id || epoch1_cfg.mode != order.mode {
+            anyhow::bail!(
+                "Existing durable genesis for '{}' (mode {:?}) does not match verified order (group '{}', mode {:?})",
+                group.group_id,
+                epoch1_cfg.mode,
+                order.group_id,
+                order.mode
+            );
+        }
+        let mut persisted_e1_members: Vec<GroupMember> = epoch1_cfg.members.values().cloned().collect();
+        persisted_e1_members.sort_by(|a, b| a.node_id.cmp(&b.node_id));
+        let mut expected_e1_members = order.members.clone();
+        expected_e1_members.sort_by(|a, b| a.node_id.cmp(&b.node_id));
+        if persisted_e1_members != expected_e1_members {
+            anyhow::bail!(
+                "Existing durable epoch-1 membership for '{}' does not match verified genesis order",
+                order.group_id
+            );
+        }
+        let recomputed_digest =
+            hash_genesis_config(&group.group_id, epoch1_cfg.mode, &persisted_e1_members)?;
+        if recomputed_digest != expected_genesis_digest {
+            anyhow::bail!(
+                "Existing durable epoch-1 genesis digest for '{}' does not match verified genesis digest",
+                order.group_id
+            );
+        }
+
+        Ok((group, expected_genesis_digest))
     }
 
-    pub async fn open_durable(
+    /// Recovery-only entrypoint for reopening an already-initialized durable `CoordinationGroup`
+    /// from disk/DB. Verifies the entire durable membership epoch chain and decision log, and
+    /// **never** initializes a fresh group (fails closed on an uninitialized database).
+    pub async fn open_existing_durable(
         db: Arc<Database>,
         group_id: impl Into<String>,
-        mode: ConsensusMode,
-        initial_members: Vec<GroupMember>,
     ) -> Result<Self> {
-        let gid = group_id.into();
+        Self::open_durable_internal(db, group_id.into(), None).await
+    }
+
+    async fn open_durable_internal(
+        db: Arc<Database>,
+        gid: String,
+        allow_fresh_init: Option<(ConsensusMode, Vec<GroupMember>)>,
+    ) -> Result<Self> {
         let ddl = "\
             DEFINE TABLE IF NOT EXISTS sys_mesh_membership SCHEMALESS;\
             DEFINE TABLE IF NOT EXISTS sys_mesh_membership_history SCHEMALESS;\
             DEFINE TABLE IF NOT EXISTS sys_mesh_decision_log SCHEMALESS;";
         let _ = db.client.query(ddl).await;
 
-        let mut group = Self::new(gid.clone(), mode, initial_members);
+        let (init_mode, init_members) = match &allow_fresh_init {
+            Some((m, mems)) => (*m, mems.clone()),
+            None => (ConsensusMode::CftFastPath, Vec::new()),
+        };
+        let mut group = Self::new(gid.clone(), init_mode, init_members);
         group.db = Some(db.clone());
 
         let gkey = blake3::hash(gid.as_bytes()).to_hex().to_string();
@@ -3140,6 +3193,12 @@ impl CoordinationGroup {
 
         match (active_mem_opt, history_by_epoch.is_empty()) {
             (None, true) => {
+                if allow_fresh_init.is_none() {
+                    anyhow::bail!(
+                        "Cannot open uninitialized coordination group '{}' via recovery-only path; fresh initialization requires open_durable_with_verified_genesis()",
+                        gid
+                    );
+                }
                 // Before initializing genesis, verify NO existing or ambiguous decision-log rows exist!
                 // Ignore a record ONLY when its group_id is positively established as another group.
                 let mut pre_lresp = db.client.query("SELECT * FROM sys_mesh_decision_log").await?;
@@ -5178,5 +5237,126 @@ impl CoordinationGroup {
 
     pub fn now_ms() -> u64 {
         now_ms()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn genesis_provisioning_injected_persistence_failure_leaves_zero_partial_durable_state() {
+        let (sk_a, pk_a) = nexus_db::auth::ed25519_generate_keypair();
+        let (sk_b, pk_b) = nexus_db::auth::ed25519_generate_keypair();
+        let (sk_c, pk_c) = nexus_db::auth::ed25519_generate_keypair();
+        let (op_sk, op_pk) = nexus_db::auth::ed25519_generate_keypair();
+
+        let members = vec![
+            GroupMember {
+                node_id: "node-a".into(),
+                identity_id: "id-a".into(),
+                org_id: "org-test".into(),
+                ed25519_pubkey: pk_a,
+            },
+            GroupMember {
+                node_id: "node-b".into(),
+                identity_id: "id-b".into(),
+                org_id: "org-test".into(),
+                ed25519_pubkey: pk_b,
+            },
+            GroupMember {
+                node_id: "node-c".into(),
+                identity_id: "id-c".into(),
+                org_id: "org-test".into(),
+                ed25519_pubkey: pk_c,
+            },
+        ];
+
+        let mut ops = HashMap::new();
+        ops.insert("op-unit".to_string(), op_pk);
+        let order = GenesisProvisioningOrder::new_signed(
+            "pool:unit-fail",
+            ConsensusMode::CftFastPath,
+            members.clone(),
+            "op-unit",
+            CoordinationGroup::now_ms(),
+            &op_sk,
+        )
+        .unwrap();
+        let expected_gd =
+            hash_genesis_config("pool:unit-fail", ConsensusMode::CftFastPath, &members).unwrap();
+
+        let fail_dir = std::env::temp_dir().join(format!(
+            "nexus_m2241_unit_fail_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        {
+            let db_a = Arc::new(Database::init_in(&fail_dir).await);
+            let voter_a = VoterNode::new("node-a", sk_a, db_a.clone())
+                .with_authorized_operators(ops.clone());
+            let voter_b = VoterNode::new("node-b", sk_b, Arc::new(Database::open_mem()))
+                .with_authorized_operators(ops.clone());
+            let voter_c = VoterNode::new("node-c", sk_c, Arc::new(Database::open_mem()))
+                .with_authorized_operators(ops);
+
+            voter_b.provision_genesis_signed(&order).await.unwrap();
+            voter_c.provision_genesis_signed(&order).await.unwrap();
+
+            // Arm deterministic pre-write persistence failure on voter_a
+            voter_a.arm_fail_next_persist_for_test();
+            assert!(
+                voter_a.provision_genesis_signed(&order).await.is_err(),
+                "Armed persistence failure must abort genesis provisioning"
+            );
+
+            // Directly inspect durable `sys_mesh_voter_term`: MUST have zero partial rows!
+            voter_a.ensure_tables().await.unwrap();
+            let mut resp = db_a
+                .client
+                .query("SELECT * FROM sys_mesh_voter_term")
+                .await
+                .unwrap();
+            let rows: Vec<serde_json::Value> = resp.take(0).unwrap_or_default();
+            assert!(
+                rows.is_empty(),
+                "Failed genesis write must leave zero durable rows, found: {:?}",
+                rows
+            );
+            assert!(
+                voter_a.genesis_audit_info("pool:unit-fail").await.unwrap().is_none(),
+                "genesis_audit_info must be None after failed write"
+            );
+            assert!(
+                voter_a.genesis_agreement_receipt("pool:unit-fail").await.is_err(),
+                "genesis_agreement_receipt must fail closed after failed write"
+            );
+            assert!(
+                voter_a
+                    .prepare_term(&PrepareTermRequest {
+                        group_id: "pool:unit-fail".into(),
+                        epoch: 1,
+                        term: 1,
+                        leader_id: "coord-unit".into(),
+                        from_slot: 1,
+                    })
+                    .await
+                    .is_err(),
+                "Epoch-1 prepare_term must fail closed after failed genesis write"
+            );
+
+            // Clean retry succeeds atomically and completes cluster agreement!
+            assert_eq!(
+                voter_a.provision_genesis_signed(&order).await.unwrap(),
+                expected_gd
+            );
+            let ra = voter_a.genesis_agreement_receipt("pool:unit-fail").await.unwrap();
+            let rb = voter_b.genesis_agreement_receipt("pool:unit-fail").await.unwrap();
+            let rc = voter_c.genesis_agreement_receipt("pool:unit-fail").await.unwrap();
+            assert_eq!(
+                verify_cluster_genesis_agreement(&order, &[ra, rb, rc]).unwrap(),
+                expected_gd
+            );
+        }
+        let _ = std::fs::remove_dir_all(&fail_dir);
     }
 }

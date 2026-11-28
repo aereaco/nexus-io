@@ -282,14 +282,26 @@ async fn run_voter_child() {
 
 async fn run_coordinator_child() {
     let data_dir = PathBuf::from(std::env::var("NEXUS_CHILD_DATA_DIR").unwrap());
-    let members_json = std::env::var("NEXUS_CHILD_MEMBERS_JSON").unwrap();
-    let members: Vec<GroupMember> = serde_json::from_str(&members_json).unwrap();
+    let mode = std::env::var("NEXUS_CHILD_COORD_MODE").unwrap_or_else(|_| "recover".into());
     std::fs::create_dir_all(&data_dir).unwrap();
 
     let db = Arc::new(Database::init_in(data_dir.join("db")).await);
-    let group = CoordinationGroup::open_durable(db, "pool:mp", ConsensusMode::CftFastPath, members)
-        .await
-        .unwrap();
+    let group = if mode == "verified_genesis" {
+        let order: GenesisProvisioningOrder =
+            serde_json::from_str(&std::env::var("NEXUS_CHILD_GENESIS_ORDER_JSON").unwrap())
+                .unwrap();
+        let receipts: Vec<GenesisAgreementReceipt> =
+            serde_json::from_str(&std::env::var("NEXUS_CHILD_GENESIS_RECEIPTS_JSON").unwrap())
+                .unwrap();
+        let (g, _) = CoordinationGroup::open_durable_with_verified_genesis(db, &order, &receipts)
+            .await
+            .unwrap();
+        g
+    } else {
+        CoordinationGroup::open_existing_durable(db, "pool:mp")
+            .await
+            .unwrap()
+    };
     let shared_group = Arc::new(Mutex::new(group));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -491,19 +503,25 @@ fn spawn_voter(node_id: &str, data_dir: &PathBuf, op_id: &str, op_pk: &str) -> (
     }
 }
 
-fn spawn_coordinator(data_dir: &PathBuf, members: &[GroupMember]) -> (Child, String) {
+fn spawn_coordinator_verified(
+    data_dir: &PathBuf,
+    order: &GenesisProvisioningOrder,
+    receipts: &[GenesisAgreementReceipt],
+) -> (Child, String) {
     let exe = std::env::current_exe().unwrap();
     let mut child = Command::new(exe)
         .arg("--exact")
         .arg("five_process_autonomous_standby_recovery_and_host_clock_fencing")
         .arg("--nocapture")
         .env("NEXUS_CHILD_ROLE", "coordinator")
+        .env("NEXUS_CHILD_COORD_MODE", "verified_genesis")
         .env("NEXUS_CHILD_DATA_DIR", data_dir)
-        .env("NEXUS_CHILD_MEMBERS_JSON", serde_json::to_string(members).unwrap())
+        .env("NEXUS_CHILD_GENESIS_ORDER_JSON", serde_json::to_string(order).unwrap())
+        .env("NEXUS_CHILD_GENESIS_RECEIPTS_JSON", serde_json::to_string(receipts).unwrap())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .expect("spawn coordinator child process");
+        .expect("spawn verified coordinator child process");
 
     let stdout = child.stdout.take().unwrap();
     let mut reader = std::io::BufReader::new(stdout);
@@ -513,6 +531,34 @@ fn spawn_coordinator(data_dir: &PathBuf, members: &[GroupMember]) -> (Child, Str
         line.clear();
         let n = reader.read_line(&mut line).expect("read coordinator READY");
         assert!(n > 0, "Coordinator exited before READY");
+        if let Some(addr) = line.trim().strip_prefix("READY ") {
+            return (child, addr.to_string());
+        }
+    }
+}
+
+fn spawn_coordinator_recover(data_dir: &PathBuf) -> (Child, String) {
+    let exe = std::env::current_exe().unwrap();
+    let mut child = Command::new(exe)
+        .arg("--exact")
+        .arg("five_process_autonomous_standby_recovery_and_host_clock_fencing")
+        .arg("--nocapture")
+        .env("NEXUS_CHILD_ROLE", "coordinator")
+        .env("NEXUS_CHILD_COORD_MODE", "recover")
+        .env("NEXUS_CHILD_DATA_DIR", data_dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn recovery coordinator child process");
+
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = std::io::BufReader::new(stdout);
+    let mut line = String::new();
+    use std::io::BufRead as _;
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).expect("read coordinator READY");
+        assert!(n > 0, "Recovery coordinator exited before READY");
         if let Some(addr) = line.trim().strip_prefix("READY ") {
             return (child, addr.to_string());
         }
@@ -548,13 +594,60 @@ async fn five_process_autonomous_standby_recovery_and_host_clock_fencing() {
         GroupMember { node_id: "node-3".into(), identity_id: "nxid_3".into(), org_id: "org_mp".into(), ed25519_pubkey: pk3 },
     ];
 
-    let c1_dir = base_dir.join("coord-1");
-    let c2_dir = base_dir.join("coord-2");
-    let (c1, c_addr1) = spawn_coordinator(&c1_dir, &members);
-    let (c2, c_addr2) = spawn_coordinator(&c2_dir, &members);
-
     // Use real wall-clock time so resource host's `install_lease_now()` / `authorize_local_exec_now()` validates cleanly!
     let now = CoordinationGroup::now_ms();
+
+    // 0. AUTHORITATIVE BOOTSTRAP ORDER (M2.2.4.1):
+    //    (a) Reject rogue/unauthorized operator provisioning on voter 1.
+    //    (b) Provision all 3 initial voter processes with the SAME operator-signed order over TCP.
+    //    (c) Collect and verify unanimous voter-signed `GenesisAgreementReceipt`s.
+    //    (d) ONLY THEN initialize `coord-1` and `coord-2` via `open_durable_with_verified_genesis()`!
+    let rogue_order = GenesisProvisioningOrder::new_signed(
+        "pool:mp",
+        ConsensusMode::CftFastPath,
+        members.clone(),
+        "op-bootstrap",
+        now,
+        &rogue_sk,
+    )
+    .unwrap();
+    assert!(matches!(
+        send_voter_rpc(&v_addr1, &VoterRpcReq::AdminProvisionGenesis { order: rogue_order }).await,
+        VoterRpcResp::Err { .. }
+    ));
+
+    let valid_order = GenesisProvisioningOrder::new_signed(
+        "pool:mp",
+        ConsensusMode::CftFastPath,
+        members.clone(),
+        "op-bootstrap",
+        now,
+        &op_sk,
+    )
+    .unwrap();
+    let mut genesis_receipts = Vec::new();
+    for addr in [&v_addr1, &v_addr2, &v_addr3] {
+        match send_voter_rpc(
+            addr,
+            &VoterRpcReq::AdminProvisionGenesis { order: valid_order.clone() },
+        )
+        .await
+        {
+            VoterRpcResp::GenesisProvisioned { receipt, .. } => genesis_receipts.push(receipt),
+            other => panic!("Expected GenesisProvisioned with signed receipt, got {:?}", other),
+        }
+    }
+    assert!(
+        verify_cluster_genesis_agreement(&valid_order, &genesis_receipts[0..2]).is_err(),
+        "Incomplete cluster genesis receipts over TCP must fail closed!"
+    );
+    verify_cluster_genesis_agreement(&valid_order, &genesis_receipts)
+        .expect("All 3 voter processes must cryptographically agree on the same genesis order");
+
+    let c1_dir = base_dir.join("coord-1");
+    let c2_dir = base_dir.join("coord-2");
+    let (c1, c_addr1) = spawn_coordinator_verified(&c1_dir, &valid_order, &genesis_receipts);
+    let (c2, c_addr2) = spawn_coordinator_verified(&c2_dir, &valid_order, &genesis_receipts);
 
     // 1. Two independent coordinator processes race slot 1 concurrently
     let race_1 = CoordRpcReq::ProposeAndCommit {
@@ -651,10 +744,11 @@ async fn five_process_autonomous_standby_recovery_and_host_clock_fencing() {
     assert_eq!(recovered_lease.fencing_epoch, 2);
     assert_eq!(recovered_lease.lease_id, "lse_autonomous_s2");
 
-    // 3. KILL & RESTART standby coordinator from its on-disk DB -> verify decision & next_slot==3 survive!
+    // 3. KILL & RESTART standby coordinator from its on-disk DB via recovery-only `open_existing_durable()`
+    //    -> verify decision & next_slot==3 survive!
     let _ = standby_coord.kill();
     let _ = standby_coord.wait();
-    let (mut standby_restarted, standby_addr_2) = spawn_coordinator(&standby_dir, &members);
+    let (mut standby_restarted, standby_addr_2) = spawn_coordinator_recover(&standby_dir);
     let (persisted_next_slot, persisted_lease) = match send_coord_rpc(
         &standby_addr_2,
         &CoordRpcReq::GetState {
@@ -773,7 +867,8 @@ async fn five_process_autonomous_standby_recovery_and_host_clock_fencing() {
     // Fresh standby coordinator (`coord-3`) queries the 3 voter processes, recovers & commits
     // `DurableSlotDecision::Membership` for slot 3 WITHOUT the original coordinator!
     let coord3_dir = base_dir.join("coord-3");
-    let (mut coord3, coord3_addr) = spawn_coordinator(&coord3_dir, &members);
+    let (mut coord3, coord3_addr) =
+        spawn_coordinator_verified(&coord3_dir, &valid_order, &genesis_receipts);
     let recovered_mdec = match send_coord_rpc(
         &coord3_addr,
         &CoordRpcReq::RecoverAndCommitSlot {
@@ -789,10 +884,11 @@ async fn five_process_autonomous_standby_recovery_and_host_clock_fencing() {
     assert_eq!(recovered_mdec.canonical_digest().unwrap(), expected_m_hash);
     assert_eq!(recovered_mdec.proposal.next_epoch, 2);
 
-    // Kill & restart `coord-3` from its on-disk DB -> verified epoch chain 1 -> 2 survives restart!
+    // Kill & restart `coord-3` from its on-disk DB via recovery-only `open_existing_durable()`
+    // -> verified epoch chain 1 -> 2 survives restart!
     let _ = coord3.kill();
     let _ = coord3.wait();
-    let (mut coord3_restarted, coord3_addr_2) = spawn_coordinator(&coord3_dir, &members);
+    let (mut coord3_restarted, coord3_addr_2) = spawn_coordinator_recover(&coord3_dir);
     match send_coord_rpc(
         &coord3_addr_2,
         &CoordRpcReq::GetState {
@@ -809,66 +905,16 @@ async fn five_process_autonomous_standby_recovery_and_host_clock_fencing() {
         other => panic!("Restarted coord-3 failed to reconstruct verified epoch 2 chain: {:?}", other),
     }
 
-    // 6. Milestone 2.2.2: Operator-signed genesis provisioning (locally pinned key), signed
-    //    EpochInstallReceipt over TCP, forged receipt rejection, removed-member & stale-term fencing!
-    // Rogue / unauthorized operator signature MUST be rejected!
-    let rogue_order = GenesisProvisioningOrder::new_signed(
-        "pool:mp",
-        ConsensusMode::CftFastPath,
-        members.clone(),
-        "op-rogue",
-        now,
-        &rogue_sk,
-    )
-    .unwrap();
-    assert!(matches!(
-        send_voter_rpc(&v_addr1, &VoterRpcReq::AdminProvisionGenesis { order: rogue_order }).await,
-        VoterRpcResp::Err { .. }
-    ));
-    // Unprovisioned voter MUST reject `InstallMembershipEpoch` (cannot establish its own anchor!)
+    // 6. Milestone 2.2.2/2.2.4.1: Exact idempotent replay succeeds, conflicting genesis replacement
+    //    is rejected, signed EpochInstallReceipt over TCP, forged receipt rejection, and fencing!
     assert!(matches!(
         send_voter_rpc(
             &v_addr1,
-            &VoterRpcReq::InstallMembershipEpoch {
-                decision: recovered_mdec.clone(),
-                prev_members: members.clone(),
-            },
-        )
-        .await,
-        VoterRpcResp::Err { .. }
-    ));
-
-    // Explicitly provision trusted genesis on v1, v2, v3 with locally authorized operator signature
-    // (idempotent on exact repeat; rejects conflicting replacement!)
-    let valid_order = GenesisProvisioningOrder::new_signed(
-        "pool:mp",
-        ConsensusMode::CftFastPath,
-        members.clone(),
-        "op-bootstrap",
-        now,
-        &op_sk,
-    )
-    .unwrap();
-    let mut genesis_receipts = Vec::new();
-    for addr in [&v_addr1, &v_addr2, &v_addr3] {
-        match send_voter_rpc(
-            addr,
             &VoterRpcReq::AdminProvisionGenesis { order: valid_order.clone() },
         )
-        .await
-        {
-            VoterRpcResp::GenesisProvisioned { receipt, .. } => genesis_receipts.push(receipt),
-            other => panic!("Expected GenesisProvisioned with signed receipt, got {:?}", other),
-        }
-    }
-    // Cluster-wide unanimous genesis agreement over TCP receipts:
-    // partial receipt set fails closed; unanimous set passes!
-    assert!(
-        verify_cluster_genesis_agreement(&valid_order, &genesis_receipts[0..2]).is_err(),
-        "Incomplete cluster genesis receipts over TCP must fail closed!"
-    );
-    verify_cluster_genesis_agreement(&valid_order, &genesis_receipts)
-        .expect("All 3 voter processes must cryptographically agree on the same genesis order");
+        .await,
+        VoterRpcResp::GenesisProvisioned { .. }
+    ));
     let conflicting_order = GenesisProvisioningOrder::new_signed(
         "pool:mp",
         ConsensusMode::CftFastPath,

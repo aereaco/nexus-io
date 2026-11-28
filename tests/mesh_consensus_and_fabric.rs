@@ -46,6 +46,35 @@ async fn test_provision_genesis(
         .unwrap();
 }
 
+async fn test_open_verified_group(
+    db: Arc<Database>,
+    group_id: &str,
+    mode: ConsensusMode,
+    members: Vec<GroupMember>,
+    voter_sks: &[(&str, &str)],
+) -> anyhow::Result<CoordinationGroup> {
+    let (op_sk, op_pk) = nexus_db::auth::ed25519_generate_keypair();
+    let mut ops = HashMap::new();
+    ops.insert("test-op".to_string(), op_pk);
+    let order = GenesisProvisioningOrder::new_signed(
+        group_id,
+        mode,
+        members,
+        "test-op",
+        CoordinationGroup::now_ms(),
+        &op_sk,
+    )?;
+    let mut receipts = Vec::with_capacity(voter_sks.len());
+    for (nid, sk) in voter_sks {
+        let v = VoterNode::new(*nid, *sk, Arc::new(Database::open_mem()))
+            .with_authorized_operators(ops.clone());
+        v.provision_genesis_signed(&order).await?;
+        receipts.push(v.genesis_agreement_receipt(group_id).await?);
+    }
+    let (grp, _) = CoordinationGroup::open_durable_with_verified_genesis(db, &order, &receipts).await?;
+    Ok(grp)
+}
+
 #[tokio::test]
 async fn p0_resource_trust_crdt_expiry_membership_digest_and_authenticated_boundary_fencing() {
     let db_coord = Arc::new(Database::open_mem());
@@ -73,11 +102,18 @@ async fn p0_resource_trust_crdt_expiry_membership_digest_and_authenticated_bound
     let voter_d = VoterNode::new("node-d", sk_d.clone(), Arc::new(Database::open_mem())).with_legacy_term_zero_compat();
     let all_voters = vec![voter_a.clone(), voter_b.clone(), voter_c.clone(), voter_d.clone()];
 
-    let mut group = CoordinationGroup::open_durable(
+    let p0_sks = [
+        ("node-a", sk_a.as_str()),
+        ("node-b", sk_b.as_str()),
+        ("node-c", sk_c.as_str()),
+        ("node-d", sk_d.as_str()),
+    ];
+    let mut group = test_open_verified_group(
         db_coord.clone(),
         "pool:us-east",
         ConsensusMode::CftFastPath,
         members.clone(),
+        &p0_sks,
     )
     .await
     .unwrap();
@@ -287,11 +323,12 @@ async fn p0_resource_trust_crdt_expiry_membership_digest_and_authenticated_bound
 
     // 5. Invalid/forged AND malformed durable decisions MUST fail closed on boot AND recovery!
     let forged_db = Arc::new(Database::open_mem());
-    let mut forged_grp = CoordinationGroup::open_durable(
+    let mut forged_grp = test_open_verified_group(
         forged_db.clone(),
         "pool:forged",
         ConsensusMode::CftFastPath,
         members.clone(),
+        &p0_sks,
     )
     .await
     .unwrap();
@@ -325,23 +362,19 @@ async fn p0_resource_trust_crdt_expiry_membership_digest_and_authenticated_bound
         "Forged durable decision MUST fail closed on recover_and_commit_slot even with empty voter locks!"
     );
     assert!(
-        CoordinationGroup::open_durable(
-            forged_db.clone(),
-            "pool:forged",
-            ConsensusMode::CftFastPath,
-            members.clone(),
-        )
-        .await
-        .is_err(),
-        "Forged durable decision MUST fail closed on open_durable boot!"
+        CoordinationGroup::open_existing_durable(forged_db.clone(), "pool:forged")
+            .await
+            .is_err(),
+        "Forged durable decision MUST fail closed on open_existing_durable boot!"
     );
 
     let malformed_db = Arc::new(Database::open_mem());
-    let mut malformed_grp = CoordinationGroup::open_durable(
+    let mut malformed_grp = test_open_verified_group(
         malformed_db.clone(),
         "pool:malformed",
         ConsensusMode::CftFastPath,
         members.clone(),
+        &p0_sks,
     )
     .await
     .unwrap();
@@ -356,15 +389,10 @@ async fn p0_resource_trust_crdt_expiry_membership_digest_and_authenticated_bound
         "Malformed JSON record in sys_mesh_decision_log MUST fail closed on recovery!"
     );
     assert!(
-        CoordinationGroup::open_durable(
-            malformed_db.clone(),
-            "pool:malformed",
-            ConsensusMode::CftFastPath,
-            members.clone(),
-        )
-        .await
-        .is_err(),
-        "Malformed JSON record in sys_mesh_decision_log MUST fail closed on open_durable!"
+        CoordinationGroup::open_existing_durable(malformed_db.clone(), "pool:malformed")
+            .await
+            .is_err(),
+        "Malformed JSON record in sys_mesh_decision_log MUST fail closed on open_existing_durable!"
     );
 
     // 6. Commit-time expiration check: already-expired lease MUST NOT enter durable decision log!
@@ -572,14 +600,9 @@ async fn p0_resource_trust_crdt_expiry_membership_digest_and_authenticated_bound
 
     // 7e. Crash after commit before memory update / reboot: fresh open_durable reconstructs verified
     //     epoch chain 1 -> 2 AND still validates historical epoch-1 lease!
-    let rebooted = CoordinationGroup::open_durable(
-        db_coord.clone(),
-        "pool:us-east",
-        ConsensusMode::CftFastPath,
-        epoch2_members.clone(),
-    )
-    .await
-    .unwrap();
+    let rebooted = CoordinationGroup::open_existing_durable(db_coord.clone(), "pool:us-east")
+        .await
+        .unwrap();
     assert_eq!(rebooted.membership_epoch, 2);
     assert!(rebooted.membership_history.contains_key(&1));
     assert!(rebooted.membership_history.contains_key(&2));
@@ -615,11 +638,12 @@ async fn p0_resource_trust_crdt_expiry_membership_digest_and_authenticated_bound
     // executes inside BEGIN TRANSACTION, then statement #2 (`CREATE sys_mesh_membership_history`) fails with
     // `DbError::AlreadyExists` -> verify statement #1 was ROLLED BACK and active epoch remains 1!
     let rb_db = Arc::new(Database::open_mem());
-    let mut rb_grp = CoordinationGroup::open_durable(
+    let mut rb_grp = test_open_verified_group(
         rb_db.clone(),
         "pool:rollback",
         ConsensusMode::CftFastPath,
         members.clone(),
+        &p0_sks,
     )
     .await
     .unwrap();
@@ -681,23 +705,19 @@ async fn p0_resource_trust_crdt_expiry_membership_digest_and_authenticated_bound
     // 7h. Unproven epoch (transition: null), skipped epoch (1 -> 3), tampered tip, and same-hash forged QC
     //     MUST ALL fail closed on open_durable!
     assert!(
-        CoordinationGroup::open_durable(
-            rb_db.clone(),
-            "pool:rollback",
-            ConsensusMode::CftFastPath,
-            members.clone(),
-        )
-        .await
-        .is_err(),
-        "Unproven epoch 2 (transition: null) MUST fail closed on open_durable!"
+        CoordinationGroup::open_existing_durable(rb_db.clone(), "pool:rollback")
+            .await
+            .is_err(),
+        "Unproven epoch 2 (transition: null) MUST fail closed on open_existing_durable!"
     );
 
     let skip_db = Arc::new(Database::open_mem());
-    let _ = CoordinationGroup::open_durable(
+    let _ = test_open_verified_group(
         skip_db.clone(),
         "pool:skip",
         ConsensusMode::CftFastPath,
         members.clone(),
+        &p0_sks,
     )
     .await
     .unwrap();
@@ -719,24 +739,20 @@ async fn p0_resource_trust_crdt_expiry_membership_digest_and_authenticated_bound
         .await
         .unwrap();
     assert!(
-        CoordinationGroup::open_durable(
-            skip_db.clone(),
-            "pool:skip",
-            ConsensusMode::CftFastPath,
-            members.clone(),
-        )
-        .await
-        .is_err(),
-        "Skipped epoch (1 -> 3) MUST fail closed on open_durable!"
+        CoordinationGroup::open_existing_durable(skip_db.clone(), "pool:skip")
+            .await
+            .is_err(),
+        "Skipped epoch (1 -> 3) MUST fail closed on open_existing_durable!"
     );
 
     // Same-hash forged QC already present in `sys_mesh_decision_log` MUST fail closed!
     let forged_m_db = Arc::new(Database::open_mem());
-    let mut forged_m_grp = CoordinationGroup::open_durable(
+    let mut forged_m_grp = test_open_verified_group(
         forged_m_db.clone(),
         "pool:forged-mem",
         ConsensusMode::CftFastPath,
         members.clone(),
+        &p0_sks,
     )
     .await
     .unwrap();
@@ -890,22 +906,24 @@ async fn p0_resource_trust_crdt_expiry_membership_digest_and_authenticated_bound
         .await
         .unwrap();
     assert!(
-        CoordinationGroup::open_durable(
+        test_open_verified_group(
             orphan_db.clone(),
             "pool:orphan",
             ConsensusMode::CftFastPath,
             members.clone(),
+            &p0_sks,
         )
         .await
         .is_err(),
         "Genesis MUST fail closed when a decision-log record already exists for the same group!"
     );
     // Positively foreign group initializes cleanly on the same DB
-    let _ = CoordinationGroup::open_durable(
+    let _ = test_open_verified_group(
         orphan_db.clone(),
         "pool:other-clean",
         ConsensusMode::CftFastPath,
         members.clone(),
+        &p0_sks,
     )
     .await
     .unwrap();
@@ -917,11 +935,12 @@ async fn p0_resource_trust_crdt_expiry_membership_digest_and_authenticated_bound
         .await
         .unwrap();
     assert!(
-        CoordinationGroup::open_durable(
+        test_open_verified_group(
             ambig_db,
             "pool:ambig",
             ConsensusMode::CftFastPath,
             members.clone(),
+            &p0_sks,
         )
         .await
         .is_err(),
@@ -931,11 +950,12 @@ async fn p0_resource_trust_crdt_expiry_membership_digest_and_authenticated_bound
     // 7k. Milestone 1.1: Regressed `sys_mesh_membership.next_slot` fails closed on boot (no silent repair!),
     //     and inconsistent 3-record active tip rejects idempotent membership retry!
     let tamper_ns_db = Arc::new(Database::open_mem());
-    let mut tamper_ns_grp = CoordinationGroup::open_durable(
+    let mut tamper_ns_grp = test_open_verified_group(
         tamper_ns_db.clone(),
         "pool:next-slot-check",
         ConsensusMode::CftFastPath,
         members.clone(),
+        &p0_sks,
     )
     .await
     .unwrap();
@@ -984,15 +1004,10 @@ async fn p0_resource_trust_crdt_expiry_membership_digest_and_authenticated_bound
         .await
         .unwrap();
     assert!(
-        CoordinationGroup::open_durable(
-            tamper_ns_db.clone(),
-            "pool:next-slot-check",
-            ConsensusMode::CftFastPath,
-            epoch2_members.clone(),
-        )
-        .await
-        .is_err(),
-        "open_durable MUST fail closed when sys_mesh_membership.next_slot is regressed!"
+        CoordinationGroup::open_existing_durable(tamper_ns_db.clone(), "pool:next-slot-check")
+            .await
+            .is_err(),
+        "open_existing_durable MUST fail closed when sys_mesh_membership.next_slot is regressed!"
     );
     // Also verify idempotent retry directly rejects regressed next_slot AND unproven epoch 3!
     assert!(
@@ -1026,15 +1041,10 @@ async fn p0_resource_trust_crdt_expiry_membership_digest_and_authenticated_bound
         "Idempotent membership retry MUST reject unproven successor epoch 3 in sys_mesh_membership!"
     );
     assert!(
-        CoordinationGroup::open_durable(
-            tamper_ns_db,
-            "pool:next-slot-check",
-            ConsensusMode::CftFastPath,
-            epoch2_members.clone(),
-        )
-        .await
-        .is_err(),
-        "Unproven epoch 3 tip MUST fail closed on open_durable!"
+        CoordinationGroup::open_existing_durable(tamper_ns_db, "pool:next-slot-check")
+            .await
+            .is_err(),
+        "Unproven epoch 3 tip MUST fail closed on open_existing_durable!"
     );
 
     // 8. Typed `nexus_db::DbError::AlreadyExists` survives full query & transaction pipeline!
@@ -1142,12 +1152,18 @@ async fn milestone2_durable_terms_adoption_epoch_install_and_contiguous_takeover
     // voter_a already promised coord-1; voter_b promises coord-rival; voter_c promises coord-1 -> coord-1 gets 2/3, rival gets 1/3!
     let _p1_b_rival = voter_b.prepare_term(&prep1_rival).await.unwrap();
     let p1_c = voter_c.prepare_term(&prep1).await.unwrap();
+    let m2_sks = [
+        (voter_a.node_id.as_str(), voter_a.ed25519_sk_b64.as_str()),
+        (voter_b.node_id.as_str(), voter_b.ed25519_sk_b64.as_str()),
+        (voter_c.node_id.as_str(), voter_c.ed25519_sk_b64.as_str()),
+    ];
     let coord1_db = Arc::new(Database::open_mem());
-    let coord1 = CoordinationGroup::open_durable(
+    let coord1 = test_open_verified_group(
         coord1_db.clone(),
         "pool:m2",
         ConsensusMode::CftFastPath,
         epoch1_members.clone(),
+        &m2_sks,
     )
     .await
     .unwrap();
@@ -1285,11 +1301,12 @@ async fn milestone2_durable_terms_adoption_epoch_install_and_contiguous_takeover
     // 6 & 11. Contiguous multi-slot takeover with GAP at slot 2 + crash/restart resume!
     let standby_db_dir = std::env::temp_dir().join(format!("nexus_m2_standby_{}", uuid::Uuid::new_v4().simple()));
     let standby_db = Arc::new(Database::init_in(&standby_db_dir).await);
-    let mut coord2 = CoordinationGroup::open_durable(
+    let mut coord2 = test_open_verified_group(
         standby_db.clone(),
         "pool:m2",
         ConsensusMode::CftFastPath,
         epoch1_members.clone(),
+        &m2_sks,
     )
     .await
     .unwrap();
@@ -1306,11 +1323,9 @@ async fn milestone2_durable_terms_adoption_epoch_install_and_contiguous_takeover
     drop(coord2);
     drop(standby_db);
     let standby_db_reopened = Arc::new(Database::init_in(&standby_db_dir).await);
-    let mut coord2_restarted = CoordinationGroup::open_durable(
+    let mut coord2_restarted = CoordinationGroup::open_existing_durable(
         standby_db_reopened,
         "pool:m2",
-        ConsensusMode::CftFastPath,
-        epoch1_members.clone(),
     )
     .await
     .unwrap();
@@ -1711,11 +1726,16 @@ async fn milestone2_1_atomic_cas_dual_quorum_trusted_genesis_and_strict_promises
         }
         part_voters.push(v);
     }
-    let mut grp = CoordinationGroup::open_durable(
+    let m21_sks: Vec<(&str, &str)> = part_voters[0..5]
+        .iter()
+        .map(|v| (v.node_id.as_str(), v.ed25519_sk_b64.as_str()))
+        .collect();
+    let mut grp = test_open_verified_group(
         Arc::new(Database::open_mem()),
         "pool:m21",
         ConsensusMode::CftFastPath,
         old_members.clone(),
+        &m21_sks,
     )
     .await
     .unwrap();
@@ -2015,11 +2035,17 @@ async fn milestone2_1_atomic_cas_dual_quorum_trusted_genesis_and_strict_promises
         let mu_req = VoteRequest::for_membership(mu_prop.clone()).unwrap().with_term(1, "c1", cert_u1.clone());
         let mv_a = vu_a.cast_vote(&mu_req).await.unwrap();
         let mv_b = vu_b.cast_vote(&mu_req).await.unwrap();
-        let mut u_grp = CoordinationGroup::open_durable(
+        let u_sks = [
+            (vu_a.node_id.as_str(), vu_a.ed25519_sk_b64.as_str()),
+            (vu_b.node_id.as_str(), vu_b.ed25519_sk_b64.as_str()),
+            (vu_c.node_id.as_str(), vu_c.ed25519_sk_b64.as_str()),
+        ];
+        let mut u_grp = test_open_verified_group(
             Arc::new(Database::open_mem()),
             "pool:m22-u",
             ConsensusMode::CftFastPath,
             u_old_members.clone(),
+            &u_sks,
         )
         .await
         .unwrap();
@@ -2745,62 +2771,172 @@ async fn milestone2_1_atomic_cas_dual_quorum_trusted_genesis_and_strict_promises
     }
     let _ = std::fs::remove_dir_all(&reopen_dir);
 
-    // (c) Injected persistence failure: verify ZERO partial durable state is written to the DB!
-    let fail_dir =
-        std::env::temp_dir().join(format!("nexus_m224_fail_{}", uuid::Uuid::new_v4().simple()));
+    // (c) Milestone 2.2.4.1:
+    //     1. Recovery-only `open_existing_durable()` fails closed on an uninitialized database.
+    //     2. Conflicting-existing-genesis reopen regression:
+    //        Initialize durable DB with Genesis A, transition legitimately to epoch 2, then:
+    //        - Valid unanimous receipts for Genesis B MUST fail closed when reopening that DB.
+    //        - Valid unanimous receipts for Genesis A MUST succeed (validating epoch-1 history,
+    //          not current epoch-2 membership) and preserve epoch 2!
+    assert!(
+        CoordinationGroup::open_existing_durable(
+            Arc::new(Database::open_mem()),
+            "pool:m2241-empty"
+        )
+        .await
+        .is_err(),
+        "open_existing_durable MUST fail closed on an uninitialized database!"
+    );
+
+    let ab_dir = std::env::temp_dir().join(format!(
+        "nexus_m2241_ab_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let genesis_a_members = vec![gm[0].clone(), gm[1].clone(), gm[2].clone()];
+    let genesis_b_members = vec![gm[0].clone(), gm[1].clone(), gm[3].clone()]; // distinct epoch-1 member + pubkey!
+    let order_a = GenesisProvisioningOrder::new_signed(
+        "pool:m2241-ab",
+        ConsensusMode::CftFastPath,
+        genesis_a_members.clone(),
+        "op-cluster",
+        t0,
+        &m224_op_sk,
+    )
+    .unwrap();
+    let order_b = GenesisProvisioningOrder::new_signed(
+        "pool:m2241-ab",
+        ConsensusMode::CftFastPath,
+        genesis_b_members.clone(),
+        "op-cluster",
+        t0,
+        &m224_op_sk,
+    )
+    .unwrap();
+
+    let va_a = VoterNode::new("node-a", keys[0].clone(), Arc::new(Database::open_mem()))
+        .with_authorized_operators(m224_ops.clone());
+    let vb_a = VoterNode::new("node-b", keys[1].clone(), Arc::new(Database::open_mem()))
+        .with_authorized_operators(m224_ops.clone());
+    let vc_a = VoterNode::new("node-c", keys[2].clone(), Arc::new(Database::open_mem()))
+        .with_authorized_operators(m224_ops.clone());
+    va_a.provision_genesis_signed(&order_a).await.unwrap();
+    vb_a.provision_genesis_signed(&order_a).await.unwrap();
+    vc_a.provision_genesis_signed(&order_a).await.unwrap();
+    let receipts_a = vec![
+        va_a.genesis_agreement_receipt("pool:m2241-ab").await.unwrap(),
+        vb_a.genesis_agreement_receipt("pool:m2241-ab").await.unwrap(),
+        vc_a.genesis_agreement_receipt("pool:m2241-ab").await.unwrap(),
+    ];
+
+    let va_b = VoterNode::new("node-a", keys[0].clone(), Arc::new(Database::open_mem()))
+        .with_authorized_operators(m224_ops.clone());
+    let vb_b = VoterNode::new("node-b", keys[1].clone(), Arc::new(Database::open_mem()))
+        .with_authorized_operators(m224_ops.clone());
+    let vd_b = VoterNode::new("node-d", keys[3].clone(), Arc::new(Database::open_mem()))
+        .with_authorized_operators(m224_ops.clone());
+    va_b.provision_genesis_signed(&order_b).await.unwrap();
+    vb_b.provision_genesis_signed(&order_b).await.unwrap();
+    vd_b.provision_genesis_signed(&order_b).await.unwrap();
+    let receipts_b = vec![
+        va_b.genesis_agreement_receipt("pool:m2241-ab").await.unwrap(),
+        vb_b.genesis_agreement_receipt("pool:m2241-ab").await.unwrap(),
+        vd_b.genesis_agreement_receipt("pool:m2241-ab").await.unwrap(),
+    ];
+
     {
-        let fail_db = Arc::new(Database::init_in(&fail_dir).await);
-        let fail_voter = VoterNode::new("node-a", keys[0].clone(), fail_db.clone())
-            .with_authorized_operators(m224_ops.clone());
-        fail_voter.arm_fail_next_persist_for_test();
-        assert!(
-            fail_voter.provision_genesis_signed(&shared_order).await.is_err(),
-            "Armed persistence failure must abort genesis provisioning!"
+        let ab_db = Arc::new(Database::init_in(&ab_dir).await);
+        let (mut ab_grp, gd_a) =
+            CoordinationGroup::open_durable_with_verified_genesis(ab_db, &order_a, &receipts_a)
+                .await
+                .unwrap();
+        assert_eq!(
+            gd_a,
+            hash_genesis_config("pool:m2241-ab", ConsensusMode::CftFastPath, &genesis_a_members)
+                .unwrap()
         );
-        // Directly inspect durable `sys_mesh_voter_term` table: MUST have zero rows!
-        let _ = fail_voter.ensure_tables().await;
-        let mut resp = fail_db
-            .client
-            .query("SELECT * FROM sys_mesh_voter_term")
+        // Legitimately transition from epoch 1 (genesis A) -> epoch 2 ([node-a, node-b, node-d])!
+        let pa = va_a
+            .prepare_term(&PrepareTermRequest {
+                group_id: "pool:m2241-ab".into(),
+                epoch: 1,
+                term: 1,
+                leader_id: "c-ab".into(),
+                from_slot: 1,
+            })
             .await
             .unwrap();
-        let rows: Vec<serde_json::Value> = resp.take(0).unwrap_or_default();
-        assert!(
-            rows.is_empty(),
-            "Failed genesis write MUST leave zero durable rows in sys_mesh_voter_term, found: {:?}",
-            rows
-        );
-        assert!(
-            fail_voter.genesis_audit_info("pool:m224-agree").await.unwrap().is_none(),
-            "genesis_audit_info must be None after failed write"
-        );
-        assert!(
-            fail_voter.genesis_agreement_receipt("pool:m224-agree").await.is_err(),
-            "genesis_agreement_receipt must fail closed after failed write"
-        );
-        assert!(
-            fail_voter
-                .prepare_term(&PrepareTermRequest {
-                    group_id: "pool:m224-agree".into(),
-                    epoch: 1,
-                    term: 1,
-                    leader_id: "coord-fail".into(),
-                    from_slot: 1,
-                })
-                .await
-                .is_err(),
-            "Epoch-1 prepare_term must fail closed after failed genesis write"
-        );
-        // Subsequent clean provisioning succeeds atomically!
-        assert_eq!(
-            fail_voter.provision_genesis_signed(&shared_order).await.unwrap(),
-            expected_gd
-        );
-        let ra_after = fail_voter.genesis_agreement_receipt("pool:m224-agree").await.unwrap();
-        assert_eq!(
-            verify_cluster_genesis_agreement(&shared_order, &[ra_after, rb, rc_ok]).unwrap(),
-            expected_gd
-        );
+        let pb = vb_a
+            .prepare_term(&PrepareTermRequest {
+                group_id: "pool:m2241-ab".into(),
+                epoch: 1,
+                term: 1,
+                leader_id: "c-ab".into(),
+                from_slot: 1,
+            })
+            .await
+            .unwrap();
+        let cert_ab = TermCertificate {
+            group_id: "pool:m2241-ab".into(),
+            epoch: 1,
+            term: 1,
+            leader_id: "c-ab".into(),
+            from_slot: 1,
+            mode: ConsensusMode::CftFastPath,
+            promises: vec![pa, pb],
+        };
+        let prop_e2 = MembershipTransitionProposal::new(
+            "pool:m2241-ab",
+            1,
+            2,
+            1,
+            ConsensusMode::CftFastPath,
+            genesis_b_members.clone(),
+        )
+        .unwrap();
+        let req_e2 = VoteRequest::for_membership(prop_e2.clone())
+            .unwrap()
+            .with_term(1, "c-ab", cert_ab);
+        let v1 = va_a.cast_vote(&req_e2).await.unwrap();
+        let v2 = vb_a.cast_vote(&req_e2).await.unwrap();
+        let _ = ab_grp
+            .reconfigure_membership_with_quorum(&prop_e2, vec![v1, v2])
+            .await
+            .unwrap();
+        assert_eq!(ab_grp.membership_epoch, 2);
     }
-    let _ = std::fs::remove_dir_all(&fail_dir);
+    {
+        let ab_db_reopened = Arc::new(Database::init_in(&ab_dir).await);
+        // Valid unanimous receipts for Genesis B MUST fail closed against DB initialized with Genesis A!
+        assert!(
+            CoordinationGroup::open_durable_with_verified_genesis(
+                ab_db_reopened.clone(),
+                &order_b,
+                &receipts_b,
+            )
+            .await
+            .is_err(),
+            "Genesis B receipts MUST NOT reopen a durable DB initialized with Genesis A!"
+        );
+        // Valid unanimous receipts for Genesis A MUST succeed even though DB is now at epoch 2!
+        let (reopened_a, gd_a_reopened) = CoordinationGroup::open_durable_with_verified_genesis(
+            ab_db_reopened.clone(),
+            &order_a,
+            &receipts_a,
+        )
+        .await
+        .unwrap();
+        assert_eq!(reopened_a.membership_epoch, 2);
+        assert_eq!(
+            gd_a_reopened,
+            hash_genesis_config("pool:m2241-ab", ConsensusMode::CftFastPath, &genesis_a_members)
+                .unwrap()
+        );
+        // Recovery-only `open_existing_durable()` also recovers cleanly at epoch 2!
+        let recovered_only =
+            CoordinationGroup::open_existing_durable(ab_db_reopened, "pool:m2241-ab")
+                .await
+                .unwrap();
+        assert_eq!(recovered_only.membership_epoch, 2);
+    }
+    let _ = std::fs::remove_dir_all(&ab_dir);
 }
