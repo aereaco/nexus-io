@@ -1130,7 +1130,102 @@ async fn m36_p0_forged_install_lease_peer_spoof_sig_rejection_and_slowloris_time
         p0_resp
     );
 
-    // 2. P1 — Spoofed `voter_node_id` & forged Ed25519 signature MUST NOT count toward quorum!
+    // 2. P0 (M3.6.1.1) — Live framed-TCP ExecLocalNow MUST reject BOTH spoofed and legitimate
+    //    holders because the framed TCP listener has no authenticated peer identity!
+    let (mut coord_ok, _) = CoordinationGroup::open_durable_with_verified_genesis(
+        Arc::new(Database::open_mem()),
+        &cluster.order,
+        &cluster.receipts,
+    )
+    .await
+    .unwrap();
+    let _cert_ok = client
+        .prepare_term_for_coordinator(&mut coord_ok, &cluster.peer_ids, "coord-tcp-exec")
+        .await
+        .unwrap();
+    let valid_prop = LeaseProposal {
+        group_id: cluster.group_id.clone(),
+        lease_id: "lease-tcp-exec-check".into(),
+        resource_key: "gpu:tcp-exec:0".into(),
+        holder_node_id: "node-1".into(),
+        workload_id: "wl-tcp".into(),
+        fencing_epoch: 1,
+        issued_at_ms: t0,
+        expires_at_ms: t0 + 60_000,
+    };
+    let valid_lease = client
+        .propose_and_commit_lease_with_quorum(
+            &mut coord_ok,
+            &cluster.peer_ids,
+            "coord-tcp-exec",
+            &valid_prop,
+            t0,
+        )
+        .await
+        .unwrap();
+    // Install valid lease over framed TCP (QC relay allowed under local active-epoch/QC verification)
+    let relay_resp = client
+        .send_single_with_retry(
+            "node-1",
+            WireRequest::Execution(ExecutionRpc::InstallLeaseNow {
+                lease: valid_lease,
+            }),
+            Instant::now() + Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(relay_resp, WireResponse::ExecOk { accepted_epoch: 1 }),
+        "Valid QC relay over framed TCP should install lease, got {:?}",
+        relay_resp
+    );
+    // Spoofed holder over unauthenticated framed TCP -> REJECTED!
+    match client
+        .send_single_with_retry(
+            "node-1",
+            WireRequest::Execution(ExecutionRpc::ExecLocalNow {
+                resource_key: "gpu:tcp-exec:0".into(),
+                holder_node_id: "node-2".into(),
+                fencing_epoch: 1,
+            }),
+            Instant::now() + Duration::from_secs(2),
+        )
+        .await
+        .unwrap()
+    {
+        WireResponse::Err { message } => assert!(
+            message.contains("authenticated transport peer identity"),
+            "Expected explicit unauthenticated rejection for spoofed holder, got: {}",
+            message
+        ),
+        other => panic!("Expected Err for spoofed holder over framed TCP, got {:?}", other),
+    }
+    // Legitimate holder over unauthenticated framed TCP -> ALSO REJECTED (transport-auth policy)!
+    match client
+        .send_single_with_retry(
+            "node-1",
+            WireRequest::Execution(ExecutionRpc::ExecLocalNow {
+                resource_key: "gpu:tcp-exec:0".into(),
+                holder_node_id: "node-1".into(),
+                fencing_epoch: 1,
+            }),
+            Instant::now() + Duration::from_secs(2),
+        )
+        .await
+        .unwrap()
+    {
+        WireResponse::Err { message } => assert!(
+            message.contains("authenticated transport peer identity"),
+            "Expected explicit unauthenticated rejection for legitimate holder over framed TCP, got: {}",
+            message
+        ),
+        other => panic!(
+            "Expected Err for legitimate holder over unauthenticated framed TCP, got {:?}",
+            other
+        ),
+    }
+
+    // 3. P1 — Spoofed `voter_node_id` & forged Ed25519 signature MUST NOT count toward quorum!
     {
         let mut st = faults.write().unwrap();
         st.blocked_peers.insert("node-3".into());
@@ -1142,7 +1237,7 @@ async fn m36_p0_forged_install_lease_peer_spoof_sig_rejection_and_slowloris_time
             PrepareTermRequest {
                 group_id: cluster.group_id.clone(),
                 epoch: 1,
-                term: 1,
+                term: 2,
                 leader_id: "coord-sec".into(),
                 from_slot: 1,
             },
@@ -1167,7 +1262,7 @@ async fn m36_p0_forged_install_lease_peer_spoof_sig_rejection_and_slowloris_time
             PrepareTermRequest {
                 group_id: cluster.group_id.clone(),
                 epoch: 1,
-                term: 2,
+                term: 3,
                 leader_id: "coord-sec".into(),
                 from_slot: 1,
             },

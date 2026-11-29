@@ -883,19 +883,30 @@ async fn five_process_autonomous_standby_recovery_and_host_clock_fencing() {
         VoterRpcResp::Err { .. }
     ));
 
-    // Hot-path execution for recovered epoch=2 -> ACCEPTED!
-    assert!(matches!(
-        send_voter_rpc(
-            &v_addr3,
-            &VoterRpcReq::ExecLocalNow {
-                resource_key: "gpu:mp:0".into(),
-                holder_node_id: "node-2".into(),
-                fencing_epoch: 2,
-            },
-        )
-        .await,
-        VoterRpcResp::ExecOk { accepted_epoch: 2 }
-    ));
+    // Unauthenticated framed TCP MUST fail closed on `ExecLocalNow` even for the valid installed
+    // holder & fencing epoch (authenticated execution requires an authenticated transport such as QUIC).
+    match send_voter_rpc(
+        &v_addr3,
+        &VoterRpcReq::ExecLocalNow {
+            resource_key: "gpu:mp:0".into(),
+            holder_node_id: "node-2".into(),
+            fencing_epoch: 2,
+        },
+    )
+    .await
+    {
+        VoterRpcResp::Err { message } => {
+            assert!(
+                message.contains("authenticated transport peer identity"),
+                "Expected explicit unauthenticated-ExecLocalNow rejection, got: {}",
+                message
+            );
+        }
+        other => panic!(
+            "Unauthenticated framed TCP ExecLocalNow MUST be rejected, got {:?}",
+            other
+        ),
+    }
 
     // 5. Milestone 1: Standby autonomous recovery of a MEMBERSHIP TRANSITION on slot 3!
     //    `standby_restarted` collects quorum (2 of 3) on `SlotProposal::Membership` (epoch 1 -> 2,

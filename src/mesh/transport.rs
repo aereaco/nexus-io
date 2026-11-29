@@ -408,7 +408,15 @@ pub async fn dispatch_wire_request_authenticated(
         WireRequest::Execution(ExecutionRpc::InstallLeaseNow { lease }) => {
             // P0 trust boundary: atomically linearize active-epoch/barrier membership resolution,
             // authenticated relay peer authorization, QC verification, durable resource-fence write,
-            // and local deadline publication under the shared `db.lock_tx()`!
+            // and local deadline publication under the shared `db.lock_tx()`.
+            //
+            // Explicit relay policy:
+            // - Over authenticated transports (`Some(peer_nid)`): caller must be the lease holder
+            //   or an active member of the lease's locally verified epoch.
+            // - Over unauthenticated framed TCP (`None`): permitted strictly as a quorum-certificate
+            //   relay because the host independently verifies the Ed25519 QC, canonical lease digest,
+            //   local active-epoch/barrier eligibility, fencing epoch, and `ClockSkewPolicy`.
+            //   This is NOT authenticated execution authorization (see `ExecLocalNow` below).
             match guard
                 .install_lease_authorized_by_voter(voter, &lease, authenticated_peer_node_id)
                 .await
@@ -432,16 +440,22 @@ pub async fn dispatch_wire_request_authenticated(
             holder_node_id,
             fencing_epoch,
         }) => {
-            // Bind authenticated transport peer directly to `holder_node_id`!
-            if let Some(peer_nid) = authenticated_peer_node_id {
-                if peer_nid != holder_node_id {
-                    return WireResponse::Err {
-                        message: format!(
-                            "Execution caller identity mismatch: authenticated peer '{}' cannot execute as holder '{}'",
-                            peer_nid, holder_node_id
-                        ),
-                    };
-                }
+            // Fail closed BEFORE any execution authorization if the transport did not authenticate
+            // a peer identity (unauthenticated framed TCP cannot invoke `ExecLocalNow`, even when
+            // the caller-supplied `holder_node_id` matches the installed lease holder).
+            let Some(peer_nid) = authenticated_peer_node_id else {
+                return WireResponse::Err {
+                    message: "ExecLocalNow requires an authenticated transport peer identity; unauthenticated requests are rejected".into(),
+                };
+            };
+            // Bind authenticated transport peer directly to `holder_node_id`.
+            if peer_nid != holder_node_id {
+                return WireResponse::Err {
+                    message: format!(
+                        "Execution caller identity mismatch: authenticated peer '{}' cannot execute as holder '{}'",
+                        peer_nid, holder_node_id
+                    ),
+                };
             }
             match guard
                 .authorize_local_exec_now(&resource_key, &holder_node_id, fencing_epoch)
