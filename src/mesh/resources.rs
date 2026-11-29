@@ -20,12 +20,13 @@
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 use crate::db::Database;
 use crate::mesh::consensus::{
-    ClockSkewPolicy, CoordinationGroup, FencedLease, LeaseProposal, SignedVote, VoteRequest,
-    VoterNode,
+    verify_term_certificate_and_adoption, ClockSkewPolicy, CoordinationGroup, FencedLease,
+    HostExecutionStopAttestation, LeaseProposal, LeaseResourceSpec, MembershipEpochConfig,
+    SignedVote, SlotProposal, TermCertificate, VoteRequest, VoterNode,
 };
 use crate::mesh::transport::{ConsensusPeerChannel, MeshConsensusClient};
 
@@ -319,19 +320,37 @@ pub enum ReservationState {
     Superseded,
 }
 
-/// Explicit proof required before releasing an active `Bound` reservation prior to conservative expiry.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ReleaseProof {
-    /// Pre-commit consensus rejection confirmed (only valid for `Pending` holds).
-    PreCommitRejected,
-    /// A higher `fencing_epoch` for the exact same `(group_id, resource_key)` has been committed.
-    FencingSuperseded {
-        new_fencing_epoch: u64,
-        new_lease_digest: String,
+/// Independently verified release proof required before freeing an active reservation prior to
+/// conservative expiry (Milestone 4.1 P0.4 — unverified caller assertions are never accepted).
+#[derive(Clone)]
+pub enum VerifiedReleaseProof<'a> {
+    /// Quorum-backed pre-commit rejection for a `Pending` hold: supplies a verified higher-term
+    /// `TermCertificate` (`higher_term_cert.term > rejected_term`) proving the quorum moved past
+    /// `rejected_term` without adopting/committing this pending proposal.
+    PreCommitRejected {
+        rejected_term: u64,
+        slot: u64,
+        higher_term_cert: &'a TermCertificate,
+        epoch_cfg: &'a MembershipEpochConfig,
     },
-    /// Resource host confirmed execution is stopped/invalidated and cannot consume capacity.
-    HostExecutionStopped { verified_at_ms: u64 },
+    /// Quorum-certified higher `fencing_epoch` lease within the SAME `(group_id, resource_key)`.
+    FencingSuperseded {
+        group: &'a CoordinationGroup,
+        superseding_lease: &'a FencedLease,
+    },
+    /// Cryptographically signed host stop attestation verified against the authority's pinned
+    /// `host_ed25519_pubkey` and bound to the exact lease digest, holder, and fencing epoch.
+    HostExecutionStopped(&'a HostExecutionStopAttestation),
+}
+
+/// Durable node-wide authority state persisted in `sys_mesh_node_authority_state` (Milestone 4.1 P0.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DurableNodeAuthorityState {
+    pub node_id: String,
+    pub revision: u64,
+    pub blocked_reason: Option<String>,
+    pub registered_groups: Vec<String>,
+    pub updated_at_ms: u64,
 }
 
 /// Durable reservation record persisted in `sys_mesh_reservations` on the node's capacity authority.
@@ -401,25 +420,30 @@ pub struct ReconciliationReport {
     pub block_reason: Option<String>,
 }
 
-/// Authoritative node-scoped durable capacity coordinator (`sys_mesh_reservations`).
+/// Authoritative node-owned durable capacity coordinator (`sys_mesh_node_authority_state` +
+/// `sys_mesh_reservations`).
 ///
-/// Multiple independent coordinators (including across distinct coordination groups targeting the
-/// same physical `node_id`) MUST admit, bind, release, and reconcile capacity through this single
-/// node-scoped authority so cross-group reservations share one durable accounting view.
-///
-/// Fail-closed guarantees:
-/// - Defaults to `ClockSkewPolicy::Untrusted` (must configure an explicit bounded clock policy).
-/// - Production entrypoints use the authority's own wall clock (`CoordinationGroup::now_ms()`),
-///   never trusting caller-supplied timestamps.
-/// - Incomplete reconciliation or late-commit capacity conflicts set `blocked_for_recovery`,
-///   blocking all new admission until explicitly resolved.
+/// Architectural guarantees (Milestone 4.1):
+/// - **Single-writer node authority:** One durable authority per physical `node_id`; all
+///   independent coordinators (across processes and across coordination groups) admit, bind,
+///   release, and reconcile capacity through this authority.
+/// - **Atomic DB transactions:** Every mutating operation commits its conditional revision check,
+///   durable recovery-block state, superseded rows, and new/updated reservation rows inside ONE
+///   `BEGIN TRANSACTION; ... COMMIT TRANSACTION;` batch via `query_scoped_multi`.
+/// - **Durable node-wide recovery blocking:** `blocked_reason` is persisted in
+///   `sys_mesh_node_authority_state` (survives crashes/restarts) and can ONLY be cleared by a
+///   complete cross-group reconciliation covering every registered and referenced group.
+/// - **Fail-closed reads & defaults:** Defaults to `ClockSkewPolicy::Untrusted`; DB schema and
+///   read errors always propagate (never silently treated as empty capacity).
 #[derive(Clone)]
 pub struct NodeCapacityAuthority {
     pub node_id: String,
     db: Arc<Database>,
     ceiling: NodeCapacityCeiling,
     clock_skew_policy: ClockSkewPolicy,
-    blocked_for_recovery: Arc<RwLock<Option<String>>>,
+    /// Pinned Ed25519 public key of this physical resource host used to verify
+    /// `HostExecutionStopAttestation` proofs.
+    host_ed25519_pubkey: Option<String>,
 }
 
 impl NodeCapacityAuthority {
@@ -434,7 +458,7 @@ impl NodeCapacityAuthority {
             db,
             ceiling,
             clock_skew_policy: ClockSkewPolicy::Untrusted,
-            blocked_for_recovery: Arc::new(RwLock::new(None)),
+            host_ed25519_pubkey: None,
         }
     }
 
@@ -443,20 +467,49 @@ impl NodeCapacityAuthority {
         self
     }
 
-    pub fn is_blocked_for_recovery(&self) -> Option<String> {
-        self.blocked_for_recovery
-            .read()
-            .ok()
-            .and_then(|g| g.clone())
+    /// Pin this physical resource host's Ed25519 public key for verifying `HostExecutionStopAttestation`s.
+    pub fn with_host_pubkey(mut self, host_ed25519_pubkey: impl Into<String>) -> Self {
+        self.host_ed25519_pubkey = Some(host_ed25519_pubkey.into());
+        self
     }
 
+    /// Read durable node-wide recovery-block status directly from `sys_mesh_node_authority_state`.
+    pub async fn durable_blocked_reason(&self) -> Result<Option<String>> {
+        let _tx = self.db.lock_tx().await;
+        let state = self.load_or_init_authority_state_locked(CoordinationGroup::now_ms()).await?;
+        Ok(state.blocked_reason)
+    }
+
+    /// Fail-closed schema initialization: propagates any database DDL error.
     pub async fn ensure_tables(&self) -> Result<()> {
-        let _ = self
-            .db
+        self.db
             .client
-            .query("DEFINE TABLE IF NOT EXISTS sys_mesh_reservations SCHEMALESS;")
-            .await;
+            .query(
+                "DEFINE TABLE IF NOT EXISTS sys_mesh_node_authority_state SCHEMALESS;\
+                 DEFINE TABLE IF NOT EXISTS sys_mesh_reservations SCHEMALESS;",
+            )
+            .await?
+            .check()?;
         Ok(())
+    }
+
+    /// Durably register a coordination group authorized to consume capacity on this physical node
+    /// so complete cross-group reconciliation discovers it even when zero reservation rows exist.
+    pub async fn register_group(&self, group_id: &str) -> Result<()> {
+        let now = CoordinationGroup::now_ms();
+        let _tx = self.db.lock_tx().await;
+        let mut state = self.load_or_init_authority_state_locked(now).await?;
+        if state.registered_groups.iter().any(|g| g == group_id) {
+            return Ok(());
+        }
+        let expected_rev = state.revision;
+        state.registered_groups.push(group_id.to_string());
+        state.registered_groups.sort();
+        state.registered_groups.dedup();
+        state.revision = expected_rev.saturating_add(1);
+        state.updated_at_ms = now;
+        self.commit_authority_tx_locked(expected_rev, &state, &[], false)
+            .await
     }
 
     /// Conservative reclamation deadline (`lease_expires_at_ms + pairwise_skew + full-interval drift`).
@@ -491,29 +544,149 @@ impl NodeCapacityAuthority {
         }
     }
 
-    fn require_not_blocked(&self) -> Result<()> {
-        if let Some(reason) = self.is_blocked_for_recovery() {
-            anyhow::bail!(
-                "NodeCapacityAuthority '{}' is blocked for recovery (fail-closed): {}",
-                self.node_id,
-                reason
-            );
+    async fn load_or_init_authority_state_locked(
+        &self,
+        now_ms: u64,
+    ) -> Result<DurableNodeAuthorityState> {
+        self.ensure_tables().await?;
+        let mut resp = self
+            .db
+            .client
+            .query("SELECT * FROM type::record('sys_mesh_node_authority_state', $id)")
+            .bind(("id", self.node_id.clone()))
+            .await?
+            .check()?;
+        let rows: Vec<serde_json::Value> = resp.take(0)?;
+        if let Some(raw) = rows.first() {
+            let st: DurableNodeAuthorityState = serde_json::from_value(raw.clone()).map_err(|e| {
+                anyhow!(
+                    "Corrupt durable node authority state for '{}': {}",
+                    self.node_id,
+                    e
+                )
+            })?;
+            if st.node_id != self.node_id {
+                anyhow::bail!(
+                    "Misbound durable node authority state: expected '{}', got '{}'",
+                    self.node_id,
+                    st.node_id
+                );
+            }
+            return Ok(st);
+        }
+        let init = DurableNodeAuthorityState {
+            node_id: self.node_id.clone(),
+            revision: 1,
+            blocked_reason: None,
+            registered_groups: Vec::new(),
+            updated_at_ms: now_ms,
+        };
+        let val = serde_json::to_value(&init)?;
+        self.db
+            .client
+            .query("CREATE type::record('sys_mesh_node_authority_state', $id) CONTENT $s;")
+            .bind(("id", self.node_id.clone()))
+            .bind(("s", val))
+            .await?
+            .check()?;
+        Ok(init)
+    }
+
+    /// Atomically commit authority state (with durable conditional `revision == $expected_rev` CAS
+    /// check, and optionally `blocked_reason == NONE` for admission) PLUS all reservation record
+    /// mutations inside ONE `BEGIN TRANSACTION; ... COMMIT TRANSACTION;` batch via `query_scoped_multi`.
+    async fn commit_authority_tx_locked(
+        &self,
+        expected_rev: u64,
+        next_state: &DurableNodeAuthorityState,
+        upserts: &[DurableReservationRecord],
+        require_unblocked: bool,
+    ) -> Result<()> {
+        self.ensure_tables().await?;
+        let mut sql = String::from("BEGIN TRANSACTION;\n");
+        let mut binds: Vec<(String, nexus_db::Value)> = Vec::with_capacity(6 + upserts.len() * 2);
+
+        let where_clause = if require_unblocked {
+            "WHERE revision == $expected_rev AND (blocked_reason == NONE OR blocked_reason == NULL)"
+        } else {
+            "WHERE revision == $expected_rev"
+        };
+        let select_where = if require_unblocked {
+            "WHERE node_id == $nid AND revision == $expected_rev AND (blocked_reason == NONE OR blocked_reason == NULL)"
+        } else {
+            "WHERE node_id == $nid AND revision == $expected_rev"
+        };
+        sql.push_str(&format!(
+            "LET $cas = (SELECT * FROM sys_mesh_node_authority_state {});\n\
+             IF array::len($cas) != 1 {{ THROW 'CAS_CONFLICT'; }};\n\
+             UPDATE type::record('sys_mesh_node_authority_state', $nid) \
+             SET revision = $next_rev, blocked_reason = $blocked, registered_groups = $groups, updated_at_ms = $now {};\n",
+            select_where, where_clause
+        ));
+        binds.push(("nid".into(), nexus_db::Value::String(self.node_id.clone())));
+        binds.push(("expected_rev".into(), nexus_db::Value::Int(expected_rev as i64)));
+        binds.push(("next_rev".into(), nexus_db::Value::Int(next_state.revision as i64)));
+        binds.push((
+            "blocked".into(),
+            match &next_state.blocked_reason {
+                Some(r) => nexus_db::Value::String(r.clone()),
+                None => nexus_db::Value::None,
+            },
+        ));
+        binds.push((
+            "groups".into(),
+            nexus_db::Value::from_json(&serde_json::to_value(&next_state.registered_groups)?),
+        ));
+        binds.push(("now".into(), nexus_db::Value::Int(next_state.updated_at_ms as i64)));
+
+        for (idx, rec) in upserts.iter().enumerate() {
+            let rk_bind = format!("rk_{}", idx);
+            let rv_bind = format!("rv_{}", idx);
+            sql.push_str(&format!(
+                "UPSERT type::record('sys_mesh_reservations', ${}) CONTENT ${};\n",
+                rk_bind, rv_bind
+            ));
+            binds.push((rk_bind, nexus_db::Value::String(rec.reservation_key.clone())));
+            binds.push((rv_bind, nexus_db::Value::from_json(&serde_json::to_value(rec)?)));
+        }
+        sql.push_str("COMMIT TRANSACTION;");
+
+        let results = self
+            .db
+            .inner
+            .query_scoped_multi("nexus", "system", &sql, binds)
+            .map_err(|e| {
+                anyhow!(
+                    "Atomic NodeCapacityAuthority transaction failed on '{}' (expected_rev={}, require_unblocked={}): {}",
+                    self.node_id,
+                    expected_rev,
+                    require_unblocked,
+                    e
+                )
+            })?;
+        for outcome in &results {
+            if outcome.status != "OK" {
+                anyhow::bail!(
+                    "Atomic NodeCapacityAuthority statement failed on '{}': {:?}",
+                    self.node_id,
+                    outcome
+                );
+            }
         }
         Ok(())
     }
 
-    fn set_blocked(&self, reason: impl Into<String>) {
-        if let Ok(mut g) = self.blocked_for_recovery.write() {
-            *g = Some(reason.into());
-        }
+    async fn persist_durable_block_locked(&self, reason: String, now_ms: u64) -> Result<()> {
+        let mut state = self.load_or_init_authority_state_locked(now_ms).await?;
+        let expected_rev = state.revision;
+        state.blocked_reason = Some(reason);
+        state.revision = expected_rev.saturating_add(1);
+        state.updated_at_ms = now_ms;
+        self.commit_authority_tx_locked(expected_rev, &state, &[], false)
+            .await
     }
 
-    fn clear_blocked(&self) {
-        if let Ok(mut g) = self.blocked_for_recovery.write() {
-            *g = None;
-        }
-    }
-
+    /// Fail-closed reservation read: propagates query and decoding errors (never `.unwrap_or_default()`!).
     async fn load_all_for_node_locked(&self) -> Result<Vec<DurableReservationRecord>> {
         self.ensure_tables().await?;
         let mut resp = self
@@ -521,8 +694,9 @@ impl NodeCapacityAuthority {
             .client
             .query("SELECT * FROM sys_mesh_reservations WHERE node_id == $nid")
             .bind(("nid", self.node_id.clone()))
-            .await?;
-        let rows: Vec<serde_json::Value> = resp.take(0).unwrap_or_default();
+            .await?
+            .check()?;
+        let rows: Vec<serde_json::Value> = resp.take(0)?;
         let mut out = Vec::with_capacity(rows.len());
         for v in rows {
             let rec: DurableReservationRecord = serde_json::from_value(v).map_err(|e| {
@@ -537,16 +711,62 @@ impl NodeCapacityAuthority {
         Ok(out)
     }
 
-    async fn persist_record_locked(&self, rec: &DurableReservationRecord) -> Result<()> {
-        self.ensure_tables().await?;
-        let val = serde_json::to_value(rec)?;
-        self.db
-            .client
-            .query("UPSERT type::record('sys_mesh_reservations', $id) CONTENT $r;")
-            .bind(("id", rec.reservation_key.clone()))
-            .bind(("r", val))
-            .await?
-            .check()?;
+    fn validate_advertisement_for_node(
+        &self,
+        adv: &NodeAdvertisement,
+        group: &CoordinationGroup,
+        now_ms: u64,
+    ) -> Result<()> {
+        if adv.node_id != self.node_id {
+            anyhow::bail!(
+                "Advertisement node_id '{}' does not match NodeCapacityAuthority '{}'",
+                adv.node_id,
+                self.node_id
+            );
+        }
+        if adv.group_id != group.group_id {
+            anyhow::bail!(
+                "Advertisement group_id '{}' does not match group '{}'",
+                adv.group_id,
+                group.group_id
+            );
+        }
+        if adv.tombstone || !adv.healthy {
+            anyhow::bail!(
+                "Rejected unhealthy or tombstoned NodeAdvertisement for '{}'",
+                self.node_id
+            );
+        }
+        if now_ms >= adv.expires_at_ms {
+            anyhow::bail!(
+                "Rejected expired NodeAdvertisement for '{}' (expires_at_ms={} <= now={})",
+                self.node_id,
+                adv.expires_at_ms,
+                now_ms
+            );
+        }
+        let member = group.members.get(&self.node_id).ok_or_else(|| {
+            anyhow!(
+                "Node '{}' is not an authorized member of group '{}'",
+                self.node_id,
+                group.group_id
+            )
+        })?;
+        if member.identity_id != adv.identity_id
+            || member.org_id != adv.org_id
+            || member.ed25519_pubkey != adv.ed25519_pubkey
+        {
+            anyhow::bail!(
+                "Advertisement identity/org/pubkey mismatch for node '{}' against authorized membership",
+                self.node_id
+            );
+        }
+        if !adv.verify_signature_with_pubkey(&member.ed25519_pubkey) {
+            anyhow::bail!(
+                "Rejected NodeAdvertisement with invalid Ed25519 signature for '{}'",
+                self.node_id
+            );
+        }
         Ok(())
     }
 
@@ -566,10 +786,12 @@ impl NodeCapacityAuthority {
     }
 
     /// Production entrypoint: atomically acquire (or idempotently return) a short-lived `Pending`
-    /// capacity hold on this node using the authority's own wall clock.
+    /// capacity hold on this node using the authority's own wall clock, independently validating
+    /// `adv` authenticity & freshness against `group`.
+    #[allow(clippy::too_many_arguments)]
     pub async fn try_hold_capacity_now(
         &self,
-        group_id: &str,
+        group: &CoordinationGroup,
         workload_id: &str,
         resource_key: &str,
         adv: &NodeAdvertisement,
@@ -578,7 +800,7 @@ impl NodeCapacityAuthority {
     ) -> Result<DurableReservationRecord> {
         let now = CoordinationGroup::now_ms();
         self.try_hold_capacity_internal(
-            group_id,
+            group,
             workload_id,
             resource_key,
             adv,
@@ -593,7 +815,7 @@ impl NodeCapacityAuthority {
     #[allow(clippy::too_many_arguments)]
     pub async fn try_hold_capacity_at_for_test(
         &self,
-        group_id: &str,
+        group: &CoordinationGroup,
         workload_id: &str,
         resource_key: &str,
         adv: &NodeAdvertisement,
@@ -602,7 +824,7 @@ impl NodeCapacityAuthority {
         now_ms: u64,
     ) -> Result<DurableReservationRecord> {
         self.try_hold_capacity_internal(
-            group_id,
+            group,
             workload_id,
             resource_key,
             adv,
@@ -616,7 +838,7 @@ impl NodeCapacityAuthority {
     #[allow(clippy::too_many_arguments)]
     async fn try_hold_capacity_internal(
         &self,
-        group_id: &str,
+        group: &CoordinationGroup,
         workload_id: &str,
         resource_key: &str,
         adv: &NodeAdvertisement,
@@ -625,19 +847,21 @@ impl NodeCapacityAuthority {
         now_ms: u64,
     ) -> Result<DurableReservationRecord> {
         self.require_trusted_clock()?;
-        self.require_not_blocked()?;
-        if adv.node_id != self.node_id {
-            anyhow::bail!(
-                "Advertisement node_id '{}' does not match NodeCapacityAuthority '{}'",
-                adv.node_id,
-                self.node_id
-            );
-        }
+        self.validate_advertisement_for_node(adv, group, now_ms)?;
         if hold_expires_at_ms <= now_ms {
             anyhow::bail!("Pending reservation hold_expires_at_ms must be in the future");
         }
 
+        let group_id = &group.group_id;
         let _tx = self.db.lock_tx().await;
+        let mut auth_state = self.load_or_init_authority_state_locked(now_ms).await?;
+        if let Some(ref reason) = auth_state.blocked_reason {
+            anyhow::bail!(
+                "NodeCapacityAuthority '{}' is durably blocked for recovery (fail-closed): {}",
+                self.node_id,
+                reason
+            );
+        }
         let records = self.load_all_for_node_locked().await?;
         let rkey = derive_reservation_key(group_id, workload_id);
 
@@ -667,7 +891,7 @@ impl NodeCapacityAuthority {
             if !self.is_record_active(rec, now_ms)? {
                 continue;
             }
-            if rec.group_id == group_id && rec.resource_key == resource_key {
+            if rec.group_id == *group_id && rec.resource_key == resource_key {
                 anyhow::bail!(
                     "Resource ({}, '{}') is already exclusively reserved by workload '{}' ({:?})",
                     group_id,
@@ -691,9 +915,18 @@ impl NodeCapacityAuthority {
             );
         }
 
+        let expected_rev = auth_state.revision;
+        if !auth_state.registered_groups.iter().any(|g| g == group_id) {
+            auth_state.registered_groups.push(group_id.clone());
+            auth_state.registered_groups.sort();
+            auth_state.registered_groups.dedup();
+        }
+        auth_state.revision = expected_rev.saturating_add(1);
+        auth_state.updated_at_ms = now_ms;
+
         let rec = DurableReservationRecord {
             reservation_key: rkey,
-            group_id: group_id.to_string(),
+            group_id: group_id.clone(),
             workload_id: workload_id.to_string(),
             node_id: self.node_id.clone(),
             resource_key: resource_key.to_string(),
@@ -708,23 +941,23 @@ impl NodeCapacityAuthority {
             lease_expires_at_ms: None,
             updated_at_ms: now_ms,
         };
-        self.persist_record_locked(&rec).await?;
+        // Single atomic transaction: conditional revision + unblocked check + reservation write!
+        self.commit_authority_tx_locked(expected_rev, &auth_state, &[rec.clone()], true)
+            .await?;
         Ok(rec)
     }
 
-    /// Production entrypoint: promote a `Pending` hold to `Bound` after quorum consensus commit
-    /// using the authority's own wall clock.
+    /// Production entrypoint: atomically promote a `Pending` hold to `Bound` (and mark any
+    /// superseded same-group reservations `Superseded`) in ONE database transaction.
     ///
-    /// If the `Pending` hold already expired (late-committing lease), re-validates capacity and
-    /// ownership against the authority's ceiling rather than bypassing admission; if unsafe,
-    /// fails closed and marks the authority `blocked_for_recovery`.
+    /// Requires `lease.requested_resources` to be `Some(...)` (no legacy `None` admission bypass)
+    /// and validates exact binding of `(reservation_key, cpu, ram, gpu, wasm)`.
     pub async fn bind_committed_lease_now(
         &self,
         group: &CoordinationGroup,
         lease: &FencedLease,
-        fallback_req: Option<NodeReservation>,
     ) -> Result<DurableReservationRecord> {
-        self.bind_committed_lease_internal(group, lease, fallback_req, CoordinationGroup::now_ms())
+        self.bind_committed_lease_internal(group, lease, CoordinationGroup::now_ms())
             .await
     }
 
@@ -733,10 +966,9 @@ impl NodeCapacityAuthority {
         &self,
         group: &CoordinationGroup,
         lease: &FencedLease,
-        fallback_req: Option<NodeReservation>,
         now_ms: u64,
     ) -> Result<DurableReservationRecord> {
-        self.bind_committed_lease_internal(group, lease, fallback_req, now_ms)
+        self.bind_committed_lease_internal(group, lease, now_ms)
             .await
     }
 
@@ -744,7 +976,6 @@ impl NodeCapacityAuthority {
         &self,
         group: &CoordinationGroup,
         lease: &FencedLease,
-        fallback_req: Option<NodeReservation>,
         now_ms: u64,
     ) -> Result<DurableReservationRecord> {
         self.require_trusted_clock()?;
@@ -762,6 +993,28 @@ impl NodeCapacityAuthority {
                 group.group_id
             );
         }
+        let rkey = derive_reservation_key(&lease.group_id, &lease.workload_id);
+        let Some(ref res_spec) = lease.requested_resources else {
+            anyhow::bail!(
+                "Committed lease '{}' is missing required quorum-certified requested_resources (legacy None bypass rejected)",
+                lease.lease_id
+            );
+        };
+        if res_spec.reservation_key != rkey {
+            anyhow::bail!(
+                "Lease '{}' requested_resources.reservation_key '{}' does not match derived '{}'",
+                lease.lease_id,
+                res_spec.reservation_key,
+                rkey
+            );
+        }
+        let lease_req = NodeReservation {
+            cpu_cores: res_spec.cpu_cores,
+            ram_mb: res_spec.ram_mb,
+            gpu_vram_mb: res_spec.gpu_vram_mb,
+            wasm_slots: res_spec.wasm_slots,
+        };
+
         group.verify_qc(&lease.qc)?;
         let digest = lease.canonical_digest();
         if lease.qc.proposal_hash != digest {
@@ -769,8 +1022,8 @@ impl NodeCapacityAuthority {
         }
 
         let _tx = self.db.lock_tx().await;
+        let mut auth_state = self.load_or_init_authority_state_locked(now_ms).await?;
         let records = self.load_all_for_node_locked().await?;
-        let rkey = derive_reservation_key(&lease.group_id, &lease.workload_id);
         let existing_opt = records.iter().find(|r| r.reservation_key == rkey).cloned();
 
         // Exact idempotent retry on already-Bound reservation
@@ -779,6 +1032,7 @@ impl NodeCapacityAuthority {
                 if existing.lease_digest.as_deref() == Some(digest.as_str())
                     && existing.fencing_epoch == Some(lease.fencing_epoch)
                     && existing.resource_key == lease.resource_key
+                    && existing.requested == lease_req
                 {
                     return Ok(existing.clone());
                 }
@@ -792,38 +1046,22 @@ impl NodeCapacityAuthority {
             }
         }
 
-        // Determine requested capacity and whether an active unexpired Pending hold already covers it
-        let (req, had_active_hold) = match existing_opt {
+        let had_active_hold = match existing_opt {
             Some(ref ex) if ex.state == ReservationState::Pending => {
-                if ex.resource_key != lease.resource_key {
+                if ex.resource_key != lease.resource_key || ex.requested != lease_req {
                     anyhow::bail!(
-                        "Lease resource_key '{}' conflicts with Pending hold resource_key '{}'",
-                        lease.resource_key,
-                        ex.resource_key
-                    );
-                }
-                let still_active = now_ms < ex.hold_expires_at_ms;
-                (ex.requested.clone(), still_active)
-            }
-            _ => {
-                let Some(fb) = fallback_req else {
-                    self.set_blocked(format!(
-                        "Committed lease '{}' (workload='{}') has no Pending hold and no known capacity vector",
-                        lease.lease_id, lease.workload_id
-                    ));
-                    anyhow::bail!(
-                        "Cannot bind committed lease '{}' without Pending hold or known capacity; node marked blocked_for_recovery",
+                        "Committed lease '{}' resource_key/capacity conflicts with Pending hold",
                         lease.lease_id
                     );
-                };
-                (fb, false)
+                }
+                now_ms < ex.hold_expires_at_ms
             }
+            _ => false,
         };
 
-        // Check supersession strictly within the SAME `(group_id, resource_key)` authority
-        // (NEVER supersede a lease from another coordination group!), and re-validate capacity
-        // whenever the Pending hold had already expired or was missing (Refinement #6).
-        let mut to_supersede = Vec::new();
+        // Check supersession strictly within SAME `(group_id, resource_key)`, and re-validate
+        // capacity whenever the Pending hold had already expired or was missing.
+        let mut upserts: Vec<DurableReservationRecord> = Vec::new();
         let mut other_used = NodeReservation::default();
         for rec in &records {
             if rec.reservation_key == rkey {
@@ -835,43 +1073,33 @@ impl NodeCapacityAuthority {
             if rec.group_id == lease.group_id && rec.resource_key == lease.resource_key {
                 let prev_ep = rec.fencing_epoch.unwrap_or(0);
                 if lease.fencing_epoch > prev_ep {
-                    to_supersede.push(rec.clone());
+                    let mut sup = rec.clone();
+                    sup.state = ReservationState::Superseded;
+                    sup.updated_at_ms = now_ms;
+                    upserts.push(sup);
                     continue;
                 } else {
-                    self.set_blocked(format!(
+                    let reason = format!(
                         "Late/conflicting lease '{}' (epoch={}) conflicts with active ({}, '{}') epoch={}",
                         lease.lease_id, lease.fencing_epoch, rec.group_id, rec.resource_key, prev_ep
-                    ));
-                    anyhow::bail!(
-                        "Cannot bind lease '{}' (epoch={}): active reservation in same group has epoch={}",
-                        lease.lease_id,
-                        lease.fencing_epoch,
-                        prev_ep
                     );
+                    self.persist_durable_block_locked(reason.clone(), now_ms).await?;
+                    anyhow::bail!("{}", reason);
                 }
             }
             other_used = other_used.saturating_add(&rec.requested);
         }
 
         if !had_active_hold {
-            let projected = other_used.saturating_add(&req);
+            let projected = other_used.saturating_add(&lease_req);
             if !projected.fits_within(&self.ceiling) {
-                self.set_blocked(format!(
+                let reason = format!(
                     "Late-committed lease '{}' (workload='{}') exceeds node '{}' capacity ceiling {:?} (projected {:?})",
                     lease.lease_id, lease.workload_id, self.node_id, self.ceiling, projected
-                ));
-                anyhow::bail!(
-                    "Late-committed lease '{}' exceeds node '{}' capacity ceiling; node marked blocked_for_recovery",
-                    lease.lease_id,
-                    self.node_id
                 );
+                self.persist_durable_block_locked(reason.clone(), now_ms).await?;
+                anyhow::bail!("{}", reason);
             }
-        }
-
-        for mut sup in to_supersede {
-            sup.state = ReservationState::Superseded;
-            sup.updated_at_ms = now_ms;
-            self.persist_record_locked(&sup).await?;
         }
 
         let bound = DurableReservationRecord {
@@ -880,7 +1108,7 @@ impl NodeCapacityAuthority {
             workload_id: lease.workload_id.clone(),
             node_id: self.node_id.clone(),
             resource_key: lease.resource_key.clone(),
-            requested: req,
+            requested: lease_req,
             state: ReservationState::Bound,
             hold_expires_at_ms: lease.expires_at_ms,
             lease_id: Some(lease.lease_id.clone()),
@@ -891,20 +1119,29 @@ impl NodeCapacityAuthority {
             lease_expires_at_ms: Some(lease.expires_at_ms),
             updated_at_ms: now_ms,
         };
-        self.persist_record_locked(&bound).await?;
+        upserts.push(bound.clone());
+
+        let expected_rev = auth_state.revision;
+        if !auth_state.registered_groups.iter().any(|g| g == &lease.group_id) {
+            auth_state.registered_groups.push(lease.group_id.clone());
+            auth_state.registered_groups.sort();
+            auth_state.registered_groups.dedup();
+        }
+        auth_state.revision = expected_rev.saturating_add(1);
+        auth_state.updated_at_ms = now_ms;
+
+        // Single atomic DB transaction: supersession + replacement Bound record + authority revision!
+        self.commit_authority_tx_locked(expected_rev, &auth_state, &upserts, false)
+            .await?;
         Ok(bound)
     }
 
-    /// Production entrypoint: release a reservation with explicit safety proof.
-    ///
-    /// - `Pending`: requires `ReleaseProof::PreCommitRejected` (never release on ambiguous timeout).
-    /// - `Bound`: requires conservative expiry (`now >= reclaim_at_ms`), `FencingSuperseded` with a
-    ///   strictly higher epoch, or `HostExecutionStopped` confirmation. Refuses premature release!
+    /// Production entrypoint: release a reservation strictly upon independently verified evidence.
     pub async fn release_reservation_now(
         &self,
         group_id: &str,
         workload_id: &str,
-        proof: ReleaseProof,
+        proof: VerifiedReleaseProof<'_>,
     ) -> Result<bool> {
         self.release_reservation_internal(group_id, workload_id, proof, CoordinationGroup::now_ms())
             .await
@@ -915,7 +1152,7 @@ impl NodeCapacityAuthority {
         &self,
         group_id: &str,
         workload_id: &str,
-        proof: ReleaseProof,
+        proof: VerifiedReleaseProof<'_>,
         now_ms: u64,
     ) -> Result<bool> {
         self.release_reservation_internal(group_id, workload_id, proof, now_ms)
@@ -926,11 +1163,12 @@ impl NodeCapacityAuthority {
         &self,
         group_id: &str,
         workload_id: &str,
-        proof: ReleaseProof,
+        proof: VerifiedReleaseProof<'_>,
         now_ms: u64,
     ) -> Result<bool> {
         self.require_trusted_clock()?;
         let _tx = self.db.lock_tx().await;
+        let mut auth_state = self.load_or_init_authority_state_locked(now_ms).await?;
         let records = self.load_all_for_node_locked().await?;
         let rkey = derive_reservation_key(group_id, workload_id);
         let Some(mut rec) = records.into_iter().find(|r| r.reservation_key == rkey) else {
@@ -940,140 +1178,211 @@ impl NodeCapacityAuthority {
             ReservationState::Released
             | ReservationState::Expired
             | ReservationState::Superseded => return Ok(true),
-            ReservationState::Pending => {
-                if !matches!(proof, ReleaseProof::PreCommitRejected) {
+            ReservationState::Pending => match proof {
+                VerifiedReleaseProof::PreCommitRejected {
+                    rejected_term,
+                    slot,
+                    higher_term_cert,
+                    epoch_cfg,
+                } => {
+                    if higher_term_cert.group_id != group_id
+                        || higher_term_cert.term <= rejected_term
+                    {
+                        anyhow::bail!(
+                            "PreCommitRejected proof requires quorum TermCertificate for '{}' with term > {}",
+                            group_id,
+                            rejected_term
+                        );
+                    }
+                    // Independently verify the quorum TermCertificate AND confirm no voter in the
+                    // quorum adopted this pending workload's lease proposal at `slot`!
+                    let adopted =
+                        verify_term_certificate_and_adoption(higher_term_cert, epoch_cfg, slot)?;
+                    if let Some(SlotProposal::Lease(ref lp)) = adopted {
+                        if lp.workload_id == workload_id && lp.resource_key == rec.resource_key {
+                            anyhow::bail!(
+                                "Cannot release Pending hold ({}, {}): quorum TermCertificate adopted this proposal at slot {}",
+                                group_id,
+                                workload_id,
+                                slot
+                            );
+                        }
+                    }
+                    rec.state = ReservationState::Released;
+                    rec.updated_at_ms = now_ms;
+                }
+                _ => {
                     anyhow::bail!(
-                        "Pending hold ({}, {}) requires ReleaseProof::PreCommitRejected",
+                        "Pending hold ({}, {}) requires quorum-backed VerifiedReleaseProof::PreCommitRejected",
                         group_id,
                         workload_id
                     );
                 }
-                rec.state = ReservationState::Released;
-                rec.updated_at_ms = now_ms;
-                self.persist_record_locked(&rec).await?;
-                Ok(true)
-            }
+            },
             ReservationState::Bound => {
                 let issued = rec.lease_issued_at_ms.unwrap_or(0);
                 let expires = rec.lease_expires_at_ms.unwrap_or(0);
                 let reclaim_at = self.conservative_reclaim_at_ms(issued, expires)?;
-                let allowed = if now_ms >= reclaim_at {
-                    true
-                } else {
+                if now_ms < reclaim_at {
                     match proof {
-                        ReleaseProof::HostExecutionStopped { .. } => true,
-                        ReleaseProof::FencingSuperseded {
-                            new_fencing_epoch, ..
-                        } => new_fencing_epoch > rec.fencing_epoch.unwrap_or(0),
-                        ReleaseProof::PreCommitRejected => false,
+                        VerifiedReleaseProof::HostExecutionStopped(att) => {
+                            let Some(ref host_pk) = self.host_ed25519_pubkey else {
+                                anyhow::bail!(
+                                    "NodeCapacityAuthority '{}' has no pinned host_ed25519_pubkey to verify HostExecutionStopAttestation",
+                                    self.node_id
+                                );
+                            };
+                            att.verify_with_host_pubkey(host_pk)?;
+                            if att.node_id != self.node_id
+                                || att.group_id != rec.group_id
+                                || att.workload_id != rec.workload_id
+                                || att.resource_key != rec.resource_key
+                                || Some(att.lease_id.as_str()) != rec.lease_id.as_deref()
+                                || Some(att.lease_digest.as_str()) != rec.lease_digest.as_deref()
+                                || Some(att.fencing_epoch) != rec.fencing_epoch
+                            {
+                                anyhow::bail!(
+                                    "HostExecutionStopAttestation does not match Bound reservation ({}, {})",
+                                    group_id,
+                                    workload_id
+                                );
+                            }
+                        }
+                        VerifiedReleaseProof::FencingSuperseded {
+                            group,
+                            superseding_lease,
+                        } => {
+                            if group.group_id != rec.group_id
+                                || superseding_lease.group_id != rec.group_id
+                                || superseding_lease.resource_key != rec.resource_key
+                                || superseding_lease.fencing_epoch <= rec.fencing_epoch.unwrap_or(0)
+                            {
+                                anyhow::bail!(
+                                    "FencingSuperseded proof does not supersede ({}, '{}', epoch={:?})",
+                                    rec.group_id,
+                                    rec.resource_key,
+                                    rec.fencing_epoch
+                                );
+                            }
+                            group.verify_qc(&superseding_lease.qc)?;
+                            if superseding_lease.qc.proposal_hash
+                                != superseding_lease.canonical_digest()
+                            {
+                                anyhow::bail!(
+                                    "FencingSuperseded lease QC proposal_hash mismatch"
+                                );
+                            }
+                        }
+                        VerifiedReleaseProof::PreCommitRejected { .. } => {
+                            anyhow::bail!(
+                                "PreCommitRejected cannot release an active Bound reservation ({}, {}) before conservative reclaim deadline {}",
+                                group_id,
+                                workload_id,
+                                reclaim_at
+                            );
+                        }
                     }
-                };
-                if !allowed {
-                    anyhow::bail!(
-                        "Refusing premature release of active Bound reservation ({}, {}) before conservative reclaim deadline {} (now={})",
-                        group_id,
-                        workload_id,
-                        reclaim_at,
-                        now_ms
-                    );
                 }
                 rec.state = ReservationState::Released;
                 rec.updated_at_ms = now_ms;
-                self.persist_record_locked(&rec).await?;
-                Ok(true)
             }
         }
+
+        let expected_rev = auth_state.revision;
+        auth_state.revision = expected_rev.saturating_add(1);
+        auth_state.updated_at_ms = now_ms;
+        self.commit_authority_tx_locked(expected_rev, &auth_state, &[rec], false)
+            .await?;
+        Ok(true)
     }
 
-    /// Authoritative reconciliation between committed consensus leases in `group` and this node's
-    /// durable reservations.
+    /// Authoritative node-wide cross-group reconciliation (Milestone 4.1 P0.3 & P0.7).
     ///
-    /// - If `complete_consensus_view == false`, marks the node `blocked_for_recovery` (fail closed!)
-    ///   rather than silently permitting new admission on a partial view.
-    /// - Committed unexpired leases without a reservation row are immediately materialized as
-    ///   capacity-consuming `Bound` reservations (or mark `blocked_for_recovery` if capacity is
-    ///   unknown/exceeded).
-    /// - Unexpired `Pending` holds are preserved; expired `Pending` holds without a committed lease
-    ///   are marked `Expired`; `Bound` reservations past `reclaim_at_ms` are marked `Expired`.
-    pub async fn reconcile_with_committed_leases_now(
+    /// - Independently verifies completeness across EVERY group in `registered_groups` AND every
+    ///   distinct `group_id` referenced in `sys_mesh_reservations` (no caller-supplied boolean!).
+    /// - Reconstructs exact capacity strictly from QC-verified `lease.requested_resources` (no
+    ///   caller-supplied fallback vector!).
+    /// - Commits all reconciled rows + durable unblocking in ONE atomic database transaction.
+    pub async fn reconcile_all_groups_now(
         &self,
-        group: &CoordinationGroup,
-        fallback_req: Option<NodeReservation>,
-        complete_consensus_view: bool,
+        groups: &[&CoordinationGroup],
     ) -> Result<ReconciliationReport> {
-        self.reconcile_with_committed_leases_internal(
-            group,
-            fallback_req,
-            complete_consensus_view,
-            CoordinationGroup::now_ms(),
-        )
-        .await
+        self.reconcile_all_groups_internal(groups, CoordinationGroup::now_ms())
+            .await
     }
 
     /// Deterministic clock entrypoint strictly for tests.
-    pub async fn reconcile_with_committed_leases_at_for_test(
+    pub async fn reconcile_all_groups_at_for_test(
         &self,
-        group: &CoordinationGroup,
-        fallback_req: Option<NodeReservation>,
-        complete_consensus_view: bool,
+        groups: &[&CoordinationGroup],
         now_ms: u64,
     ) -> Result<ReconciliationReport> {
-        self.reconcile_with_committed_leases_internal(
-            group,
-            fallback_req,
-            complete_consensus_view,
-            now_ms,
-        )
-        .await
+        self.reconcile_all_groups_internal(groups, now_ms).await
     }
 
-    async fn reconcile_with_committed_leases_internal(
+    async fn reconcile_all_groups_internal(
         &self,
-        group: &CoordinationGroup,
-        fallback_req: Option<NodeReservation>,
-        complete_consensus_view: bool,
+        groups: &[&CoordinationGroup],
         now_ms: u64,
     ) -> Result<ReconciliationReport> {
         self.require_trusted_clock()?;
         let mut report = ReconciliationReport::default();
 
-        if !complete_consensus_view {
+        let _tx = self.db.lock_tx().await;
+        let mut auth_state = self.load_or_init_authority_state_locked(now_ms).await?;
+        let mut records = self.load_all_for_node_locked().await?;
+
+        // 1. Independently verify cross-group completeness across ALL registered & referenced groups!
+        let mut required_groups: HashSet<String> =
+            auth_state.registered_groups.iter().cloned().collect();
+        for rec in &records {
+            required_groups.insert(rec.group_id.clone());
+        }
+        let mut supplied_by_id: HashMap<&str, &CoordinationGroup> = HashMap::new();
+        for g in groups {
+            supplied_by_id.insert(g.group_id.as_str(), *g);
+        }
+        let mut missing_groups: Vec<String> = required_groups
+            .iter()
+            .filter(|gid| !supplied_by_id.contains_key(gid.as_str()))
+            .cloned()
+            .collect();
+        missing_groups.sort();
+        if !missing_groups.is_empty() {
             let reason = format!(
-                "Incomplete consensus view during reconciliation for group '{}' on node '{}'",
-                group.group_id, self.node_id
+                "Incomplete node-wide reconciliation on '{}': missing required group(s) {:?}",
+                self.node_id, missing_groups
             );
-            self.set_blocked(reason.clone());
+            self.persist_durable_block_locked(reason.clone(), now_ms).await?;
             report.blocked_for_recovery = true;
             report.block_reason = Some(reason);
             return Ok(report);
         }
 
-        let _tx = self.db.lock_tx().await;
-        let mut records = self.load_all_for_node_locked().await?;
-
-        // Index committed leases for this node in `group`
-        let committed_for_node: Vec<&FencedLease> = group
-            .active_leases
-            .values()
-            .filter(|l| l.holder_node_id == self.node_id && l.group_id == group.group_id)
-            .collect();
+        // Collect all committed leases targeting this physical node across ALL supplied groups
+        let mut committed_leases: Vec<(&CoordinationGroup, &FencedLease)> = Vec::new();
         let mut committed_keys: HashSet<String> = HashSet::new();
-
-        // 1. Reap expired Pending holds (not backed by a committed lease) and expired Bound reservations
-        for l in &committed_for_node {
-            committed_keys.insert(derive_reservation_key(&l.group_id, &l.workload_id));
+        for g in groups {
+            for lease in g.active_leases.values() {
+                if lease.holder_node_id == self.node_id && lease.group_id == g.group_id {
+                    committed_keys.insert(derive_reservation_key(&lease.group_id, &lease.workload_id));
+                    committed_leases.push((*g, lease));
+                }
+            }
         }
 
+        let mut modified_keys: HashSet<String> = HashSet::new();
+
+        // 2. Reap expired Pending holds (unbacked by committed lease) & expired Bound reservations
         for rec in &mut records {
-            if rec.group_id != group.group_id {
-                continue;
-            }
             match rec.state {
                 ReservationState::Pending => {
-                    if now_ms >= rec.hold_expires_at_ms && !committed_keys.contains(&rec.reservation_key) {
+                    if now_ms >= rec.hold_expires_at_ms
+                        && !committed_keys.contains(&rec.reservation_key)
+                    {
                         rec.state = ReservationState::Expired;
                         rec.updated_at_ms = now_ms;
-                        self.persist_record_locked(rec).await?;
+                        modified_keys.insert(rec.reservation_key.clone());
                         report.expired_pending += 1;
                     }
                 }
@@ -1084,7 +1393,7 @@ impl NodeCapacityAuthority {
                     if now_ms >= reclaim_at {
                         rec.state = ReservationState::Expired;
                         rec.updated_at_ms = now_ms;
-                        self.persist_record_locked(rec).await?;
+                        modified_keys.insert(rec.reservation_key.clone());
                         report.expired_bound += 1;
                     }
                 }
@@ -1092,9 +1401,11 @@ impl NodeCapacityAuthority {
             }
         }
 
-        // 2. Ensure every unexpired committed lease for this node is Bound & capacity-accounted
-        for lease in committed_for_node {
-            let reclaim_at = self.conservative_reclaim_at_ms(lease.issued_at_ms, lease.expires_at_ms)?;
+        // 3. Reconcile every unexpired committed lease across ALL groups strictly from its QC-verified
+        //    `requested_resources` (no arbitrary fallback vector!).
+        for (group, lease) in committed_leases {
+            let reclaim_at =
+                self.conservative_reclaim_at_ms(lease.issued_at_ms, lease.expires_at_ms)?;
             if now_ms >= reclaim_at {
                 continue;
             }
@@ -1102,10 +1413,10 @@ impl NodeCapacityAuthority {
                 || lease.qc.proposal_hash != lease.canonical_digest()
             {
                 let reason = format!(
-                    "Invalid QC on committed lease '{}' during reconciliation",
+                    "Invalid QC on committed lease '{}' during node-wide reconciliation",
                     lease.lease_id
                 );
-                self.set_blocked(reason.clone());
+                self.persist_durable_block_locked(reason.clone(), now_ms).await?;
                 report.blocked_for_recovery = true;
                 report.block_reason = Some(reason);
                 return Ok(report);
@@ -1113,38 +1424,49 @@ impl NodeCapacityAuthority {
 
             let rkey = derive_reservation_key(&lease.group_id, &lease.workload_id);
             let digest = lease.canonical_digest();
+            let Some(ref res_spec) = lease.requested_resources else {
+                let reason = format!(
+                    "Committed lease '{}' (workload='{}') lacks quorum-certified requested_resources; cannot safely reconstruct capacity",
+                    lease.lease_id, lease.workload_id
+                );
+                self.persist_durable_block_locked(reason.clone(), now_ms).await?;
+                report.blocked_for_recovery = true;
+                report.block_reason = Some(reason);
+                return Ok(report);
+            };
+            if res_spec.reservation_key != rkey {
+                let reason = format!(
+                    "Committed lease '{}' requested_resources.reservation_key mismatch",
+                    lease.lease_id
+                );
+                self.persist_durable_block_locked(reason.clone(), now_ms).await?;
+                report.blocked_for_recovery = true;
+                report.block_reason = Some(reason);
+                return Ok(report);
+            }
+            let lease_req = NodeReservation {
+                cpu_cores: res_spec.cpu_cores,
+                ram_mb: res_spec.ram_mb,
+                gpu_vram_mb: res_spec.gpu_vram_mb,
+                wasm_slots: res_spec.wasm_slots,
+            };
+
             let existing_idx = records.iter().position(|r| r.reservation_key == rkey);
             let already_bound = existing_idx
                 .map(|i| {
                     records[i].state == ReservationState::Bound
                         && records[i].lease_digest.as_deref() == Some(digest.as_str())
+                        && records[i].requested == lease_req
                 })
                 .unwrap_or(false);
             if already_bound {
                 continue;
             }
+            let was_pending = existing_idx
+                .map(|i| records[i].state == ReservationState::Pending)
+                .unwrap_or(false);
 
-            let (req, was_pending) = match existing_idx {
-                Some(i) if records[i].state == ReservationState::Pending => {
-                    (records[i].requested.clone(), true)
-                }
-                _ => {
-                    let Some(ref fb) = fallback_req else {
-                        let reason = format!(
-                            "Committed lease '{}' (workload='{}') lacks reservation row and fallback capacity vector",
-                            lease.lease_id, lease.workload_id
-                        );
-                        self.set_blocked(reason.clone());
-                        report.blocked_for_recovery = true;
-                        report.block_reason = Some(reason);
-                        return Ok(report);
-                    };
-                    (fb.clone(), false)
-                }
-            };
-
-            // Supersede lower-epoch reservations in the SAME `(group_id, resource_key)` only
-            let mut other_used = NodeReservation::default();
+            // Supersede lower-epoch reservations in SAME `(group_id, resource_key)` only
             for rec in &mut records {
                 if rec.reservation_key == rkey {
                     continue;
@@ -1152,37 +1474,24 @@ impl NodeCapacityAuthority {
                 if !self.is_record_active(rec, now_ms)? {
                     continue;
                 }
-                if rec.group_id == lease.group_id && rec.resource_key == lease.resource_key {
-                    if lease.fencing_epoch > rec.fencing_epoch.unwrap_or(0) {
-                        rec.state = ReservationState::Superseded;
-                        rec.updated_at_ms = now_ms;
-                        self.persist_record_locked(rec).await?;
-                        report.superseded_bound += 1;
-                        continue;
-                    }
+                if rec.group_id == lease.group_id
+                    && rec.resource_key == lease.resource_key
+                    && lease.fencing_epoch > rec.fencing_epoch.unwrap_or(0)
+                {
+                    rec.state = ReservationState::Superseded;
+                    rec.updated_at_ms = now_ms;
+                    modified_keys.insert(rec.reservation_key.clone());
+                    report.superseded_bound += 1;
                 }
-                other_used = other_used.saturating_add(&rec.requested);
-            }
-
-            let projected = other_used.saturating_add(&req);
-            if !projected.fits_within(&self.ceiling) {
-                let reason = format!(
-                    "Reconciled committed lease '{}' exceeds node '{}' capacity ceiling {:?} (projected {:?})",
-                    lease.lease_id, self.node_id, self.ceiling, projected
-                );
-                self.set_blocked(reason.clone());
-                report.blocked_for_recovery = true;
-                report.block_reason = Some(reason);
-                return Ok(report);
             }
 
             let bound = DurableReservationRecord {
-                reservation_key: rkey,
+                reservation_key: rkey.clone(),
                 group_id: lease.group_id.clone(),
                 workload_id: lease.workload_id.clone(),
                 node_id: self.node_id.clone(),
                 resource_key: lease.resource_key.clone(),
-                requested: req,
+                requested: lease_req,
                 state: ReservationState::Bound,
                 hold_expires_at_ms: lease.expires_at_ms,
                 lease_id: Some(lease.lease_id.clone()),
@@ -1193,7 +1502,7 @@ impl NodeCapacityAuthority {
                 lease_expires_at_ms: Some(lease.expires_at_ms),
                 updated_at_ms: now_ms,
             };
-            self.persist_record_locked(&bound).await?;
+            modified_keys.insert(rkey);
             if let Some(i) = existing_idx {
                 records[i] = bound;
             } else {
@@ -1206,8 +1515,42 @@ impl NodeCapacityAuthority {
             }
         }
 
-        // Complete, consistent reconciliation with zero unresolved conflicts -> unblock node!
-        self.clear_blocked();
+        // 4. Verify TOTAL cross-group active capacity across ALL groups fits within authoritative ceiling!
+        let mut total_active = NodeReservation::default();
+        for rec in &records {
+            if self.is_record_active(rec, now_ms)? {
+                total_active = total_active.saturating_add(&rec.requested);
+            }
+        }
+        if !total_active.fits_within(&self.ceiling) {
+            let reason = format!(
+                "Node-wide active capacity {:?} exceeds ceiling {:?} on '{}' after reconciliation",
+                total_active, self.ceiling, self.node_id
+            );
+            self.persist_durable_block_locked(reason.clone(), now_ms).await?;
+            report.blocked_for_recovery = true;
+            report.block_reason = Some(reason);
+            return Ok(report);
+        }
+
+        // 5. Atomically persist ALL reconciled reservation records + clear durable block in ONE DB tx!
+        let upserts: Vec<DurableReservationRecord> = records
+            .into_iter()
+            .filter(|r| modified_keys.contains(&r.reservation_key))
+            .collect();
+        let expected_rev = auth_state.revision;
+        for g in groups {
+            if !auth_state.registered_groups.iter().any(|x| x == &g.group_id) {
+                auth_state.registered_groups.push(g.group_id.clone());
+            }
+        }
+        auth_state.registered_groups.sort();
+        auth_state.registered_groups.dedup();
+        auth_state.blocked_reason = None;
+        auth_state.revision = expected_rev.saturating_add(1);
+        auth_state.updated_at_ms = now_ms;
+        self.commit_authority_tx_locked(expected_rev, &auth_state, &upserts, false)
+            .await?;
         Ok(report)
     }
 
@@ -1247,12 +1590,14 @@ impl NodeCapacityAuthority {
 
 /// Legacy in-memory reservation ledger retained strictly for backwards compatibility with earlier
 /// Milestone 1 tests; production multi-coordinator scheduling MUST use `NodeCapacityAuthority`.
+#[deprecated(note = "Coordinator-local legacy ledger; use NodeCapacityAuthority for production scheduling")]
 #[derive(Debug, Clone, Default)]
 pub struct ReservationLedger {
     /// Active reservations keyed by `workload_id` -> `(node_id, NodeReservation)`.
     active: HashMap<String, (String, NodeReservation)>,
 }
 
+#[allow(deprecated)]
 impl ReservationLedger {
     pub fn new() -> Self {
         Self::default()
@@ -1341,7 +1686,7 @@ pub struct PlacementDecision {
 
 /// Select the best healthy, authorized, unexpired node accounting for `ReservationLedger` +
 /// verified CAS locality, collect durable votes from `voters`, and commit a quorum-fenced lease.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, deprecated)]
 pub async fn schedule_and_lease_workload(
     crdt: &ResourceMeshCrdt,
     reservations: &mut ReservationLedger,
@@ -1445,6 +1790,7 @@ pub async fn schedule_and_lease_workload(
         fencing_epoch: next_fencing,
         issued_at_ms: now,
         expires_at_ms,
+        requested_resources: None,
     };
     let vote_req = VoteRequest::for_lease(group.membership_epoch, group.next_slot, proposal);
 
@@ -1531,38 +1877,92 @@ pub async fn schedule_and_lease_workload_via_client<C: ConsensusPeerChannel>(
         wasm_slots: spec.required_wasm_slots,
     };
 
-    // Fast idempotent retry check: if this `(group_id, workload_id)` is ALREADY Bound on any
-    // authority and backed by an active committed lease in `group`, return it without re-voting!
+    // Fast idempotent retry check:
+    // 1. If `(group_id, workload_id)` is ALREADY `Bound` on any authority and backed by an active
+    //    committed lease in `group`, return it without re-voting.
+    // 2. Milestone 4.1 P1.1 (Commit-Before-Bind Recovery): if `(group_id, workload_id)` is still
+    //    `Pending` on an authority, check whether consensus ALREADY committed a matching
+    //    `FencedLease` in `group.active_leases` — if so, finish binding that original committed
+    //    lease (preserving its original `fencing_epoch`) instead of starting a new vote/epoch!
     for (nid, auth) in authorities {
         if let Some(existing) = auth.get_reservation(&group.group_id, &spec.workload_id).await? {
-            if existing.state == ReservationState::Bound {
-                if existing.resource_key != resource_key || existing.requested != req {
-                    anyhow::bail!(
-                        "Conflicting retry for already-Bound workload '{}' on node '{}'",
-                        spec.workload_id,
-                        nid
-                    );
-                }
-                if let Some(active_lease) = group.active_leases.get(resource_key) {
-                    if existing.lease_digest.as_deref() == Some(active_lease.canonical_digest().as_str()) {
-                        let verified_local = crdt
-                            .nodes
-                            .get(nid)
-                            .and_then(|n| {
-                                spec.input_cas_cid
-                                    .as_deref()
-                                    .map(|cid| n.verified_local_cas_cids.iter().any(|c| c == cid))
-                            })
-                            .unwrap_or(false);
-                        return Ok(PlacementDecision {
-                            workload_id: spec.workload_id.clone(),
-                            selected_node_id: nid.clone(),
-                            resource_key: resource_key.to_string(),
-                            verified_cas_local: verified_local,
-                            lease: active_lease.clone(),
-                        });
+            match existing.state {
+                ReservationState::Bound => {
+                    if existing.resource_key != resource_key || existing.requested != req {
+                        anyhow::bail!(
+                            "Conflicting retry for already-Bound workload '{}' on node '{}'",
+                            spec.workload_id,
+                            nid
+                        );
+                    }
+                    if let Some(active_lease) = group.active_leases.get(resource_key) {
+                        if existing.lease_digest.as_deref()
+                            == Some(active_lease.canonical_digest().as_str())
+                        {
+                            let verified_local = crdt
+                                .nodes
+                                .get(nid)
+                                .and_then(|n| {
+                                    spec.input_cas_cid
+                                        .as_deref()
+                                        .map(|cid| n.verified_local_cas_cids.iter().any(|c| c == cid))
+                                })
+                                .unwrap_or(false);
+                            return Ok(PlacementDecision {
+                                workload_id: spec.workload_id.clone(),
+                                selected_node_id: nid.clone(),
+                                resource_key: resource_key.to_string(),
+                                verified_cas_local: verified_local,
+                                lease: active_lease.clone(),
+                            });
+                        }
                     }
                 }
+                ReservationState::Pending => {
+                    if existing.resource_key != resource_key || existing.requested != req {
+                        anyhow::bail!(
+                            "Conflicting retry for Pending workload '{}' on node '{}'",
+                            spec.workload_id,
+                            nid
+                        );
+                    }
+                    if let Some(active_lease) = group.active_leases.get(resource_key).cloned() {
+                        let matches_pending = active_lease.group_id == group.group_id
+                            && active_lease.workload_id == spec.workload_id
+                            && active_lease.holder_node_id == *nid
+                            && active_lease
+                                .requested_resources
+                                .as_ref()
+                                .map(|r| {
+                                    r.reservation_key == existing.reservation_key
+                                        && r.cpu_cores == req.cpu_cores
+                                        && r.ram_mb == req.ram_mb
+                                        && r.gpu_vram_mb == req.gpu_vram_mb
+                                        && r.wasm_slots == req.wasm_slots
+                                })
+                                .unwrap_or(false);
+                        if matches_pending {
+                            auth.bind_committed_lease_now(group, &active_lease).await?;
+                            let verified_local = crdt
+                                .nodes
+                                .get(nid)
+                                .and_then(|n| {
+                                    spec.input_cas_cid
+                                        .as_deref()
+                                        .map(|cid| n.verified_local_cas_cids.iter().any(|c| c == cid))
+                                })
+                                .unwrap_or(false);
+                            return Ok(PlacementDecision {
+                                workload_id: spec.workload_id.clone(),
+                                selected_node_id: nid.clone(),
+                                resource_key: resource_key.to_string(),
+                                verified_cas_local: verified_local,
+                                lease: active_lease,
+                            });
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -1581,7 +1981,7 @@ pub async fn schedule_and_lease_workload_via_client<C: ConsensusPeerChannel>(
         let Some(auth) = authorities.get(&n.node_id) else {
             continue;
         };
-        if auth.is_blocked_for_recovery().is_some() {
+        if auth.durable_blocked_reason().await?.is_some() {
             continue;
         }
         let Ok(used) = auth.reserved_capacity_now().await else {
@@ -1651,7 +2051,7 @@ pub async fn schedule_and_lease_workload_via_client<C: ConsensusPeerChannel>(
     // Phase 1: Acquire durable Pending hold on the node-scoped capacity authority BEFORE voting!
     let hold = authority
         .try_hold_capacity_now(
-            &group.group_id,
+            group,
             &spec.workload_id,
             resource_key,
             chosen,
@@ -1661,6 +2061,7 @@ pub async fn schedule_and_lease_workload_via_client<C: ConsensusPeerChannel>(
         .await?;
 
     // Phase 2: Commit quorum-certified FencedLease using canonical 256-bit deterministic lease_id
+    // and quorum-certified `requested_resources` (Milestone 4.1 P0.7).
     let next_fencing = group.max_fencing_epoch.get(resource_key).copied().unwrap_or(0) + 1;
     let lease_id = derive_deterministic_lease_id(
         &group.group_id,
@@ -1681,6 +2082,13 @@ pub async fn schedule_and_lease_workload_via_client<C: ConsensusPeerChannel>(
         fencing_epoch: next_fencing,
         issued_at_ms: now,
         expires_at_ms,
+        requested_resources: Some(LeaseResourceSpec {
+            reservation_key: hold.reservation_key.clone(),
+            cpu_cores: req.cpu_cores,
+            ram_mb: req.ram_mb,
+            gpu_vram_mb: req.gpu_vram_mb,
+            wasm_slots: req.wasm_slots,
+        }),
     };
 
     let lease = match client
@@ -1689,28 +2097,15 @@ pub async fn schedule_and_lease_workload_via_client<C: ConsensusPeerChannel>(
     {
         Ok(l) => l,
         Err(err) => {
-            // Only release Pending hold on confirmed StaleAuthority (no quorum commit); on ambiguous
-            // QuorumUnavailable timeout, RETAIN the Pending hold until expiry or reconciliation!
-            if matches!(
-                err,
-                crate::mesh::transport::ConsensusTransportError::StaleAuthority { .. }
-            ) {
-                let _ = authority
-                    .release_reservation_now(
-                        &group.group_id,
-                        &spec.workload_id,
-                        ReleaseProof::PreCommitRejected,
-                    )
-                    .await;
-            }
+            // Fail-closed: NEVER release a Pending hold based solely on an unverified local error.
+            // Retain the Pending hold until either quorum-backed `VerifiedReleaseProof::PreCommitRejected`,
+            // hold_ttl_ms expiry, or node-wide cross-group reconciliation!
             return Err(err.into());
         }
     };
 
     // Phase 3: Promote Pending hold -> Bound on the node-scoped capacity authority!
-    authority
-        .bind_committed_lease_now(group, &lease, Some(req))
-        .await?;
+    authority.bind_committed_lease_now(group, &lease).await?;
 
     Ok(PlacementDecision {
         workload_id: spec.workload_id.clone(),

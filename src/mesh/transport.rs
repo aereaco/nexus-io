@@ -31,9 +31,13 @@ use tokio::task::JoinSet;
 use crate::mesh::consensus::{
     verify_signed_vote_signature, verify_term_promise_signature, CoordinationGroup,
     EpochInstallReceipt, FencedLease, FencedResourceGuard, GenesisAgreementReceipt,
-    GenesisProvisioningOrder, GroupMember, LeaseProposal, MembershipEpochConfig,
-    MembershipTransitionDecision, PrepareTermRequest, SignedVote, SlotProposal, TermCertificate,
-    TermPromise, VoteRequest, VoterNode, VoterRejectReason,
+    GenesisProvisioningOrder, GroupMember, HostExecutionStopAttestation, LeaseProposal,
+    MembershipEpochConfig, MembershipTransitionDecision, PrepareTermRequest, SignedVote,
+    SlotProposal, TermCertificate, TermPromise, VoteRequest, VoterNode, VoterRejectReason,
+};
+use crate::mesh::resources::{
+    DurableReservationRecord, NodeAdvertisement, NodeCapacityAuthority, NodeReservation,
+    VerifiedReleaseProof,
 };
 
 /// Explicit wire protocol version verified on every incoming and outgoing RPC envelope.
@@ -101,13 +105,129 @@ pub enum ExecutionRpc {
     },
 }
 
-/// Top-level wire request with explicit separation of bootstrap, consensus, and execution boundaries.
+/// Boundary 4: Node-owned durable capacity authority RPCs (Milestone 4.1 P0.1).
+///
+/// Every capacity mutation is wrapped in `SignedCapacityRequest`, signed by an authorized
+/// coordinator member of the locally trusted active `MembershipEpochConfig`, and executed
+/// atomically against the physical node's single durable `NodeCapacityAuthority`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "proof_kind", rename_all = "snake_case")]
+pub enum WireReleaseProof {
+    FencingSuperseded {
+        superseding_lease: FencedLease,
+    },
+    HostExecutionStopped {
+        attestation: HostExecutionStopAttestation,
+    },
+    PreCommitRejected {
+        rejected_term: u64,
+        slot: u64,
+        higher_term_cert: TermCertificate,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum CapacityRpc {
+    TryHold {
+        workload_id: String,
+        resource_key: String,
+        advertisement: NodeAdvertisement,
+        requested: NodeReservation,
+        hold_ttl_ms: u64,
+    },
+    BindLease {
+        lease: FencedLease,
+    },
+    Release {
+        workload_id: String,
+        proof: WireReleaseProof,
+    },
+    ReservedCapacity,
+}
+
+/// Coordinator-signed request targeting a physical node's `NodeCapacityAuthority`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SignedCapacityRequest {
+    pub group_id: String,
+    pub membership_epoch: u64,
+    pub coordinator_node_id: String,
+    pub rpc: CapacityRpc,
+    pub signature_b64: String,
+}
+
+impl SignedCapacityRequest {
+    pub fn canonical_payload(
+        group_id: &str,
+        membership_epoch: u64,
+        coordinator_node_id: &str,
+        rpc: &CapacityRpc,
+    ) -> Result<Vec<u8>> {
+        let mut buf = Vec::with_capacity(256);
+        buf.extend_from_slice(b"NEXUS-CAPACITY-RPC-v1");
+        let push_str = |b: &mut Vec<u8>, s: &str| {
+            b.extend_from_slice(&(s.len() as u32).to_be_bytes());
+            b.extend_from_slice(s.as_bytes());
+        };
+        push_str(&mut buf, group_id);
+        buf.extend_from_slice(&membership_epoch.to_be_bytes());
+        push_str(&mut buf, coordinator_node_id);
+        let rpc_bytes = serde_json::to_vec(rpc)?;
+        buf.extend_from_slice(&(rpc_bytes.len() as u32).to_be_bytes());
+        buf.extend_from_slice(&rpc_bytes);
+        Ok(buf)
+    }
+
+    pub fn sign(
+        group_id: impl Into<String>,
+        membership_epoch: u64,
+        coordinator_node_id: impl Into<String>,
+        rpc: CapacityRpc,
+        coordinator_ed25519_sk_b64: &str,
+    ) -> Result<Self> {
+        let group_id = group_id.into();
+        let coordinator_node_id = coordinator_node_id.into();
+        let payload = Self::canonical_payload(&group_id, membership_epoch, &coordinator_node_id, &rpc)?;
+        let signature_b64 = nexus_db::auth::ed25519_sign(coordinator_ed25519_sk_b64, &payload)?;
+        Ok(Self {
+            group_id,
+            membership_epoch,
+            coordinator_node_id,
+            rpc,
+            signature_b64,
+        })
+    }
+
+    pub fn verify(&self, coordinator_ed25519_pk_b64: &str) -> Result<()> {
+        let payload = Self::canonical_payload(
+            &self.group_id,
+            self.membership_epoch,
+            &self.coordinator_node_id,
+            &self.rpc,
+        )?;
+        let ok = nexus_db::auth::ed25519_verify(
+            coordinator_ed25519_pk_b64,
+            &payload,
+            &self.signature_b64,
+        );
+        if !ok {
+            anyhow::bail!(
+                "Invalid Ed25519 signature from coordinator '{}' on SignedCapacityRequest",
+                self.coordinator_node_id
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Top-level wire request with explicit separation of bootstrap, consensus, execution, and capacity boundaries.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "boundary", content = "payload", rename_all = "snake_case")]
 pub enum WireRequest {
     Bootstrap(BootstrapRpc),
     Consensus(ConsensusRpc),
     Execution(ExecutionRpc),
+    Capacity(SignedCapacityRequest),
 }
 
 /// Top-level wire response preserving typed `VoterRejectReason` across the network boundary.
@@ -135,6 +255,15 @@ pub enum WireResponse {
     },
     ExecOk {
         accepted_epoch: u64,
+    },
+    ReservationOk {
+        record: DurableReservationRecord,
+    },
+    CapacityOk {
+        reserved: NodeReservation,
+    },
+    ReleasedOk {
+        released: bool,
     },
     Rejected {
         reason: VoterRejectReason,
@@ -232,9 +361,10 @@ impl Default for ServerTransportLimits {
 /// Server-side dispatcher enforcing explicit authorization boundaries, locally trusted membership
 /// resolution for resource execution, optional authenticated transport-peer membership binding,
 /// and typed `VoterRejectReason` propagation across the wire.
-pub async fn dispatch_wire_request_authenticated(
+pub async fn dispatch_wire_request_with_authority(
     voter: &VoterNode,
     guard: &FencedResourceGuard,
+    authority: Option<&NodeCapacityAuthority>,
     req: WireRequest,
     authenticated_peer_node_id: Option<&str>,
 ) -> WireResponse {
@@ -467,7 +597,176 @@ pub async fn dispatch_wire_request_authenticated(
                 },
             }
         }
+        WireRequest::Capacity(signed_req) => {
+            dispatch_capacity_request_authenticated(
+                voter,
+                authority,
+                signed_req,
+                authenticated_peer_node_id,
+            )
+            .await
+        }
     }
+}
+
+async fn dispatch_capacity_request_authenticated(
+    voter: &VoterNode,
+    authority: Option<&NodeCapacityAuthority>,
+    signed_req: SignedCapacityRequest,
+    authenticated_peer_node_id: Option<&str>,
+) -> WireResponse {
+    let Some(auth) = authority else {
+        return WireResponse::Err {
+            message: "NodeCapacityAuthority is not mounted on this endpoint".into(),
+        };
+    };
+    // If the transport authenticated a peer identity (e.g. Iroh/QUIC mTLS), bind it strictly to
+    // the claimed coordinator_node_id.
+    if let Some(peer_nid) = authenticated_peer_node_id {
+        if peer_nid != signed_req.coordinator_node_id {
+            return WireResponse::Err {
+                message: format!(
+                    "Capacity RPC peer mismatch: authenticated transport peer '{}' cannot act as coordinator '{}'",
+                    peer_nid, signed_req.coordinator_node_id
+                ),
+            };
+        }
+    }
+    // Resolve the locally trusted, currently active MembershipEpochConfig from this host's own
+    // durable VoterNode (validating pinned genesis anchor, contiguous 1..=epoch, and active epoch).
+    let epoch_cfg = match voter
+        .active_epoch_config(&signed_req.group_id, signed_req.membership_epoch)
+        .await
+    {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            if let Some(reason) = e.downcast_ref::<VoterRejectReason>() {
+                return WireResponse::Rejected {
+                    reason: reason.clone(),
+                };
+            }
+            return WireResponse::Err {
+                message: e.to_string(),
+            };
+        }
+    };
+    let Some(member) = epoch_cfg.members.get(&signed_req.coordinator_node_id) else {
+        return WireResponse::Err {
+            message: format!(
+                "Coordinator '{}' is not an authorized member of group '{}' at active epoch {}",
+                signed_req.coordinator_node_id, signed_req.group_id, signed_req.membership_epoch
+            ),
+        };
+    };
+    if let Err(e) = signed_req.verify(&member.ed25519_pubkey) {
+        return WireResponse::Err {
+            message: e.to_string(),
+        };
+    }
+
+    // Build an ephemeral locally-trusted CoordinationGroup strictly from the host's verified
+    // durable epoch config (never trusting caller-supplied membership lists).
+    let trusted_group = CoordinationGroup::from_verified_epoch_config(
+        &signed_req.group_id,
+        signed_req.membership_epoch,
+        epoch_cfg.clone(),
+    );
+
+    match signed_req.rpc {
+        CapacityRpc::TryHold {
+            workload_id,
+            resource_key,
+            advertisement,
+            requested,
+            hold_ttl_ms,
+        } => match auth
+            .try_hold_capacity_now(
+                &trusted_group,
+                &workload_id,
+                &resource_key,
+                &advertisement,
+                requested,
+                hold_ttl_ms,
+            )
+            .await
+        {
+            Ok(record) => WireResponse::ReservationOk { record },
+            Err(e) => WireResponse::Err {
+                message: e.to_string(),
+            },
+        },
+        CapacityRpc::BindLease { lease } => match auth
+            .bind_committed_lease_now(&trusted_group, &lease)
+            .await
+        {
+            Ok(record) => WireResponse::ReservationOk { record },
+            Err(e) => WireResponse::Err {
+                message: e.to_string(),
+            },
+        },
+        CapacityRpc::Release { workload_id, proof } => {
+            let res = match proof {
+                WireReleaseProof::FencingSuperseded { superseding_lease } => {
+                    auth.release_reservation_now(
+                        &signed_req.group_id,
+                        &workload_id,
+                        VerifiedReleaseProof::FencingSuperseded {
+                            group: &trusted_group,
+                            superseding_lease: &superseding_lease,
+                        },
+                    )
+                    .await
+                }
+                WireReleaseProof::HostExecutionStopped { attestation } => {
+                    auth.release_reservation_now(
+                        &signed_req.group_id,
+                        &workload_id,
+                        VerifiedReleaseProof::HostExecutionStopped(&attestation),
+                    )
+                    .await
+                }
+                WireReleaseProof::PreCommitRejected {
+                    rejected_term,
+                    slot,
+                    higher_term_cert,
+                } => {
+                    auth.release_reservation_now(
+                        &signed_req.group_id,
+                        &workload_id,
+                        VerifiedReleaseProof::PreCommitRejected {
+                            rejected_term,
+                            slot,
+                            higher_term_cert: &higher_term_cert,
+                            epoch_cfg: &epoch_cfg,
+                        },
+                    )
+                    .await
+                }
+            };
+            match res {
+                Ok(released) => WireResponse::ReleasedOk { released },
+                Err(e) => WireResponse::Err {
+                    message: e.to_string(),
+                },
+            }
+        }
+        CapacityRpc::ReservedCapacity => match auth.reserved_capacity_now().await {
+            Ok(reserved) => WireResponse::CapacityOk { reserved },
+            Err(e) => WireResponse::Err {
+                message: e.to_string(),
+            },
+        },
+    }
+}
+
+/// Convenience wrapper for servers without a mounted `NodeCapacityAuthority`.
+pub async fn dispatch_wire_request_authenticated(
+    voter: &VoterNode,
+    guard: &FencedResourceGuard,
+    req: WireRequest,
+    authenticated_peer_node_id: Option<&str>,
+) -> WireResponse {
+    dispatch_wire_request_with_authority(voter, guard, None, req, authenticated_peer_node_id).await
 }
 
 /// Convenience wrapper for framed/local servers without a transport-layer peer certificate.
@@ -476,7 +775,7 @@ pub async fn dispatch_wire_request(
     guard: &FencedResourceGuard,
     req: WireRequest,
 ) -> WireResponse {
-    dispatch_wire_request_authenticated(voter, guard, req, None).await
+    dispatch_wire_request_with_authority(voter, guard, None, req, None).await
 }
 
 /// Serve bounded, versioned consensus RPCs on a `TcpListener` with global connection admission
@@ -485,6 +784,18 @@ pub async fn serve_framed_consensus_listener(
     listener: TcpListener,
     voter: Arc<VoterNode>,
     guard: Arc<FencedResourceGuard>,
+    limits: ServerTransportLimits,
+) {
+    serve_framed_consensus_and_capacity_listener(listener, voter, guard, None, limits).await;
+}
+
+/// Serve bounded, versioned consensus + node-owned `NodeCapacityAuthority` RPCs on a `TcpListener`
+/// with global connection admission limits and explicit server-side read/write deadlines.
+pub async fn serve_framed_consensus_and_capacity_listener(
+    listener: TcpListener,
+    voter: Arc<VoterNode>,
+    guard: Arc<FencedResourceGuard>,
+    authority: Option<Arc<NodeCapacityAuthority>>,
     limits: ServerTransportLimits,
 ) {
     let conn_sem = Arc::new(Semaphore::new(limits.max_concurrent_connections.max(1)));
@@ -500,6 +811,7 @@ pub async fn serve_framed_consensus_listener(
         };
         let v = voter.clone();
         let g = guard.clone();
+        let a = authority.clone();
         let read_timeout = limits.read_timeout;
         let write_timeout = limits.write_timeout;
         tokio::spawn(async move {
@@ -511,7 +823,14 @@ pub async fn serve_framed_consensus_listener(
             .await;
             match read_res {
                 Ok(Ok(env)) => {
-                    let body = dispatch_wire_request(&v, &g, env.body).await;
+                    let body = dispatch_wire_request_with_authority(
+                        &v,
+                        &g,
+                        a.as_deref(),
+                        env.body,
+                        None,
+                    )
+                    .await;
                     let reply = WireEnvelope {
                         version: WIRE_PROTOCOL_VERSION,
                         request_id: env.request_id,
@@ -1496,16 +1815,7 @@ impl<C: ConsensusPeerChannel> MeshConsensusClient<C> {
             }
         };
         coord
-            .commit_exclusive_lease(
-                &lease.lease_id,
-                &lease.resource_key,
-                &lease.holder_node_id,
-                &lease.workload_id,
-                lease.issued_at_ms,
-                lease.expires_at_ms,
-                now,
-                votes,
-            )
+            .commit_exclusive_lease_proposal(lease, now, votes)
             .await
             .map_err(|e| ConsensusTransportError::QuorumUnavailable {
                 received: 0,
@@ -1514,6 +1824,18 @@ impl<C: ConsensusPeerChannel> MeshConsensusClient<C> {
                 failed: 1,
                 errors: vec![("commit".into(), e.to_string())],
             })
+    }
+
+    /// Send a coordinator-signed `CapacityRpc` to a physical node's `NodeCapacityAuthority` over
+    /// the shared bounded transport (framed TCP or Iroh/QUIC).
+    pub async fn send_capacity_rpc(
+        &self,
+        target_node_id: &str,
+        req: SignedCapacityRequest,
+    ) -> Result<WireResponse> {
+        let deadline = Instant::now() + self.config.round_timeout;
+        self.send_single_with_retry(target_node_id, WireRequest::Capacity(req), deadline)
+            .await
     }
 
     /// Recovery lock collection: distinguishes unavailable nonessential peers from missing or

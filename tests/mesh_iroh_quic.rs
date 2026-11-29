@@ -149,6 +149,7 @@ async fn m36_live_iroh_quic_consensus_rpc_and_peer_identity_binding() {
         fencing_epoch: 1,
         issued_at_ms: t0,
         expires_at_ms: t0 + 60_000,
+        requested_resources: None,
     };
     let committed = client
         .propose_and_commit_lease_with_quorum(&mut coord, &peer_ids, "coord-quic", &lease_prop, t0)

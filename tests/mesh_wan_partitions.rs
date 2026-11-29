@@ -380,6 +380,7 @@ async fn m3_wan_partitions_quorum_safety_timeouts_stepdown_and_dual_quorum() {
         fencing_epoch: 1,
         issued_at_ms: t0,
         expires_at_ms: t0 + 60_000,
+        requested_resources: None,
     };
     let vreq_s1 = VoteRequest::for_lease(1, 1, lease_s1.clone()).with_term(3, "coord-a", cert_t3.clone());
     let votes_s1 = client
@@ -449,6 +450,7 @@ async fn m3_wan_partitions_quorum_safety_timeouts_stepdown_and_dual_quorum() {
         fencing_epoch: 1,
         issued_at_ms: t0,
         expires_at_ms: t0 + 60_000,
+        requested_resources: None,
     };
     let stale_err = client
         .propose_and_commit_lease_with_quorum(&mut coord, &cluster.peer_ids, "coord-a", &lease_s2, t0)
@@ -669,6 +671,7 @@ async fn m3_concurrent_quorum_rounds_at_most_one_commits() {
         fencing_epoch: 1,
         issued_at_ms: t0,
         expires_at_ms: t0 + 30_000,
+        requested_resources: None,
     };
     let votes = winner_client
         .collect_votes_quorum(
@@ -748,7 +751,8 @@ async fn m3_clock_skew_monotonic_enforcement_restart_invalidation_and_i1_indepen
         workload_id: "wl-clock".into(),
         fencing_epoch: 1,
         issued_at_ms: ten_years_ms,
-        expires_at_ms: ten_years_ms + 10_000, // 10_000 ms validity interval
+        expires_at_ms: ten_years_ms + 10_000, // 10_000 ms validity interval,
+        requested_resources: None,
     };
     let v1 = cluster.voters[0]
         .cast_vote(&VoteRequest::for_lease(1, 1, future_prop.clone()).with_term(1, "coord-skew", cert.clone()))
@@ -783,6 +787,7 @@ async fn m3_clock_skew_monotonic_enforcement_restart_invalidation_and_i1_indepen
         fencing_epoch: 2,
         issued_at_ms: ten_years_ms + 11_000,
         expires_at_ms: ten_years_ms + 21_000,
+        requested_resources: None,
     };
     let v1_e2 = cluster.voters[0]
         .cast_vote(&VoteRequest::for_lease(1, 2, prop_e2.clone()).with_term(1, "coord-skew", cert.clone()))
@@ -1090,6 +1095,7 @@ async fn m36_p0_forged_install_lease_peer_spoof_sig_rejection_and_slowloris_time
         fencing_epoch: 1,
         issued_at_ms: t0,
         expires_at_ms: t0 + 60_000,
+        requested_resources: None,
     };
     let forged_hash = forged_prop.canonical_digest();
     let forged_vote =
@@ -1113,6 +1119,7 @@ async fn m36_p0_forged_install_lease_peer_spoof_sig_rejection_and_slowloris_time
             mode: ConsensusMode::CftFastPath,
             votes: vec![forged_vote],
         },
+        requested_resources: None,
     };
     let p0_resp = client
         .send_single_with_retry(
@@ -1152,6 +1159,7 @@ async fn m36_p0_forged_install_lease_peer_spoof_sig_rejection_and_slowloris_time
         fencing_epoch: 1,
         issued_at_ms: t0,
         expires_at_ms: t0 + 60_000,
+        requested_resources: None,
     };
     let valid_lease = client
         .propose_and_commit_lease_with_quorum(
@@ -1365,6 +1373,7 @@ async fn m361_p0_stale_epoch_barrier_db_identity_and_concurrent_transition() {
         fencing_epoch: 1,
         issued_at_ms: t0,
         expires_at_ms: t0 + 60_000,
+        requested_resources: None,
     };
     let v1 = cluster.voters[0]
         .cast_vote(&VoteRequest::for_lease(1, 1, prop_s1.clone()).with_term(1, "c-p0", cert1.clone()))
@@ -1509,6 +1518,7 @@ async fn m361_p0_stale_epoch_barrier_db_identity_and_concurrent_transition() {
         fencing_epoch: 1,
         issued_at_ms: t0,
         expires_at_ms: t0 + 60_000,
+        requested_resources: None,
     };
     let v_s3 = vb
         .cast_vote(&VoteRequest::for_lease(1, 3, prop_s3.clone()).with_term(1, "c-p0", cert1.clone()))
@@ -1563,6 +1573,7 @@ async fn m361_p0_stale_epoch_barrier_db_identity_and_concurrent_transition() {
             mode: ConsensusMode::CftFastPath,
             votes: vec![v_s3, v_s3_n2],
         },
+        requested_resources: None,
     };
     let bar_err = guard_b
         .install_lease_authorized_by_voter_with_clocks_for_test(
@@ -1707,6 +1718,7 @@ async fn m361_quorum_does_not_ignore_received_stale_authority() {
         fencing_epoch: 1,
         issued_at_ms: t0,
         expires_at_ms: t0 + 60_000,
+        requested_resources: None,
     };
     let err = client
         .propose_and_commit_lease_with_quorum(&mut coord, &cluster.peer_ids, "coord-a", &prop, t0)

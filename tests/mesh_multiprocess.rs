@@ -193,6 +193,9 @@ fn from_wire_response(resp: WireResponse) -> VoterRpcResp {
             message: reason.to_string(),
         },
         WireResponse::Err { message } => VoterRpcResp::Err { message },
+        other => VoterRpcResp::Err {
+            message: format!("Unexpected capacity response in voter helper: {:?}", other),
+        },
     }
 }
 
@@ -391,6 +394,7 @@ async fn run_coordinator_child() {
                         fencing_epoch: next_fence,
                         issued_at_ms,
                         expires_at_ms,
+                        requested_resources: None,
                     };
                     let prop_hash = proposal.canonical_digest();
                     let vreq = VoteRequest::for_lease(epoch, slot, proposal);
@@ -1125,6 +1129,7 @@ async fn five_process_autonomous_standby_recovery_and_host_clock_fencing() {
         fencing_epoch: 1,
         issued_at_ms: now,
         expires_at_ms: now + 60_000,
+        requested_resources: None,
     };
     let unres_s2_req =
         VoteRequest::for_lease(1, 2, unres_s2_lp).with_term(1, "coord-unres", unres_cert);

@@ -221,6 +221,7 @@ async fn p0_resource_trust_crdt_expiry_membership_digest_and_authenticated_bound
         fencing_epoch: 1,
         issued_at_ms: t0,
         expires_at_ms: t0 + 30_000,
+        requested_resources: None,
     };
     let tampered_vote_req = VoteRequest {
         group_id: "pool:us-east".into(),
@@ -248,6 +249,7 @@ async fn p0_resource_trust_crdt_expiry_membership_digest_and_authenticated_bound
         fencing_epoch: 1,
         issued_at_ms: t0,
         expires_at_ms: t0 + 30_000,
+        requested_resources: None,
     };
     let legacy_hash = legacy_prop.canonical_digest();
     let prod_none_req = VoteRequest {
@@ -352,6 +354,7 @@ async fn p0_resource_trust_crdt_expiry_membership_digest_and_authenticated_bound
             mode: ConsensusMode::CftFastPath,
             votes: vec![], // Forged: zero signatures!
         },
+        requested_resources: None,
     };
     forged_db
         .client
@@ -407,6 +410,7 @@ async fn p0_resource_trust_crdt_expiry_membership_digest_and_authenticated_bound
         fencing_epoch: 1,
         issued_at_ms: t0 - 20_000,
         expires_at_ms: t0 - 1,
+        requested_resources: None,
     };
     let exp_hash = exp_prop.canonical_digest();
     let exp_votes = vec![
@@ -448,6 +452,7 @@ async fn p0_resource_trust_crdt_expiry_membership_digest_and_authenticated_bound
         fencing_epoch: 1,
         issued_at_ms: t0,
         expires_at_ms: t0 + 30_000,
+        requested_resources: None,
     };
     let mem_race = MembershipTransitionProposal::new(
         "pool:us-east",
@@ -818,6 +823,7 @@ async fn p0_resource_trust_crdt_expiry_membership_digest_and_authenticated_bound
         fencing_epoch: 1,
         issued_at_ms: t0,
         expires_at_ms: t0 + 30_000,
+        requested_resources: None,
     };
     let mix_hash = mix_prop.canonical_digest();
     let mv1 = sign_vote_raw("pool:us-east", 1, 61, &mix_hash, "node-a", &sk_a).unwrap();
@@ -1189,6 +1195,7 @@ async fn milestone2_durable_terms_adoption_epoch_install_and_contiguous_takeover
         fencing_epoch: 1,
         issued_at_ms: t0,
         expires_at_ms: t0 + 120_000,
+        requested_resources: None,
     };
     let no_cert_req = VoteRequest {
         group_id: "pool:m2".into(),
@@ -1219,6 +1226,7 @@ async fn milestone2_durable_terms_adoption_epoch_install_and_contiguous_takeover
         fencing_epoch: 1,
         issued_at_ms: t0,
         expires_at_ms: t0 + 120_000,
+        requested_resources: None,
     };
     let s3_req = VoteRequest::for_lease(1, 3, lp_s3.clone()).with_term(1, "coord-1", cert_t1.clone());
     let _ = voter_a.cast_vote(&s3_req).await.unwrap();
@@ -1484,6 +1492,7 @@ async fn milestone2_1_atomic_cas_dual_quorum_trusted_genesis_and_strict_promises
         fencing_epoch: 1,
         issued_at_ms: t0,
         expires_at_ms: t0 + 60_000,
+        requested_resources: None,
     };
     assert!(
         prod_voter.cast_vote(&VoteRequest::for_lease(1, 1, lp0.clone())).await.is_err(),
@@ -2294,6 +2303,7 @@ async fn milestone2_1_atomic_cas_dual_quorum_trusted_genesis_and_strict_promises
         fencing_epoch: 1,
         issued_at_ms: t0,
         expires_at_ms: t0 + 60_000,
+        requested_resources: None,
     };
     let bad_embedded_lock = AcceptedSlotLock {
         epoch: 1,
@@ -2763,6 +2773,7 @@ async fn milestone2_1_atomic_cas_dual_quorum_trusted_genesis_and_strict_promises
             fencing_epoch: 1,
             issued_at_ms: t0,
             expires_at_ms: t0 + 30_000,
+            requested_resources: None,
         };
         let v_after = reopened_voter
             .cast_vote(&VoteRequest::for_lease(1, 1, reopen_lease).with_term(1, "coord-reopen", reopen_cert))

@@ -73,6 +73,78 @@ pub struct GroupMember {
     pub ed25519_pubkey: String,
 }
 
+/// Cryptographically bound resource allocation vector embedded inside consensus-certified
+/// `LeaseProposal` and `FencedLease` decisions (Milestone 4.1 P0.7).
+///
+/// Enables authoritative reconciliation to recover the exact requested capacity vector directly
+/// from the committed QC without relying on any caller-supplied fallback vector.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseResourceSpec {
+    pub reservation_key: String,
+    pub cpu_cores: u32,
+    pub ram_mb: u64,
+    pub gpu_vram_mb: u64,
+    pub wasm_slots: u32,
+}
+
+/// Cryptographically signed resource-host attestation proving that execution of a specific
+/// `FencedLease` has been stopped and its local execution deadline invalidated
+/// (`NEXUS-HOST-EXEC-STOP-v1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostExecutionStopAttestation {
+    pub node_id: String,
+    pub group_id: String,
+    pub workload_id: String,
+    pub resource_key: String,
+    pub lease_id: String,
+    pub lease_digest: String,
+    pub fencing_epoch: u64,
+    pub stopped_at_ms: u64,
+    pub signature: String,
+}
+
+impl HostExecutionStopAttestation {
+    pub fn canonical_payload(&self) -> Result<Vec<u8>> {
+        if self.node_id.is_empty()
+            || self.group_id.is_empty()
+            || self.workload_id.is_empty()
+            || self.resource_key.is_empty()
+            || self.lease_id.is_empty()
+            || self.lease_digest.is_empty()
+        {
+            anyhow::bail!("HostExecutionStopAttestation requires all identity fields to be non-empty");
+        }
+        let mut out = Vec::with_capacity(256);
+        out.extend_from_slice(b"NEXUS-HOST-EXEC-STOP-v1");
+        for field in [
+            self.node_id.as_bytes(),
+            self.group_id.as_bytes(),
+            self.workload_id.as_bytes(),
+            self.resource_key.as_bytes(),
+            self.lease_id.as_bytes(),
+            self.lease_digest.as_bytes(),
+        ] {
+            out.extend_from_slice(&(field.len() as u32).to_be_bytes());
+            out.extend_from_slice(field);
+        }
+        out.extend_from_slice(&self.fencing_epoch.to_be_bytes());
+        out.extend_from_slice(&self.stopped_at_ms.to_be_bytes());
+        Ok(out)
+    }
+
+    pub fn verify_with_host_pubkey(&self, host_ed25519_pubkey: &str) -> Result<()> {
+        let payload = self.canonical_payload()?;
+        if !nexus_db::auth::ed25519_verify(host_ed25519_pubkey, &payload, &self.signature) {
+            anyhow::bail!(
+                "Invalid Ed25519 signature on HostExecutionStopAttestation for lease '{}' on node '{}'",
+                self.lease_id,
+                self.node_id
+            );
+        }
+        Ok(())
+    }
+}
+
 /// Canonical source of lease authority & validity fields persisted alongside durable voter locks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeaseProposal {
@@ -84,12 +156,17 @@ pub struct LeaseProposal {
     pub fencing_epoch: u64,
     pub issued_at_ms: u64,
     pub expires_at_ms: u64,
+    /// Optional resource allocation vector cryptographically bound into the lease digest (required
+    /// for all Milestone 4+ scheduled workloads; `None` retained only for legacy M1–M3 tests).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_resources: Option<LeaseResourceSpec>,
 }
 
 impl LeaseProposal {
-    /// Single canonical length-prefixed encoding (`NEXUS-LEASE-PROPOSAL-v2`).
+    /// Single canonical length-prefixed encoding (`NEXUS-LEASE-PROPOSAL-v2`, extended with
+    /// `NEXUS-LEASE-RESOURCES-v1` when `requested_resources` is `Some`).
     pub fn canonical_digest(&self) -> String {
-        hash_lease_proposal(
+        hash_lease_proposal_with_resources(
             &self.group_id,
             &self.lease_id,
             &self.resource_key,
@@ -98,6 +175,7 @@ impl LeaseProposal {
             self.fencing_epoch,
             self.issued_at_ms,
             self.expires_at_ms,
+            self.requested_resources.as_ref(),
         )
     }
 }
@@ -968,6 +1046,8 @@ pub struct FencedLease {
     pub fencing_epoch: u64,
     pub issued_at_ms: u64,
     pub expires_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_resources: Option<LeaseResourceSpec>,
     pub qc: QuorumCertificate,
 }
 
@@ -982,6 +1062,7 @@ impl FencedLease {
             fencing_epoch: self.fencing_epoch,
             issued_at_ms: self.issued_at_ms,
             expires_at_ms: self.expires_at_ms,
+            requested_resources: self.requested_resources.clone(),
         }
     }
 
@@ -1509,6 +1590,33 @@ pub fn hash_lease_proposal(
     issued_at_ms: u64,
     expires_at_ms: u64,
 ) -> String {
+    hash_lease_proposal_with_resources(
+        group_id,
+        lease_id,
+        resource_key,
+        holder_node_id,
+        workload_id,
+        fencing_epoch,
+        issued_at_ms,
+        expires_at_ms,
+        None,
+    )
+}
+
+/// Canonical lease digest binding optional `LeaseResourceSpec` (`NEXUS-LEASE-RESOURCES-v1`) into
+/// the quorum-certified proposal hash.
+#[allow(clippy::too_many_arguments)]
+pub fn hash_lease_proposal_with_resources(
+    group_id: &str,
+    lease_id: &str,
+    resource_key: &str,
+    holder_node_id: &str,
+    workload_id: &str,
+    fencing_epoch: u64,
+    issued_at_ms: u64,
+    expires_at_ms: u64,
+    requested_resources: Option<&LeaseResourceSpec>,
+) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"NEXUS-LEASE-PROPOSAL-v2");
     for field in [
@@ -1523,6 +1631,14 @@ pub fn hash_lease_proposal(
     hasher.update(&fencing_epoch.to_be_bytes());
     hasher.update(&issued_at_ms.to_be_bytes());
     hasher.update(&expires_at_ms.to_be_bytes());
+    if let Some(res) = requested_resources {
+        hasher.update(b"NEXUS-LEASE-RESOURCES-v1");
+        push_len_prefixed(&mut hasher, res.reservation_key.as_bytes());
+        hasher.update(&res.cpu_cores.to_be_bytes());
+        hasher.update(&res.ram_mb.to_be_bytes());
+        hasher.update(&res.gpu_vram_mb.to_be_bytes());
+        hasher.update(&res.wasm_slots.to_be_bytes());
+    }
     hasher.finalize().to_hex().to_string()
 }
 
@@ -1922,6 +2038,19 @@ impl VoterNode {
             }
         }
         Ok(state.installed_epochs[&epoch].clone())
+    }
+
+    /// Resolve the locally trusted, currently active `MembershipEpochConfig` for `(group_id, epoch)`
+    /// under `self.db.lock_tx()`, validating the pinned genesis digest, contiguous `1..=epoch` chain,
+    /// and `epoch >= min_active_epoch` (rejecting superseded historical epochs).
+    pub async fn active_epoch_config(
+        &self,
+        group_id: &str,
+        epoch: u64,
+    ) -> Result<MembershipEpochConfig> {
+        let _tx = self.db.lock_tx().await;
+        self.resolve_execution_epoch_config_locked(group_id, epoch, 0)
+            .await
     }
 
     /// Read and validate the locally trusted, durable `MembershipEpochConfig` for `(group_id, epoch)`.
@@ -3200,6 +3329,44 @@ impl FencedResourceGuard {
         );
         self.install_lease_internal(lease, &verified_grp, wall_now_ms, mono_now)
             .await
+    }
+
+    /// Invalidate this host's local execution deadline for `lease` and produce a signed
+    /// `HostExecutionStopAttestation` (`NEXUS-HOST-EXEC-STOP-v1`) using the host's Ed25519 key.
+    ///
+    /// Note: invalidating the local deadline stops further authorized execution on this guard;
+    /// callers must ensure all local worker processes for the workload have halted before calling.
+    pub async fn attest_execution_stopped(
+        &self,
+        node_id: &str,
+        host_ed25519_sk_b64: &str,
+        lease: &FencedLease,
+    ) -> Result<HostExecutionStopAttestation> {
+        let stopped_at_ms = now_ms();
+        let _guard = FENCE_STRIPES[fence_stripe_idx(&lease.resource_key)]
+            .lock()
+            .await;
+        if let Ok(mut map) = self.local_accepted.write() {
+            if let Some(entry) = map.get_mut(&lease.resource_key) {
+                if entry.rec.lease_digest == lease.canonical_digest() {
+                    entry.monotonic_deadline = None;
+                }
+            }
+        }
+        let mut att = HostExecutionStopAttestation {
+            node_id: node_id.to_string(),
+            group_id: lease.group_id.clone(),
+            workload_id: lease.workload_id.clone(),
+            resource_key: lease.resource_key.clone(),
+            lease_id: lease.lease_id.clone(),
+            lease_digest: lease.canonical_digest(),
+            fencing_epoch: lease.fencing_epoch,
+            stopped_at_ms,
+            signature: String::new(),
+        };
+        let payload = att.canonical_payload()?;
+        att.signature = nexus_db::auth::ed25519_sign(host_ed25519_sk_b64, &payload)?;
+        Ok(att)
     }
 
     /// Production hot-path entrypoint: enforces monotonic fencing epoch + boot-local monotonic
@@ -4777,6 +4944,7 @@ impl CoordinationGroup {
                     fencing_epoch: prop.fencing_epoch,
                     issued_at_ms: prop.issued_at_ms,
                     expires_at_ms: prop.expires_at_ms,
+                    requested_resources: prop.requested_resources,
                     qc,
                 };
                 self.validate_durable_decision(&lease, Some(slot))?;
@@ -5061,6 +5229,7 @@ impl CoordinationGroup {
                         fencing_epoch: lp.fencing_epoch,
                         issued_at_ms: lp.issued_at_ms,
                         expires_at_ms: lp.expires_at_ms,
+                        requested_resources: lp.requested_resources,
                         qc,
                     };
                     self.validate_durable_decision(&lease, Some(slot))?;
@@ -5625,6 +5794,28 @@ impl CoordinationGroup {
         Ok(())
     }
 
+    /// Commit a full `LeaseProposal` (preserving `requested_resources` inside the committed
+    /// `FencedLease` and durable decision log).
+    pub async fn commit_exclusive_lease_proposal(
+        &mut self,
+        prop: &LeaseProposal,
+        now: u64,
+        votes: Vec<SignedVote>,
+    ) -> Result<FencedLease> {
+        self.commit_exclusive_lease_internal(
+            &prop.lease_id,
+            &prop.resource_key,
+            &prop.holder_node_id,
+            &prop.workload_id,
+            prop.issued_at_ms,
+            prop.expires_at_ms,
+            prop.requested_resources.clone(),
+            now,
+            votes,
+        )
+        .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn commit_exclusive_lease(
         &mut self,
@@ -5634,6 +5825,33 @@ impl CoordinationGroup {
         workload_id: &str,
         issued_at_ms: u64,
         expires_at_ms: u64,
+        now: u64,
+        votes: Vec<SignedVote>,
+    ) -> Result<FencedLease> {
+        self.commit_exclusive_lease_internal(
+            lease_id,
+            resource_key,
+            holder_node_id,
+            workload_id,
+            issued_at_ms,
+            expires_at_ms,
+            None,
+            now,
+            votes,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn commit_exclusive_lease_internal(
+        &mut self,
+        lease_id: &str,
+        resource_key: &str,
+        holder_node_id: &str,
+        workload_id: &str,
+        issued_at_ms: u64,
+        expires_at_ms: u64,
+        requested_resources: Option<LeaseResourceSpec>,
         now: u64,
         votes: Vec<SignedVote>,
     ) -> Result<FencedLease> {
@@ -5674,7 +5892,7 @@ impl CoordinationGroup {
 
         let next_fencing = self.max_fencing_epoch.get(resource_key).copied().unwrap_or(0) + 1;
         let slot = self.next_slot;
-        let expected_hash = hash_lease_proposal(
+        let expected_hash = hash_lease_proposal_with_resources(
             &self.group_id,
             lease_id,
             resource_key,
@@ -5683,6 +5901,7 @@ impl CoordinationGroup {
             next_fencing,
             issued_at_ms,
             expires_at_ms,
+            requested_resources.as_ref(),
         );
 
         let vote_term = votes
@@ -5748,6 +5967,7 @@ impl CoordinationGroup {
             fencing_epoch: next_fencing,
             issued_at_ms,
             expires_at_ms,
+            requested_resources,
             qc,
         };
         let new_next_slot = self.next_slot + 1;
