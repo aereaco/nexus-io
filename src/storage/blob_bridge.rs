@@ -27,6 +27,49 @@ use tokio::sync::RwLock;
 use super::storage_config::create_dev_config;
 use crate::db::Database;
 
+/// Delegating protocol slot registered ONCE for `CONSENSUS_ALPN` on the shared `iroh::protocol::Router`.
+/// Fails closed when unmounted, and allows initialization-order-independent atomic mounting without
+/// mutating an already-spawned router.
+#[cfg(feature = "storage-p2p")]
+#[derive(Clone, Debug, Default)]
+struct SharedConsensusSlot(
+    Arc<std::sync::RwLock<Option<crate::mesh::transport::IrohConsensusProtocol>>>,
+);
+
+#[cfg(feature = "storage-p2p")]
+impl SharedConsensusSlot {
+    fn mount_once(&self, proto: crate::mesh::transport::IrohConsensusProtocol) -> Result<()> {
+        let mut guard = self
+            .0
+            .write()
+            .map_err(|_| anyhow::anyhow!("BlobBridge consensus slot lock poisoned"))?;
+        if guard.is_some() {
+            anyhow::bail!(
+                "Consensus protocol is already mounted on BlobBridge router; refusing duplicate mount"
+            );
+        }
+        *guard = Some(proto);
+        Ok(())
+    }
+}
+
+#[cfg(feature = "storage-p2p")]
+impl iroh::protocol::ProtocolHandler for SharedConsensusSlot {
+    async fn accept(
+        &self,
+        connection: iroh::endpoint::Connection,
+    ) -> std::result::Result<(), iroh::protocol::AcceptError> {
+        let proto = self.0.read().ok().and_then(|g| g.clone());
+        let Some(proto) = proto else {
+            return Err(iroh::protocol::AcceptError::from_err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Consensus protocol is not mounted on BlobBridge router",
+            )));
+        };
+        proto.accept(connection).await
+    }
+}
+
 /// Global singleton blob store (`iroh-blobs` P2P router when `p2p-storage` is enabled,
 /// or lightweight local BLAKE3 CAS directory in `profile-core`).
 struct BlobNode {
@@ -36,6 +79,8 @@ struct BlobNode {
     endpoint: Endpoint,
     #[cfg(feature = "storage-p2p")]
     _router: Router,
+    #[cfg(feature = "storage-p2p")]
+    consensus_slot: SharedConsensusSlot,
     #[cfg(not(feature = "storage-p2p"))]
     local_dir: std::path::PathBuf,
     node_id: String,
@@ -81,17 +126,18 @@ async fn init_blob_node_with_consensus(
             let node_id = endpoint.id().to_string();
 
             let blobs_proto = BlobsProtocol::new(&store, None);
-            let mut builder = Router::builder(endpoint.clone()).accept(iroh_blobs::ALPN, blobs_proto);
-            if let Some(cproto) = consensus_proto {
-                builder = builder.accept(crate::mesh::transport::CONSENSUS_ALPN, cproto);
-            }
-            let router = builder.spawn();
+            let consensus_slot = SharedConsensusSlot::default();
+            let router = Router::builder(endpoint.clone())
+                .accept(iroh_blobs::ALPN, blobs_proto)
+                .accept(crate::mesh::transport::CONSENSUS_ALPN, consensus_slot.clone())
+                .spawn();
 
             println!("✅ iroh-blobs FsStore + P2P Endpoint {} ready at {}", node_id, config.data_dir);
             Arc::new(BlobNode {
                 store,
                 endpoint,
                 _router: router,
+                consensus_slot,
                 node_id,
             })
         };
@@ -110,7 +156,13 @@ async fn init_blob_node_with_consensus(
         *node_lock = Some(node);
     }
 
-    Ok(node_lock.as_ref().unwrap().clone())
+    let node = node_lock.as_ref().unwrap().clone();
+    #[cfg(feature = "storage-p2p")]
+    if let Some(cproto) = consensus_proto {
+        node.consensus_slot.mount_once(cproto)?;
+    }
+
+    Ok(node)
 }
 
 /// Initialize or get the global blob store in `data_dir`.
@@ -185,7 +237,8 @@ impl BlobBridge {
     }
 
     /// Initialize `BlobBridge` mounting BOTH `iroh-blobs` AND `IrohConsensusProtocol` (`CONSENSUS_ALPN`)
-    /// onto the single shared `iroh::protocol::Router` and `iroh::Endpoint`.
+    /// onto the single shared `iroh::protocol::Router` and `iroh::Endpoint` (safe regardless of
+    /// whether `BlobBridge::new()` / `new_in()` was called earlier; fails explicitly on duplicate mount).
     #[cfg(feature = "storage-p2p")]
     pub async fn new_in_with_consensus(
         db: Arc<Database>,
@@ -204,7 +257,9 @@ impl BlobBridge {
             )
             .bind(("id", node.node_id.clone()))
             .await;
-        Ok(Self { node, db })
+        let bridge = Self { node, db };
+        bridge.spawn_repair_loop();
+        Ok(bridge)
     }
 
     /// Initialize `BlobBridge` inside an explicit writable `data_dir` (required on Android/iOS sandboxes).

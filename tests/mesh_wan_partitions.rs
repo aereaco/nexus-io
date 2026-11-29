@@ -1216,3 +1216,445 @@ async fn m36_p0_forged_install_lease_peer_spoof_sig_rejection_and_slowloris_time
         "Server should close after read_timeout"
     );
 }
+
+#[tokio::test]
+async fn m361_p0_stale_epoch_barrier_db_identity_and_concurrent_transition() {
+    let cluster = spawn_test_cluster("pool:m361-p0", 3).await;
+    let (mut coord, _) = CoordinationGroup::open_durable_with_verified_genesis(
+        Arc::new(Database::open_mem()),
+        &cluster.order,
+        &cluster.receipts,
+    )
+    .await
+    .unwrap();
+    let t0 = CoordinationGroup::now_ms();
+
+    // Prepare term 1 on voters 0 and 1
+    let p1 = cluster.voters[0]
+        .prepare_term(&PrepareTermRequest {
+            group_id: cluster.group_id.clone(),
+            epoch: 1,
+            term: 1,
+            leader_id: "c-p0".into(),
+            from_slot: 1,
+        })
+        .await
+        .unwrap();
+    let p2 = cluster.voters[1]
+        .prepare_term(&PrepareTermRequest {
+            group_id: cluster.group_id.clone(),
+            epoch: 1,
+            term: 1,
+            leader_id: "c-p0".into(),
+            from_slot: 1,
+        })
+        .await
+        .unwrap();
+    let cert1 = TermCertificate {
+        group_id: cluster.group_id.clone(),
+        epoch: 1,
+        term: 1,
+        leader_id: "c-p0".into(),
+        from_slot: 1,
+        mode: ConsensusMode::CftFastPath,
+        promises: vec![p1, p2],
+    };
+
+    // Commit valid epoch-1 lease at slot 1
+    let prop_s1 = LeaseProposal {
+        group_id: cluster.group_id.clone(),
+        lease_id: "lease-e1-s1".into(),
+        resource_key: "gpu:p0-ep:0".into(),
+        holder_node_id: "node-1".into(),
+        workload_id: "wl-1".into(),
+        fencing_epoch: 1,
+        issued_at_ms: t0,
+        expires_at_ms: t0 + 60_000,
+    };
+    let v1 = cluster.voters[0]
+        .cast_vote(&VoteRequest::for_lease(1, 1, prop_s1.clone()).with_term(1, "c-p0", cert1.clone()))
+        .await
+        .unwrap();
+    let v2 = cluster.voters[1]
+        .cast_vote(&VoteRequest::for_lease(1, 1, prop_s1.clone()).with_term(1, "c-p0", cert1.clone()))
+        .await
+        .unwrap();
+    let lease_e1_s1 = coord
+        .commit_exclusive_lease(
+            &prop_s1.lease_id,
+            &prop_s1.resource_key,
+            &prop_s1.holder_node_id,
+            &prop_s1.workload_id,
+            prop_s1.issued_at_ms,
+            prop_s1.expires_at_ms,
+            t0,
+            vec![v1, v2],
+        )
+        .await
+        .unwrap();
+
+    // 1. DB identity test: guard & voter on SEPARATE Arc<Database> instances MUST fail closed!
+    let separate_guard = FencedResourceGuard::new(Arc::new(Database::open_mem()))
+        .with_clock_skew_policy(ClockSkewPolicy::bounded(0, 0));
+    assert!(
+        separate_guard
+            .install_lease_authorized_by_voter_with_clocks_for_test(
+                &cluster.voters[0],
+                &lease_e1_s1,
+                Some("node-1"),
+                t0,
+                Instant::now(),
+            )
+            .await
+            .is_err(),
+        "Guard and VoterNode with separate Arc<Database> MUST be rejected!"
+    );
+
+    // 2. Transition membership 1 -> 2 at slot 2, activate epoch 2 on node-1 ->
+    //    valid epoch-1 lease QC MUST be rejected over ExecutionRpc::InstallLeaseNow!
+    let prev_cfg = MembershipEpochConfig {
+        mode: ConsensusMode::CftFastPath,
+        members: cluster
+            .members
+            .iter()
+            .cloned()
+            .map(|m| (m.node_id.clone(), m))
+            .collect(),
+    };
+    let mprop = MembershipTransitionProposal::new(
+        &cluster.group_id,
+        1,
+        2,
+        2,
+        ConsensusMode::CftFastPath,
+        vec![cluster.members[0].clone(), cluster.members[1].clone()],
+    )
+    .unwrap();
+    let mreq = VoteRequest::for_membership(mprop.clone())
+        .unwrap()
+        .with_term(1, "c-p0", cert1.clone());
+    let mv1 = cluster.voters[0].cast_vote(&mreq).await.unwrap();
+    let mv2 = cluster.voters[1].cast_vote(&mreq).await.unwrap();
+    let mdec = coord
+        .reconfigure_membership_with_quorum(&mprop, vec![mv1, mv2])
+        .await
+        .unwrap();
+    let receipt_n1 = cluster.voters[0]
+        .install_membership_epoch(&mdec, &prev_cfg)
+        .await
+        .unwrap();
+    assert_eq!(receipt_n1.min_active_epoch, 2);
+
+    // Submit valid epoch-1 QC to node-1 over ExecutionRpc::InstallLeaseNow -> REJECTED (StaleEpoch)!
+    let raw = Arc::new(FramedPeerTransport::new(
+        cluster.peer_addrs.clone(),
+        Duration::from_millis(150),
+        MAX_RPC_FRAME_BYTES,
+        8,
+    ));
+    let client = MeshConsensusClient::new(raw, fast_wan_config());
+    let stale_ep_resp = client
+        .send_single_with_retry(
+            "node-1",
+            WireRequest::Execution(ExecutionRpc::InstallLeaseNow {
+                lease: lease_e1_s1.clone(),
+            }),
+            Instant::now() + Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            stale_ep_resp,
+            WireResponse::Rejected {
+                reason: nexus_io::mesh::consensus::VoterRejectReason::StaleEpoch { min_active_epoch: 2 }
+            }
+        ),
+        "Valid epoch-1 lease QC MUST be rejected after host activates epoch 2! Got {:?}",
+        stale_ep_resp
+    );
+
+    // 3. Barrier regression: voter with unresolved old-epoch lock at slot 3 keeps min_active_epoch==1
+    //    with epoch_barriers[1] == 2:
+    //    - slot 1 (<= barrier 2) remains eligible for execution!
+    //    - slot 3 (> barrier 2) is REJECTED by EpochBarrier!
+    let shared_db_b = Arc::new(Database::open_mem());
+    let (op_sk_b, op_pk_b) = nexus_db::auth::ed25519_generate_keypair();
+    let mut ops_b = HashMap::new();
+    ops_b.insert("op-b".to_string(), op_pk_b);
+    let order_b = GenesisProvisioningOrder::new_signed(
+        &cluster.group_id,
+        ConsensusMode::CftFastPath,
+        cluster.members.clone(),
+        "op-b",
+        t0,
+        &op_sk_b,
+    )
+    .unwrap();
+    let vb = VoterNode::new("node-3", cluster.voters[2].ed25519_sk_b64.clone(), shared_db_b.clone())
+        .with_authorized_operators(ops_b);
+    vb.provision_genesis_signed(&order_b).await.unwrap();
+    let _ = vb
+        .prepare_term(&PrepareTermRequest {
+            group_id: cluster.group_id.clone(),
+            epoch: 1,
+            term: 1,
+            leader_id: "c-p0".into(),
+            from_slot: 1,
+        })
+        .await
+        .unwrap();
+    // Vote on slot 3 in epoch 1 BEFORE installing epoch 2 transition at slot 2 -> unresolved lock!
+    let prop_s3 = LeaseProposal {
+        group_id: cluster.group_id.clone(),
+        lease_id: "lease-e1-s3".into(),
+        resource_key: "gpu:p0-bar:0".into(),
+        holder_node_id: "node-1".into(),
+        workload_id: "wl-3".into(),
+        fencing_epoch: 1,
+        issued_at_ms: t0,
+        expires_at_ms: t0 + 60_000,
+    };
+    let v_s3 = vb
+        .cast_vote(&VoteRequest::for_lease(1, 3, prop_s3.clone()).with_term(1, "c-p0", cert1.clone()))
+        .await
+        .unwrap();
+    let rec_b = vb.install_membership_epoch(&mdec, &prev_cfg).await.unwrap();
+    assert_eq!(rec_b.min_active_epoch, 1, "Unresolved post-transition lock keeps min_active_epoch==1");
+    assert_eq!(rec_b.barrier_slot, 2);
+
+    let guard_b = FencedResourceGuard::new(shared_db_b)
+        .with_clock_skew_policy(ClockSkewPolicy::bounded(0, 0));
+    // Slot 1 <= barrier 2 -> ALLOWED!
+    assert_eq!(
+        guard_b
+            .install_lease_authorized_by_voter_with_clocks_for_test(
+                &vb,
+                &lease_e1_s1,
+                Some("node-1"),
+                t0,
+                Instant::now(),
+            )
+            .await
+            .unwrap(),
+        1
+    );
+    // Slot 3 > barrier 2 -> REJECTED by EpochBarrier!
+    let v_s3_n2 = sign_vote_raw_in_term(
+        &cluster.group_id,
+        1,
+        1,
+        3,
+        &prop_s3.canonical_digest(),
+        "node-2",
+        &cluster.voters[1].ed25519_sk_b64,
+    )
+    .unwrap();
+    let lease_e1_s3 = FencedLease {
+        lease_id: prop_s3.lease_id.clone(),
+        group_id: prop_s3.group_id.clone(),
+        resource_key: prop_s3.resource_key.clone(),
+        holder_node_id: prop_s3.holder_node_id.clone(),
+        workload_id: prop_s3.workload_id.clone(),
+        fencing_epoch: 1,
+        issued_at_ms: t0,
+        expires_at_ms: t0 + 60_000,
+        qc: QuorumCertificate {
+            group_id: cluster.group_id.clone(),
+            epoch: 1,
+            term: 1,
+            slot: 3,
+            proposal_hash: prop_s3.canonical_digest(),
+            mode: ConsensusMode::CftFastPath,
+            votes: vec![v_s3, v_s3_n2],
+        },
+    };
+    let bar_err = guard_b
+        .install_lease_authorized_by_voter_with_clocks_for_test(
+            &vb,
+            &lease_e1_s3,
+            Some("node-1"),
+            t0,
+            Instant::now(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            bar_err.downcast_ref::<nexus_io::mesh::consensus::VoterRejectReason>(),
+            Some(nexus_io::mesh::consensus::VoterRejectReason::EpochBarrier { epoch: 1, barrier_slot: 2 })
+        ),
+        "Old-epoch lease QC beyond barrier MUST be rejected! Got {:?}",
+        bar_err
+    );
+
+    // 4. P0 Concurrency test: race `install_membership_epoch(1->2)` vs `install_lease_authorized_by_voter`
+    //    under shared `Arc<Database>` -> strictly linearized; after transition completes, stale epoch-1
+    //    lease is ALWAYS rejected!
+    for _ in 0..5 {
+        let race_db = Arc::new(Database::open_mem());
+        let (r_op_sk, r_op_pk) = nexus_db::auth::ed25519_generate_keypair();
+        let mut r_ops = HashMap::new();
+        r_ops.insert("op-r".to_string(), r_op_pk);
+        let r_order = GenesisProvisioningOrder::new_signed(
+            &cluster.group_id,
+            ConsensusMode::CftFastPath,
+            cluster.members.clone(),
+            "op-r",
+            t0,
+            &r_op_sk,
+        )
+        .unwrap();
+        let rv = VoterNode::new("node-1", cluster.voters[0].ed25519_sk_b64.clone(), race_db.clone())
+            .with_authorized_operators(r_ops);
+        rv.provision_genesis_signed(&r_order).await.unwrap();
+        let rg = FencedResourceGuard::new(race_db)
+            .with_clock_skew_policy(ClockSkewPolicy::bounded(0, 0));
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let (tr_res, _ins_res) = tokio::join!(
+            {
+                let b = barrier.clone();
+                let v = rv.clone();
+                let dec = mdec.clone();
+                let pc = prev_cfg.clone();
+                async move {
+                    b.wait().await;
+                    v.install_membership_epoch(&dec, &pc).await
+                }
+            },
+            {
+                let b = barrier.clone();
+                let v = rv.clone();
+                let g = rg.clone();
+                let l = lease_e1_s1.clone();
+                async move {
+                    b.wait().await;
+                    g.install_lease_authorized_by_voter_with_clocks_for_test(
+                        &v,
+                        &l,
+                        Some("node-1"),
+                        t0,
+                        Instant::now(),
+                    )
+                    .await
+                }
+            }
+        );
+        assert_eq!(tr_res.unwrap().min_active_epoch, 2);
+        // Once transition has committed, any subsequent install of epoch-1 lease MUST fail closed!
+        assert!(
+            rg.install_lease_authorized_by_voter_with_clocks_for_test(
+                &rv,
+                &lease_e1_s1,
+                Some("node-1"),
+                t0,
+                Instant::now(),
+            )
+            .await
+            .is_err(),
+            "After concurrent transition commits epoch 2, epoch-1 lease MUST be rejected!"
+        );
+    }
+}
+
+#[tokio::test]
+async fn m361_quorum_does_not_ignore_received_stale_authority() {
+    let cluster = spawn_test_cluster("pool:m361-stale", 3).await;
+    let raw = Arc::new(FramedPeerTransport::new(
+        cluster.peer_addrs.clone(),
+        Duration::from_millis(150),
+        MAX_RPC_FRAME_BYTES,
+        8,
+    ));
+    let (fault_chan, faults) = FaultInjectingChannel::new(raw);
+    let client = MeshConsensusClient::new(Arc::new(fault_chan), fast_wan_config());
+    let (mut coord, _) = CoordinationGroup::open_durable_with_verified_genesis(
+        Arc::new(Database::open_mem()),
+        &cluster.order,
+        &cluster.receipts,
+    )
+    .await
+    .unwrap();
+    let t0 = CoordinationGroup::now_ms();
+
+    // Establish term 1 across all 3 voters first
+    let cert1 = client
+        .prepare_term_for_coordinator(&mut coord, &cluster.peer_ids, "coord-a")
+        .await
+        .unwrap();
+    assert_eq!(cert1.term, 1);
+
+    // Advance ONLY node-1 to term 4 (no term-4 quorum exists!), and delay node-2 & node-3 by 40ms
+    // so node-1's StaleTerm(4) arrives BEFORE node-2 & node-3's valid term-1 votes (2/3 quorum)!
+    let _ = cluster.voters[0]
+        .prepare_term(&PrepareTermRequest {
+            group_id: cluster.group_id.clone(),
+            epoch: 1,
+            term: 4,
+            leader_id: "coord-rival".into(),
+            from_slot: 1,
+        })
+        .await
+        .unwrap();
+    {
+        let mut st = faults.write().unwrap();
+        st.delay_ms.insert("node-2".into(), 40);
+        st.delay_ms.insert("node-3".into(), 40);
+    }
+
+    let prop = LeaseProposal {
+        group_id: cluster.group_id.clone(),
+        lease_id: "lease-stale-obs".into(),
+        resource_key: "gpu:stale:0".into(),
+        holder_node_id: "node-1".into(),
+        workload_id: "wl-stale".into(),
+        fencing_epoch: 1,
+        issued_at_ms: t0,
+        expires_at_ms: t0 + 60_000,
+    };
+    let err = client
+        .propose_and_commit_lease_with_quorum(&mut coord, &cluster.peer_ids, "coord-a", &prop, t0)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ConsensusTransportError::StaleAuthority { highest_observed_term: Some(4), .. }),
+        "Quorum success MUST NOT ignore already-received StaleTerm(4) rejection! Got {:?}",
+        err
+    );
+    assert!(coord.active_term_cert.is_none());
+    assert_eq!(coord.current_term, 1, "Single voter's term-4 observation must not advance current_term");
+    assert_eq!(coord.highest_observed_term, 4);
+
+    // Same check for Phase-1 prepare_term_quorum: node-1 rejects term 2 with StaleTerm(4) before
+    // node-2 & node-3 return valid term-2 promises -> MUST return StaleAuthority!
+    let epoch1_cfg = MembershipEpochConfig {
+        mode: ConsensusMode::CftFastPath,
+        members: cluster
+            .members
+            .iter()
+            .cloned()
+            .map(|m| (m.node_id.clone(), m))
+            .collect(),
+    };
+    let p_err = client
+        .prepare_term_quorum(
+            &cluster.peer_ids,
+            PrepareTermRequest {
+                group_id: cluster.group_id.clone(),
+                epoch: 1,
+                term: 2,
+                leader_id: "coord-a".into(),
+                from_slot: 1,
+            },
+            &epoch1_cfg,
+            2,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(p_err, ConsensusTransportError::StaleAuthority { highest_observed_term: Some(4), .. }),
+        "Phase-1 prepare_term_quorum MUST NOT ignore already-received StaleTerm(4)! Got {:?}",
+        p_err
+    );
+}

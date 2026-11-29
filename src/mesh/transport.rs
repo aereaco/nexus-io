@@ -406,47 +406,53 @@ pub async fn dispatch_wire_request_authenticated(
             }
         }
         WireRequest::Execution(ExecutionRpc::InstallLeaseNow { lease }) => {
-            // P0 trust boundary: resolve authoritative membership for `(lease.group_id, lease.qc.epoch)`
-            // strictly from local verified durable state — NEVER from the caller!
-            let epoch_cfg = match voter
-                .installed_epoch_config(&lease.group_id, lease.qc.epoch)
+            // P0 trust boundary: atomically linearize active-epoch/barrier membership resolution,
+            // authenticated relay peer authorization, QC verification, durable resource-fence write,
+            // and local deadline publication under the shared `db.lock_tx()`!
+            match guard
+                .install_lease_authorized_by_voter(voter, &lease, authenticated_peer_node_id)
                 .await
             {
-                Ok(cfg) => cfg,
-                Err(e) => {
-                    return WireResponse::Err {
-                        message: format!(
-                            "Resource host rejected InstallLeaseNow: no locally trusted membership for ('{}', epoch={}): {}",
-                            lease.group_id, lease.qc.epoch, e
-                        ),
-                    };
-                }
-            };
-            let verified_grp = CoordinationGroup::from_verified_epoch_config(
-                lease.group_id.clone(),
-                lease.qc.epoch,
-                epoch_cfg,
-            );
-            match guard.install_lease_now(&lease, &verified_grp).await {
                 Ok(accepted_epoch) => WireResponse::ExecOk { accepted_epoch },
-                Err(e) => WireResponse::Err {
-                    message: e.to_string(),
-                },
+                Err(e) => {
+                    if let Some(reason) = e.downcast_ref::<VoterRejectReason>() {
+                        WireResponse::Rejected {
+                            reason: reason.clone(),
+                        }
+                    } else {
+                        WireResponse::Err {
+                            message: e.to_string(),
+                        }
+                    }
+                }
             }
         }
         WireRequest::Execution(ExecutionRpc::ExecLocalNow {
             resource_key,
             holder_node_id,
             fencing_epoch,
-        }) => match guard
-            .authorize_local_exec_now(&resource_key, &holder_node_id, fencing_epoch)
-            .await
-        {
-            Ok(accepted_epoch) => WireResponse::ExecOk { accepted_epoch },
-            Err(e) => WireResponse::Err {
-                message: e.to_string(),
-            },
-        },
+        }) => {
+            // Bind authenticated transport peer directly to `holder_node_id`!
+            if let Some(peer_nid) = authenticated_peer_node_id {
+                if peer_nid != holder_node_id {
+                    return WireResponse::Err {
+                        message: format!(
+                            "Execution caller identity mismatch: authenticated peer '{}' cannot execute as holder '{}'",
+                            peer_nid, holder_node_id
+                        ),
+                    };
+                }
+            }
+            match guard
+                .authorize_local_exec_now(&resource_key, &holder_node_id, fencing_epoch)
+                .await
+            {
+                Ok(accepted_epoch) => WireResponse::ExecOk { accepted_epoch },
+                Err(e) => WireResponse::Err {
+                    message: e.to_string(),
+                },
+            }
+        }
     }
 }
 
@@ -655,7 +661,8 @@ pub struct IrohConsensusProtocol {
     voter: Arc<VoterNode>,
     guard: Arc<FencedResourceGuard>,
     peer_identities: Arc<RwLock<HashMap<iroh::EndpointId, String>>>,
-    max_frame_bytes: usize,
+    limits: ServerTransportLimits,
+    conn_sem: Arc<Semaphore>,
 }
 
 #[cfg(feature = "storage-p2p")]
@@ -663,7 +670,7 @@ impl std::fmt::Debug for IrohConsensusProtocol {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("IrohConsensusProtocol")
             .field("voter_node_id", &self.voter.node_id)
-            .field("max_frame_bytes", &self.max_frame_bytes)
+            .field("limits", &self.limits)
             .finish()
     }
 }
@@ -676,11 +683,27 @@ impl IrohConsensusProtocol {
         peer_identities: HashMap<iroh::EndpointId, String>,
         max_frame_bytes: usize,
     ) -> Self {
+        let limits = ServerTransportLimits {
+            max_frame_bytes: max_frame_bytes.min(MAX_RPC_FRAME_BYTES),
+            ..ServerTransportLimits::default()
+        };
+        Self::with_limits(voter, guard, peer_identities, limits)
+    }
+
+    pub fn with_limits(
+        voter: Arc<VoterNode>,
+        guard: Arc<FencedResourceGuard>,
+        peer_identities: HashMap<iroh::EndpointId, String>,
+        mut limits: ServerTransportLimits,
+    ) -> Self {
+        limits.max_frame_bytes = limits.max_frame_bytes.min(MAX_RPC_FRAME_BYTES);
+        let max_conns = limits.max_concurrent_connections.max(1);
         Self {
             voter,
             guard,
             peer_identities: Arc::new(RwLock::new(peer_identities)),
-            max_frame_bytes: max_frame_bytes.min(MAX_RPC_FRAME_BYTES),
+            limits,
+            conn_sem: Arc::new(Semaphore::new(max_conns)),
         }
     }
 
@@ -715,6 +738,12 @@ impl iroh::protocol::ProtocolHandler for IrohConsensusProtocol {
         &self,
         connection: iroh::endpoint::Connection,
     ) -> std::result::Result<(), iroh::protocol::AcceptError> {
+        let _permit = self.conn_sem.clone().try_acquire_owned().map_err(|_| {
+            iroh::protocol::AcceptError::from_err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "Iroh consensus server concurrent connection limit reached",
+            ))
+        })?;
         let remote_id = connection.remote_id();
         let Some(peer_node_id) = self.authenticated_node_id(&remote_id) else {
             return Err(iroh::protocol::AcceptError::from_err(std::io::Error::new(
@@ -722,15 +751,32 @@ impl iroh::protocol::ProtocolHandler for IrohConsensusProtocol {
                 format!("Unauthorized Iroh peer '{}' rejected by consensus protocol", remote_id),
             )));
         };
-        let (mut send, mut recv) = connection.accept_bi().await?;
-        let env = read_bounded_frame::<_, WireRequest>(&mut recv, self.max_frame_bytes)
-            .await
-            .map_err(|e| {
-                iroh::protocol::AcceptError::from_err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    e.to_string(),
-                ))
-            })?;
+        let (mut send, mut recv) =
+            tokio::time::timeout(self.limits.read_timeout, connection.accept_bi())
+                .await
+                .map_err(|_| {
+                    iroh::protocol::AcceptError::from_err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "Iroh consensus stream accept deadline exceeded",
+                    ))
+                })??;
+        let env = tokio::time::timeout(
+            self.limits.read_timeout,
+            read_bounded_frame::<_, WireRequest>(&mut recv, self.limits.max_frame_bytes),
+        )
+        .await
+        .map_err(|_| {
+            iroh::protocol::AcceptError::from_err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "Iroh consensus frame read deadline exceeded",
+            ))
+        })?
+        .map_err(|e| {
+            iroh::protocol::AcceptError::from_err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                e.to_string(),
+            ))
+        })?;
         let body = dispatch_wire_request_authenticated(
             &self.voter,
             &self.guard,
@@ -743,18 +789,27 @@ impl iroh::protocol::ProtocolHandler for IrohConsensusProtocol {
             request_id: env.request_id,
             body,
         };
-        write_bounded_frame(&mut send, &reply, self.max_frame_bytes)
-            .await
-            .map_err(|e| {
-                iroh::protocol::AcceptError::from_err(std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    e.to_string(),
-                ))
-            })?;
+        tokio::time::timeout(
+            self.limits.write_timeout,
+            write_bounded_frame(&mut send, &reply, self.limits.max_frame_bytes),
+        )
+        .await
+        .map_err(|_| {
+            iroh::protocol::AcceptError::from_err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "Iroh consensus frame write deadline exceeded",
+            ))
+        })?
+        .map_err(|e| {
+            iroh::protocol::AcceptError::from_err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                e.to_string(),
+            ))
+        })?;
         let _ = send.finish();
         // Wait until the peer has acknowledged/consumed the reply stream (or closed the connection)
         // before returning from `ProtocolHandler::accept()`, which closes the QUIC connection.
-        let _ = tokio::time::timeout(Duration::from_secs(2), send.stopped()).await;
+        let _ = tokio::time::timeout(self.limits.write_timeout, send.stopped()).await;
         Ok(())
     }
 }
@@ -1172,6 +1227,9 @@ impl<C: ConsensusPeerChannel> MeshConsensusClient<C> {
                     }
                     if promises.len() >= quorum_size {
                         self.abort_and_drain(&mut set).await;
+                        if !rejections.is_empty() {
+                            return Err(build_stale_authority_err(rejections));
+                        }
                         return Ok(TermCertificate {
                             group_id: req.group_id,
                             epoch: req.epoch,
@@ -1293,6 +1351,9 @@ impl<C: ConsensusPeerChannel> MeshConsensusClient<C> {
                     }
                     if votes.len() >= quorum_size {
                         self.abort_and_drain(&mut set).await;
+                        if !rejections.is_empty() {
+                            return Err(build_stale_authority_err(rejections));
+                        }
                         return Ok(votes);
                     }
                     if votes.len() + remaining < quorum_size {

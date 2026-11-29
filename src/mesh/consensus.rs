@@ -1841,6 +1841,89 @@ impl VoterNode {
         Ok(genesis_digest)
     }
 
+    /// Internal helper called while the caller ALREADY holds `self.db.lock_tx().await`.
+    ///
+    /// Validates:
+    /// 1. Pinned `trusted_genesis_digest` exists and matches recomputed epoch-1 genesis digest.
+    /// 2. Contiguous, nonempty installed epochs `1..=epoch`.
+    /// 3. `epoch >= state.min_active_epoch` (rejects superseded historical epochs!).
+    /// 4. If `state.epoch_barriers.get(&epoch)` is `Some(&barrier_slot)`, rejects `qc_slot > barrier_slot`
+    ///    (preserving existing unresolved-lock semantics for `qc_slot <= barrier_slot`).
+    pub(crate) async fn resolve_execution_epoch_config_locked(
+        &self,
+        group_id: &str,
+        epoch: u64,
+        qc_slot: u64,
+    ) -> Result<MembershipEpochConfig> {
+        if epoch == 0 {
+            anyhow::bail!("Invalid membership epoch 0 for '{}'", group_id);
+        }
+        let state = self.load_term_state(group_id).await?.ok_or_else(|| {
+            anyhow!(
+                "Voter '{}' has no locally trusted membership state for '{}'",
+                self.node_id,
+                group_id
+            )
+        })?;
+        let pinned_gd = state.trusted_genesis_digest.as_deref().ok_or_else(|| {
+            GenesisAnchorError::MissingTrustedGenesisAnchor {
+                voter_node_id: self.node_id.clone(),
+                group_id: group_id.to_string(),
+            }
+        })?;
+        let e1_cfg = state.installed_epochs.get(&1).ok_or_else(|| {
+            anyhow!(
+                "Voter '{}' is missing verified epoch-1 genesis configuration for '{}'",
+                self.node_id,
+                group_id
+            )
+        })?;
+        let e1_members: Vec<GroupMember> = e1_cfg.members.values().cloned().collect();
+        let recomputed_gd = hash_genesis_config(group_id, e1_cfg.mode, &e1_members)?;
+        if recomputed_gd != pinned_gd {
+            return Err(GenesisAnchorError::AnchorMismatch {
+                voter_node_id: self.node_id.clone(),
+                group_id: group_id.to_string(),
+            }
+            .into());
+        }
+        if epoch < state.min_active_epoch {
+            return Err(VoterRejectReason::StaleEpoch {
+                min_active_epoch: state.min_active_epoch,
+            }
+            .into());
+        }
+        if let Some(&barrier_slot) = state.epoch_barriers.get(&epoch) {
+            if qc_slot > barrier_slot {
+                return Err(VoterRejectReason::EpochBarrier {
+                    epoch,
+                    barrier_slot,
+                }
+                .into());
+            }
+        }
+        for ep in 1..=epoch {
+            let Some(cfg) = state.installed_epochs.get(&ep) else {
+                anyhow::bail!(
+                    "Voter '{}' is missing contiguous membership epoch {} in verified chain for '{}' (requested {})",
+                    self.node_id,
+                    ep,
+                    group_id,
+                    epoch
+                );
+            };
+            if cfg.members.is_empty() {
+                anyhow::bail!(
+                    "Voter '{}' has empty membership configuration at epoch {} for '{}'",
+                    self.node_id,
+                    ep,
+                    group_id
+                );
+            }
+        }
+        Ok(state.installed_epochs[&epoch].clone())
+    }
+
     /// Read and validate the locally trusted, durable `MembershipEpochConfig` for `(group_id, epoch)`.
     ///
     /// Acquires `db.lock_tx()`, verifies that this voter holds a pinned `trusted_genesis_digest`,
@@ -3035,6 +3118,87 @@ impl FencedResourceGuard {
         group: &CoordinationGroup,
     ) -> Result<u64> {
         self.install_lease_internal(lease, group, now_ms(), std::time::Instant::now())
+            .await
+    }
+
+    /// Authoritative P0 execution-boundary installer: linearizes membership eligibility (`min_active_epoch`,
+    /// `epoch_barriers`), optional authenticated peer relay authorization, QC verification, durable
+    /// resource-fence write, and local monotonic deadline publication under ONE shared `db.lock_tx()`.
+    ///
+    /// Fails closed if `self.db` and `voter.db` are NOT the exact same `Arc<Database>` instance!
+    pub async fn install_lease_authorized_by_voter(
+        &self,
+        voter: &VoterNode,
+        lease: &FencedLease,
+        authenticated_peer_node_id: Option<&str>,
+    ) -> Result<u64> {
+        self.install_lease_authorized_by_voter_internal(
+            voter,
+            lease,
+            authenticated_peer_node_id,
+            now_ms(),
+            std::time::Instant::now(),
+        )
+        .await
+    }
+
+    /// Deterministic dual-clock entrypoint strictly for tests.
+    pub async fn install_lease_authorized_by_voter_with_clocks_for_test(
+        &self,
+        voter: &VoterNode,
+        lease: &FencedLease,
+        authenticated_peer_node_id: Option<&str>,
+        wall_now_ms: u64,
+        mono_now: std::time::Instant,
+    ) -> Result<u64> {
+        self.install_lease_authorized_by_voter_internal(
+            voter,
+            lease,
+            authenticated_peer_node_id,
+            wall_now_ms,
+            mono_now,
+        )
+        .await
+    }
+
+    async fn install_lease_authorized_by_voter_internal(
+        &self,
+        voter: &VoterNode,
+        lease: &FencedLease,
+        authenticated_peer_node_id: Option<&str>,
+        wall_now_ms: u64,
+        mono_now: std::time::Instant,
+    ) -> Result<u64> {
+        if !Arc::ptr_eq(&self.db, &voter.db) {
+            anyhow::bail!(
+                "FencedResourceGuard and VoterNode must share the exact same Arc<Database> instance for linearizable execution authorization"
+            );
+        }
+        // Hold the shared transaction lock across:
+        // 1. Active-epoch & epoch-barrier membership resolution,
+        // 2. Authenticated relay peer check against the locally verified active epoch,
+        // 3. QC + clock-policy verification, durable resource-fence persistence, and local cache publication!
+        let _tx = self.db.lock_tx().await;
+        let epoch_cfg = voter
+            .resolve_execution_epoch_config_locked(&lease.group_id, lease.qc.epoch, lease.qc.slot)
+            .await?;
+        if let Some(peer_nid) = authenticated_peer_node_id {
+            if peer_nid != lease.holder_node_id && !epoch_cfg.members.contains_key(peer_nid) {
+                anyhow::bail!(
+                    "Authenticated peer '{}' is neither lease holder '{}' nor an active member of ('{}', epoch={})",
+                    peer_nid,
+                    lease.holder_node_id,
+                    lease.group_id,
+                    lease.qc.epoch
+                );
+            }
+        }
+        let verified_grp = CoordinationGroup::from_verified_epoch_config(
+            lease.group_id.clone(),
+            lease.qc.epoch,
+            epoch_cfg,
+        );
+        self.install_lease_internal(lease, &verified_grp, wall_now_ms, mono_now)
             .await
     }
 
