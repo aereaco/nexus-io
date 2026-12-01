@@ -32,12 +32,13 @@ use crate::mesh::consensus::{
     verify_signed_vote_signature, verify_term_promise_signature, CoordinationGroup,
     EpochInstallReceipt, FencedLease, FencedResourceGuard, GenesisAgreementReceipt,
     GenesisProvisioningOrder, GroupMember, HostExecutionStopAttestation, LeaseProposal,
-    MembershipEpochConfig, MembershipTransitionDecision, PrepareTermRequest, SignedVote,
-    SlotProposal, TermCertificate, TermPromise, VoteRequest, VoterNode, VoterRejectReason,
+    LocalFenceInstallReceipt, MembershipEpochConfig, MembershipTransitionDecision,
+    PrepareTermRequest, SignedVote, SlotProposal, TermCertificate, TermPromise, VoteRequest,
+    VoterNode, VoterRejectReason,
 };
 use crate::mesh::resources::{
-    DurableReservationRecord, NodeAdvertisement, NodeCapacityAuthority, NodeReservation,
-    VerifiedReleaseProof,
+    CapacityOpContext, DurableReservationRecord, NodeAdvertisement, NodeCapacityAuthority,
+    NodeReservation, VerifiedReleaseProof,
 };
 
 /// Explicit wire protocol version verified on every incoming and outgoing RPC envelope.
@@ -115,6 +116,7 @@ pub enum ExecutionRpc {
 pub enum WireReleaseProof {
     FencingSuperseded {
         superseding_lease: FencedLease,
+        local_fence_receipt: LocalFenceInstallReceipt,
     },
     HostExecutionStopped {
         attestation: HostExecutionStopAttestation,
@@ -146,12 +148,14 @@ pub enum CapacityRpc {
     ReservedCapacity,
 }
 
-/// Coordinator-signed request targeting a physical node's `NodeCapacityAuthority`.
+/// Coordinator-signed request targeting a physical node's `NodeCapacityAuthority` with a signed,
+/// durably deduplicated `operation_id` (Milestone 4.1.1 P1.1).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SignedCapacityRequest {
     pub group_id: String,
     pub membership_epoch: u64,
     pub coordinator_node_id: String,
+    pub operation_id: String,
     pub rpc: CapacityRpc,
     pub signature_b64: String,
 }
@@ -161,6 +165,7 @@ impl SignedCapacityRequest {
         group_id: &str,
         membership_epoch: u64,
         coordinator_node_id: &str,
+        operation_id: &str,
         rpc: &CapacityRpc,
     ) -> Result<Vec<u8>> {
         let mut buf = Vec::with_capacity(256);
@@ -172,37 +177,65 @@ impl SignedCapacityRequest {
         push_str(&mut buf, group_id);
         buf.extend_from_slice(&membership_epoch.to_be_bytes());
         push_str(&mut buf, coordinator_node_id);
+        push_str(&mut buf, operation_id);
         let rpc_bytes = serde_json::to_vec(rpc)?;
         buf.extend_from_slice(&(rpc_bytes.len() as u32).to_be_bytes());
         buf.extend_from_slice(&rpc_bytes);
         Ok(buf)
     }
 
+    pub fn payload_digest(&self) -> Result<String> {
+        let payload = Self::canonical_payload(
+            &self.group_id,
+            self.membership_epoch,
+            &self.coordinator_node_id,
+            &self.operation_id,
+            &self.rpc,
+        )?;
+        Ok(blake3::hash(&payload).to_hex().to_string())
+    }
+
     pub fn sign(
         group_id: impl Into<String>,
         membership_epoch: u64,
         coordinator_node_id: impl Into<String>,
+        operation_id: impl Into<String>,
         rpc: CapacityRpc,
         coordinator_ed25519_sk_b64: &str,
     ) -> Result<Self> {
         let group_id = group_id.into();
         let coordinator_node_id = coordinator_node_id.into();
-        let payload = Self::canonical_payload(&group_id, membership_epoch, &coordinator_node_id, &rpc)?;
+        let operation_id = operation_id.into();
+        if operation_id.trim().is_empty() {
+            anyhow::bail!("SignedCapacityRequest requires a non-empty operation_id");
+        }
+        let payload = Self::canonical_payload(
+            &group_id,
+            membership_epoch,
+            &coordinator_node_id,
+            &operation_id,
+            &rpc,
+        )?;
         let signature_b64 = nexus_db::auth::ed25519_sign(coordinator_ed25519_sk_b64, &payload)?;
         Ok(Self {
             group_id,
             membership_epoch,
             coordinator_node_id,
+            operation_id,
             rpc,
             signature_b64,
         })
     }
 
     pub fn verify(&self, coordinator_ed25519_pk_b64: &str) -> Result<()> {
+        if self.operation_id.trim().is_empty() {
+            anyhow::bail!("SignedCapacityRequest requires a non-empty operation_id");
+        }
         let payload = Self::canonical_payload(
             &self.group_id,
             self.membership_epoch,
             &self.coordinator_node_id,
+            &self.operation_id,
             &self.rpc,
         )?;
         let ok = nexus_db::auth::ed25519_verify(
@@ -664,6 +697,20 @@ async fn dispatch_capacity_request_authenticated(
         };
     }
 
+    let payload_digest = match signed_req.payload_digest() {
+        Ok(d) => d,
+        Err(e) => {
+            return WireResponse::Err {
+                message: e.to_string(),
+            };
+        }
+    };
+    let op_ctx = CapacityOpContext {
+        coordinator_node_id: &signed_req.coordinator_node_id,
+        operation_id: &signed_req.operation_id,
+        payload_digest: &payload_digest,
+    };
+
     // Build an ephemeral locally-trusted CoordinationGroup strictly from the host's verified
     // durable epoch config (never trusting caller-supplied membership lists).
     let trusted_group = CoordinationGroup::from_verified_epoch_config(
@@ -680,13 +727,14 @@ async fn dispatch_capacity_request_authenticated(
             requested,
             hold_ttl_ms,
         } => match auth
-            .try_hold_capacity_now(
+            .try_hold_capacity_with_op_now(
                 &trusted_group,
                 &workload_id,
                 &resource_key,
                 &advertisement,
                 requested,
                 hold_ttl_ms,
+                op_ctx,
             )
             .await
         {
@@ -696,7 +744,7 @@ async fn dispatch_capacity_request_authenticated(
             },
         },
         CapacityRpc::BindLease { lease } => match auth
-            .bind_committed_lease_now(&trusted_group, &lease)
+            .bind_committed_lease_with_op_now(&trusted_group, &lease, op_ctx)
             .await
         {
             Ok(record) => WireResponse::ReservationOk { record },
@@ -706,22 +754,28 @@ async fn dispatch_capacity_request_authenticated(
         },
         CapacityRpc::Release { workload_id, proof } => {
             let res = match proof {
-                WireReleaseProof::FencingSuperseded { superseding_lease } => {
-                    auth.release_reservation_now(
+                WireReleaseProof::FencingSuperseded {
+                    superseding_lease,
+                    local_fence_receipt,
+                } => {
+                    auth.release_reservation_with_op_now(
                         &signed_req.group_id,
                         &workload_id,
                         VerifiedReleaseProof::FencingSuperseded {
                             group: &trusted_group,
                             superseding_lease: &superseding_lease,
+                            local_fence_receipt: &local_fence_receipt,
                         },
+                        op_ctx,
                     )
                     .await
                 }
                 WireReleaseProof::HostExecutionStopped { attestation } => {
-                    auth.release_reservation_now(
+                    auth.release_reservation_with_op_now(
                         &signed_req.group_id,
                         &workload_id,
                         VerifiedReleaseProof::HostExecutionStopped(&attestation),
+                        op_ctx,
                     )
                     .await
                 }
@@ -730,7 +784,7 @@ async fn dispatch_capacity_request_authenticated(
                     slot,
                     higher_term_cert,
                 } => {
-                    auth.release_reservation_now(
+                    auth.release_reservation_with_op_now(
                         &signed_req.group_id,
                         &workload_id,
                         VerifiedReleaseProof::PreCommitRejected {
@@ -739,6 +793,7 @@ async fn dispatch_capacity_request_authenticated(
                             higher_term_cert: &higher_term_cert,
                             epoch_cfg: &epoch_cfg,
                         },
+                        op_ctx,
                     )
                     .await
                 }

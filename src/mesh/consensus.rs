@@ -145,6 +145,143 @@ impl HostExecutionStopAttestation {
     }
 }
 
+/// Host execution supervisor hook required by `FencedResourceGuard::attest_execution_stopped()`.
+///
+/// Must confirm that the actual local workload/worker process bound to `(resource_key, workload_id,
+/// lease_id, lease_digest, fencing_epoch)` has terminated BEFORE execution authorization is revoked
+/// and `HostExecutionStopAttestation` is signed (Milestone 4.1.1 P0.2).
+pub trait ExecutionStopSupervisor: Send + Sync {
+    fn confirm_workload_stopped(
+        &self,
+        resource_key: &str,
+        workload_id: &str,
+        lease_id: &str,
+        lease_digest: &str,
+        fencing_epoch: u64,
+    ) -> Result<()>;
+}
+
+/// Cryptographically signed receipt proving that a physical resource host durably installed a
+/// superseding fencing epoch on `resource_key` and revoked any lower-epoch local execution
+/// authorization (Milestone 4.1.1 P0.3).
+///
+/// A superseding QC alone (especially one targeting another node) never proves the old host
+/// observed the higher fence; early capacity reclamation via `FencingSuperseded` requires this
+/// host-signed receipt verified against the node's enrolled host Ed25519 key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalFenceInstallReceipt {
+    pub node_id: String,
+    pub group_id: String,
+    pub resource_key: String,
+    pub installed_fencing_epoch: u64,
+    pub superseding_lease_id: String,
+    pub superseding_lease_digest: String,
+    pub installed_at_ms: u64,
+    pub signature: String,
+}
+
+impl LocalFenceInstallReceipt {
+    pub fn canonical_payload(&self) -> Result<Vec<u8>> {
+        let mut buf = Vec::with_capacity(256);
+        buf.extend_from_slice(b"NEXUS-LOCAL-FENCE-INSTALL-v1");
+        let push = |b: &mut Vec<u8>, s: &str| {
+            b.extend_from_slice(&(s.len() as u32).to_be_bytes());
+            b.extend_from_slice(s.as_bytes());
+        };
+        push(&mut buf, &self.node_id);
+        push(&mut buf, &self.group_id);
+        push(&mut buf, &self.resource_key);
+        buf.extend_from_slice(&self.installed_fencing_epoch.to_be_bytes());
+        push(&mut buf, &self.superseding_lease_id);
+        push(&mut buf, &self.superseding_lease_digest);
+        buf.extend_from_slice(&self.installed_at_ms.to_be_bytes());
+        Ok(buf)
+    }
+
+    pub fn verify_with_host_pubkey(&self, host_ed25519_pubkey: &str) -> Result<()> {
+        let payload = self.canonical_payload()?;
+        if !nexus_db::auth::ed25519_verify(host_ed25519_pubkey, &payload, &self.signature) {
+            anyhow::bail!(
+                "Invalid Ed25519 signature on LocalFenceInstallReceipt for resource '{}' (epoch={}) on node '{}'",
+                self.resource_key,
+                self.installed_fencing_epoch,
+                self.node_id
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Opaque, non-forgeable verified durable recovery snapshot of a single coordination group
+/// (Milestone 4.1.1 P0.4).
+///
+/// All fields are strictly private and this type is constructible ONLY via
+/// `CoordinationGroup::build_verified_recovery_snapshot(db, voter, group_id)`, which validates:
+/// 1. The group's genesis anchor and contiguous `1..=active_epoch` membership chain against the
+///    local `VoterNode`'s pinned `trusted_genesis_digest` and `installed_epochs`.
+/// 2. The ENTIRE durable `sys_mesh_decision_log` history (no malformed records, no slot gaps,
+///    no conflicting slot decisions, every historical QC cryptographically verified against its
+///    historical epoch config).
+/// 3. Exact agreement between the durable active `sys_mesh_membership` tip and the verified chain.
+#[derive(Clone)]
+pub struct VerifiedGroupRecoverySnapshot {
+    group_id: String,
+    genesis_digest: String,
+    active_epoch: u64,
+    membership_history: HashMap<u64, MembershipEpochConfig>,
+    committed_leases: Vec<FencedLease>,
+}
+
+impl VerifiedGroupRecoverySnapshot {
+    pub fn group_id(&self) -> &str {
+        &self.group_id
+    }
+
+    pub fn genesis_digest(&self) -> &str {
+        &self.genesis_digest
+    }
+
+    pub fn active_epoch(&self) -> u64 {
+        self.active_epoch
+    }
+
+    pub fn committed_leases(&self) -> &[FencedLease] {
+        &self.committed_leases
+    }
+
+    /// Cryptographically verify a lease's QC against its locally trusted historical epoch config.
+    pub fn verify_lease_qc(&self, lease: &FencedLease) -> Result<()> {
+        if lease.group_id != self.group_id {
+            anyhow::bail!(
+                "Lease group_id '{}' does not match verified recovery snapshot '{}'",
+                lease.group_id,
+                self.group_id
+            );
+        }
+        let cfg = self.membership_history.get(&lease.qc.epoch).ok_or_else(|| {
+            anyhow!(
+                "Verified recovery snapshot '{}' has no trusted membership config for epoch {}",
+                self.group_id,
+                lease.qc.epoch
+            )
+        })?;
+        let grp = CoordinationGroup::from_verified_epoch_config(
+            self.group_id.clone(),
+            lease.qc.epoch,
+            cfg.clone(),
+        );
+        grp.verify_qc(&lease.qc)?;
+        if lease.qc.proposal_hash != lease.canonical_digest() {
+            anyhow::bail!(
+                "Lease '{}' QC proposal_hash mismatch in verified recovery snapshot '{}'",
+                lease.lease_id,
+                self.group_id
+            );
+        }
+        Ok(())
+    }
+}
+
 /// Canonical source of lease authority & validity fields persisted alongside durable voter locks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeaseProposal {
@@ -3331,41 +3468,186 @@ impl FencedResourceGuard {
             .await
     }
 
-    /// Invalidate this host's local execution deadline for `lease` and produce a signed
-    /// `HostExecutionStopAttestation` (`NEXUS-HOST-EXEC-STOP-v1`) using the host's Ed25519 key.
+    /// Install a superseding lease via the linearizable voter-authorized path and, ONLY AFTER
+    /// durable fence persistence and lower-epoch local authorization revocation succeed, sign a
+    /// `LocalFenceInstallReceipt` (`NEXUS-LOCAL-FENCE-INSTALL-v1`) using `voter`'s host key
+    /// (Milestone 4.1.1 P0.3).
+    pub async fn install_lease_and_attest_fence_authorized_by_voter(
+        &self,
+        voter: &VoterNode,
+        lease: &FencedLease,
+        authenticated_peer_node_id: Option<&str>,
+    ) -> Result<(u64, LocalFenceInstallReceipt)> {
+        self.install_lease_and_attest_fence_authorized_by_voter_with_clocks_for_test(
+            voter,
+            lease,
+            authenticated_peer_node_id,
+            now_ms(),
+            std::time::Instant::now(),
+        )
+        .await
+    }
+
+    /// Deterministic dual-clock variant strictly for tests.
+    pub async fn install_lease_and_attest_fence_authorized_by_voter_with_clocks_for_test(
+        &self,
+        voter: &VoterNode,
+        lease: &FencedLease,
+        authenticated_peer_node_id: Option<&str>,
+        wall_now_ms: u64,
+        mono_now: std::time::Instant,
+    ) -> Result<(u64, LocalFenceInstallReceipt)> {
+        let installed_epoch = self
+            .install_lease_authorized_by_voter_internal(
+                voter,
+                lease,
+                authenticated_peer_node_id,
+                wall_now_ms,
+                mono_now,
+            )
+            .await?;
+        if installed_epoch < lease.fencing_epoch {
+            anyhow::bail!(
+                "Installed fencing epoch {} is below superseding lease fencing epoch {}",
+                installed_epoch,
+                lease.fencing_epoch
+            );
+        }
+        let mut receipt = LocalFenceInstallReceipt {
+            node_id: voter.node_id.clone(),
+            group_id: lease.group_id.clone(),
+            resource_key: lease.resource_key.clone(),
+            installed_fencing_epoch: installed_epoch,
+            superseding_lease_id: lease.lease_id.clone(),
+            superseding_lease_digest: lease.canonical_digest(),
+            installed_at_ms: wall_now_ms,
+            signature: String::new(),
+        };
+        let payload = receipt.canonical_payload()?;
+        receipt.signature = nexus_db::auth::ed25519_sign(&voter.ed25519_sk_b64, &payload)?;
+        Ok((installed_epoch, receipt))
+    }
+
+    /// Produce a signed `HostExecutionStopAttestation` (`NEXUS-HOST-EXEC-STOP-v1`) ONLY AFTER:
+    /// 1. Verifying this guard shares the exact same `Arc<Database>` as `voter` and holds an
+    ///    active local execution authorization entry matching the exact `lease` (`lease_id`,
+    ///    `lease_digest`, `holder_node_id`, `fencing_epoch`, active `monotonic_deadline`).
+    /// 2. Receiving explicit confirmation from `supervisor.confirm_workload_stopped(...)` bound
+    ///    to the exact lease identity that the workload has actually stopped.
+    /// 3. Revoking the local monotonic execution deadline (failing closed on poisoned locks or
+    ///    concurrent state changes).
+    /// 4. Signing the attestation with `voter.ed25519_sk_b64`.
     ///
-    /// Note: invalidating the local deadline stops further authorized execution on this guard;
-    /// callers must ensure all local worker processes for the workload have halted before calling.
+    /// If any step fails, no attestation is emitted and capacity remains conservatively reserved.
     pub async fn attest_execution_stopped(
         &self,
-        node_id: &str,
-        host_ed25519_sk_b64: &str,
+        supervisor: &dyn ExecutionStopSupervisor,
+        voter: &VoterNode,
         lease: &FencedLease,
     ) -> Result<HostExecutionStopAttestation> {
-        let stopped_at_ms = now_ms();
+        if !Arc::ptr_eq(&self.db, &voter.db) {
+            anyhow::bail!(
+                "FencedResourceGuard and VoterNode must share the exact same Arc<Database> for execution-stop attestation"
+            );
+        }
+        if lease.holder_node_id != voter.node_id {
+            anyhow::bail!(
+                "Cannot attest execution stop on host '{}': lease '{}' is held by '{}'",
+                voter.node_id,
+                lease.lease_id,
+                lease.holder_node_id
+            );
+        }
+        let digest = lease.canonical_digest();
         let _guard = FENCE_STRIPES[fence_stripe_idx(&lease.resource_key)]
             .lock()
             .await;
-        if let Ok(mut map) = self.local_accepted.write() {
-            if let Some(entry) = map.get_mut(&lease.resource_key) {
-                if entry.rec.lease_digest == lease.canonical_digest() {
-                    entry.monotonic_deadline = None;
-                }
+
+        // 1. Fail closed unless the exact active lease is currently authorized on this guard.
+        {
+            let map = self.local_accepted.read().map_err(|_| {
+                anyhow!(
+                    "FencedResourceGuard local_accepted lock poisoned on '{}'; failing closed",
+                    voter.node_id
+                )
+            })?;
+            let Some(entry) = map.get(&lease.resource_key) else {
+                anyhow::bail!(
+                    "No local accepted execution entry exists for resource '{}' on host '{}'",
+                    lease.resource_key,
+                    voter.node_id
+                );
+            };
+            if entry.rec.lease_digest != digest
+                || entry.rec.lease_id != lease.lease_id
+                || entry.rec.holder_node_id != lease.holder_node_id
+                || entry.rec.highest_epoch != lease.fencing_epoch
+                || entry.monotonic_deadline.is_none()
+            {
+                anyhow::bail!(
+                    "Active local execution entry for '{}' on host '{}' does not match lease '{}' (epoch={})",
+                    lease.resource_key,
+                    voter.node_id,
+                    lease.lease_id,
+                    lease.fencing_epoch
+                );
             }
         }
+
+        // 2. Host execution supervisor MUST confirm the actual workload bound to this exact lease
+        //    has stopped BEFORE we revoke local authorization and sign the attestation!
+        supervisor.confirm_workload_stopped(
+            &lease.resource_key,
+            &lease.workload_id,
+            &lease.lease_id,
+            &digest,
+            lease.fencing_epoch,
+        )?;
+
+        // 3. Revoke the local execution authorization entry (failing closed on poison/mismatch).
+        {
+            let mut map = self.local_accepted.write().map_err(|_| {
+                anyhow!(
+                    "FencedResourceGuard local_accepted lock poisoned during revocation on '{}'; failing closed",
+                    voter.node_id
+                )
+            })?;
+            let Some(entry) = map.get_mut(&lease.resource_key) else {
+                anyhow::bail!(
+                    "Local accepted execution entry for '{}' vanished before revocation on host '{}'",
+                    lease.resource_key,
+                    voter.node_id
+                );
+            };
+            if entry.rec.lease_digest != digest
+                || entry.rec.lease_id != lease.lease_id
+                || entry.rec.holder_node_id != lease.holder_node_id
+                || entry.rec.highest_epoch != lease.fencing_epoch
+            {
+                anyhow::bail!(
+                    "Local accepted execution entry for '{}' changed concurrently before revocation on host '{}'",
+                    lease.resource_key,
+                    voter.node_id
+                );
+            }
+            entry.monotonic_deadline = None;
+        }
+
+        // 4. Sign the attestation strictly after supervisor confirmation & local revocation.
+        let stopped_at_ms = now_ms();
         let mut att = HostExecutionStopAttestation {
-            node_id: node_id.to_string(),
+            node_id: voter.node_id.clone(),
             group_id: lease.group_id.clone(),
             workload_id: lease.workload_id.clone(),
             resource_key: lease.resource_key.clone(),
             lease_id: lease.lease_id.clone(),
-            lease_digest: lease.canonical_digest(),
+            lease_digest: digest,
             fencing_epoch: lease.fencing_epoch,
             stopped_at_ms,
             signature: String::new(),
         };
         let payload = att.canonical_payload()?;
-        att.signature = nexus_db::auth::ed25519_sign(host_ed25519_sk_b64, &payload)?;
+        att.signature = nexus_db::auth::ed25519_sign(&voter.ed25519_sk_b64, &payload)?;
         Ok(att)
     }
 
@@ -3813,6 +4095,192 @@ impl CoordinationGroup {
         group_id: impl Into<String>,
     ) -> Result<Self> {
         Self::open_durable_internal(db, group_id.into(), None).await
+    }
+
+    /// Construct an opaque, non-forgeable `VerifiedGroupRecoverySnapshot` for `group_id` by
+    /// validating the ENTIRE durable decision history and anchoring the membership chain to the
+    /// local `voter`'s pinned `trusted_genesis_digest` and `installed_epochs` (Milestone 4.1.1 P0.4).
+    ///
+    /// Fails closed on:
+    /// - Missing or mismatched locally pinned `trusted_genesis_digest` on `voter`
+    /// - Any mismatch between the durable active `sys_mesh_membership` tip and the verified chain
+    /// - Any malformed record, slot gap (`1..=max_slot`), duplicate/conflicting slot decision, or
+    ///   invalid historical QC in `sys_mesh_decision_log`
+    pub async fn build_verified_recovery_snapshot(
+        db: Arc<Database>,
+        voter: &VoterNode,
+        group_id: &str,
+    ) -> Result<VerifiedGroupRecoverySnapshot> {
+        // 1. Load & validate the durable group membership chain, active tip, and all QCs via
+        //    recovery-only durable open (never initializes fresh state).
+        let group = Self::open_existing_durable(db.clone(), group_id).await?;
+
+        // 2. Anchor to this host's locally trusted durable VoterNode state!
+        let voter_state = {
+            let _vtx = voter.db.lock_tx().await;
+            voter.load_term_state(group_id).await?.ok_or_else(|| {
+                anyhow!(
+                    "Voter '{}' has no locally trusted membership state for group '{}'",
+                    voter.node_id,
+                    group_id
+                )
+            })?
+        };
+        let pinned_gd = voter_state.trusted_genesis_digest.as_deref().ok_or_else(|| {
+            GenesisAnchorError::MissingTrustedGenesisAnchor {
+                voter_node_id: voter.node_id.clone(),
+                group_id: group_id.to_string(),
+            }
+        })?;
+        let voter_e1 = voter_state.installed_epochs.get(&1).ok_or_else(|| {
+            anyhow!(
+                "Voter '{}' is missing epoch-1 genesis config for '{}'",
+                voter.node_id,
+                group_id
+            )
+        })?;
+        let voter_e1_members: Vec<GroupMember> = voter_e1.members.values().cloned().collect();
+        if hash_genesis_config(group_id, voter_e1.mode, &voter_e1_members)? != pinned_gd {
+            return Err(GenesisAnchorError::AnchorMismatch {
+                voter_node_id: voter.node_id.clone(),
+                group_id: group_id.to_string(),
+            }
+            .into());
+        }
+        let grp_e1 = group.membership_history.get(&1).ok_or_else(|| {
+            anyhow!("Durable group '{}' is missing epoch-1 membership history", group_id)
+        })?;
+        let grp_e1_members: Vec<GroupMember> = grp_e1.members.values().cloned().collect();
+        let grp_gd = hash_genesis_config(group_id, grp_e1.mode, &grp_e1_members)?;
+        if grp_gd != pinned_gd {
+            anyhow::bail!(
+                "Durable group '{}' genesis digest '{}' does not match local voter pinned anchor '{}'",
+                group_id,
+                grp_gd,
+                pinned_gd
+            );
+        }
+        if group.membership_epoch < voter_state.min_active_epoch {
+            anyhow::bail!(
+                "Durable group '{}' active epoch {} lags behind local voter min_active_epoch {}",
+                group_id,
+                group.membership_epoch,
+                voter_state.min_active_epoch
+            );
+        }
+        for ep in 1..=voter_state.min_active_epoch {
+            let Some(vcfg) = voter_state.installed_epochs.get(&ep) else {
+                anyhow::bail!(
+                    "Voter '{}' is missing contiguous epoch {} for '{}'",
+                    voter.node_id,
+                    ep,
+                    group_id
+                );
+            };
+            let Some(gcfg) = group.membership_history.get(&ep) else {
+                anyhow::bail!(
+                    "Durable group '{}' is missing verified epoch {} in membership history",
+                    group_id,
+                    ep
+                );
+            };
+            if gcfg != vcfg {
+                anyhow::bail!(
+                    "Durable group '{}' epoch {} config disagrees with locally trusted voter config",
+                    group_id,
+                    ep
+                );
+            }
+        }
+
+        // 3. Independently verify complete, contiguous, conflict-free durable decision history!
+        let mut lresp = db
+            .client
+            .query("SELECT * FROM sys_mesh_decision_log")
+            .await
+            .map_err(|e| anyhow!("Failed reading sys_mesh_decision_log for '{}': {}", group_id, e))?;
+        let lrows: Vec<serde_json::Value> = lresp.take(0).map_err(|e| {
+            anyhow!(
+                "Failed decoding sys_mesh_decision_log rows for '{}': {}",
+                group_id,
+                e
+            )
+        })?;
+        let mut seen_slots: HashMap<u64, String> = HashMap::new();
+        let mut max_slot: u64 = 0;
+        let mut latest_lease_by_resource: HashMap<String, FencedLease> = HashMap::new();
+        for v in lrows {
+            match decision_row_group_id(&v) {
+                Some(row_gid) if row_gid != group_id => continue,
+                Some(_) => {}
+                None => {
+                    anyhow::bail!(
+                        "Malformed/ambiguous decision record without group_id in sys_mesh_decision_log during recovery snapshot of '{}'",
+                        group_id
+                    );
+                }
+            }
+            let decision = parse_durable_slot_decision(v).map_err(|e| {
+                anyhow!(
+                    "Malformed durable decision record for '{}' during recovery snapshot: {}",
+                    group_id,
+                    e
+                )
+            })?;
+            group.validate_durable_slot_decision(&decision, None)?;
+            let slot = decision.qc().slot;
+            let digest = decision.qc().proposal_hash.clone();
+            if let Some(prev_digest) = seen_slots.insert(slot, digest.clone()) {
+                anyhow::bail!(
+                    "Duplicate/conflicting durable decision for '{}' at slot {} (existing={}, seen={})",
+                    group_id,
+                    slot,
+                    prev_digest,
+                    digest
+                );
+            }
+            max_slot = max_slot.max(slot);
+            if let DurableSlotDecision::Lease(lease) = decision {
+                let replace = latest_lease_by_resource
+                    .get(&lease.resource_key)
+                    .map(|cur| lease.fencing_epoch > cur.fencing_epoch)
+                    .unwrap_or(true);
+                if replace {
+                    latest_lease_by_resource.insert(lease.resource_key.clone(), lease);
+                }
+            }
+        }
+        // Require strictly contiguous slot history `1..=max_slot` with ZERO gaps!
+        for s in 1..=max_slot {
+            if !seen_slots.contains_key(&s) {
+                anyhow::bail!(
+                    "Incomplete durable decision history for '{}': missing slot {} (max_slot={})",
+                    group_id,
+                    s,
+                    max_slot
+                );
+            }
+        }
+        if max_slot > 0 && group.next_slot != max_slot.saturating_add(1) {
+            anyhow::bail!(
+                "Durable group '{}' next_slot {} disagrees with complete decision history max_slot {} (expected {})",
+                group_id,
+                group.next_slot,
+                max_slot,
+                max_slot.saturating_add(1)
+            );
+        }
+
+        let mut committed_leases: Vec<FencedLease> = latest_lease_by_resource.into_values().collect();
+        committed_leases.sort_by(|a, b| a.resource_key.cmp(&b.resource_key));
+
+        Ok(VerifiedGroupRecoverySnapshot {
+            group_id: group_id.to_string(),
+            genesis_digest: pinned_gd.to_string(),
+            active_epoch: group.membership_epoch,
+            membership_history: group.membership_history,
+            committed_leases,
+        })
     }
 
     async fn open_durable_internal(

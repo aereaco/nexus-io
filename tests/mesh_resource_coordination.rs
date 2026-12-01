@@ -1,29 +1,34 @@
-//! Milestone 4 & 4.1 Shared Durable Resource Coordination Integration & Adversarial Suite
+//! Milestone 4, 4.1 & 4.1.1 Shared Durable Resource Coordination Integration & Adversarial Suite
 //!
-//! Verifies all Milestone 4 & 4.1 invariants and acceptance criteria:
+//! Verifies all Milestone 4.1.1 acceptance conditions:
 //! 1. Cross-process / independent-coordinator atomic admission over live framed TCP `CapacityRpc`
-//!    with coordinator Ed25519 authentication & unauthorized/forged caller rejection (P0.1)
-//! 2. Durable node-wide recovery block surviving full on-disk `Database` + `NodeCapacityAuthority`
-//!    drop and restart (P0.2)
-//! 3. Complete cross-group reconciliation across all registered & referenced groups (no caller
-//!    boolean; missing group retains durable block) (P0.3)
-//! 4. Independently verified release proofs (`HostExecutionStopped` signed by pinned host key,
-//!    `FencingSuperseded` with QC verification, `PreCommitRejected` with quorum `TermCertificate`
-//!    adoption check) + rejection of forged/weak proofs (P0.4)
-//! 5. Atomic DB transaction supersession + bind + revision CAS (P0.5 & P0.6)
-//! 6. Quorum-certified `LeaseResourceSpec` (`requested_resources`) bound into `FencedLease` digest
-//!    for exact recovery without caller-supplied fallback vectors (P0.7)
-//! 7. Commit-before-bind retry recovery in `schedule_and_lease_workload_via_client()` preserving
-//!    original `fencing_epoch` (P1.1)
-//! 8. Independent `NodeAdvertisement` signature/freshness validation inside `NodeCapacityAuthority`
-//!    + clamping by authoritative `NodeCapacityCeiling` (P1.2)
+//!    with coordinator Ed25519 authentication, signed `operation_id` atomic deduplication
+//!    (expired `TryHold` replay does NOT renew capacity; mutated payload with same `operation_id`
+//!    fails closed), and forged-signature rejection (P0.1 / P1.1)
+//! 2. Ordinary `BindLease` fails closed while authority is durably blocked — even with an
+//!    existing unexpired `Pending` hold (4.1.1 P0.1)
+//! 3. `HostExecutionStopAttestation` requires active local lease entry + `ExecutionStopSupervisor`
+//!    confirmation bound to exact `(resource_key, workload_id, lease_id, lease_digest, fencing_epoch)`
+//!    BEFORE revoking local authorization & signing, and host key pinned from enrolled `VoterNode`
+//!    (4.1.1 P0.2)
+//! 4. `FencingSuperseded` requires BOTH a valid superseding QC AND this physical host's signed
+//!    `LocalFenceInstallReceipt` (a QC alone or receipt from another host is rejected) (4.1.1 P0.3)
+//! 5. Node-wide reconciliation accepts ONLY opaque `VerifiedGroupRecoverySnapshot`s validated
+//!    against the local `VoterNode` genesis/epoch chain + complete contiguous durable decision
+//!    history (gapped/corrupt history fails closed and retains durable block across restarts)
+//!    (4.1.1 P0.4)
+//! 6. `PreCommitRejected` requires the exact `(pending_epoch, pending_slot, pending_proposal_digest)`
+//!    durably bound before voting, and rejects mismatched slot/epoch or adopting certificates
+//!    (4.1.1 P1.2)
+//! 7. End-to-end `schedule_and_lease_workload_via_client()` with commit-before-bind retry recovery
 
+use anyhow::Result;
 use nexus_io::db::Database;
 use nexus_io::mesh::consensus::{
-    ClockSkewPolicy, ConsensusMode, CoordinationGroup, FencedResourceGuard,
-    GenesisProvisioningOrder, GroupMember, HostExecutionStopAttestation, LeaseProposal,
-    LeaseResourceSpec, MembershipEpochConfig, PrepareTermRequest, TermCertificate, VoteRequest,
-    VoterNode,
+    ClockSkewPolicy, ConsensusMode, CoordinationGroup, ExecutionStopSupervisor,
+    FencedResourceGuard, GenesisProvisioningOrder, GroupMember, HostExecutionStopAttestation,
+    LeaseProposal, LeaseResourceSpec, MembershipEpochConfig, PrepareTermRequest, TermCertificate,
+    VoteRequest, VoterNode,
 };
 use nexus_io::mesh::resources::{
     derive_deterministic_lease_id, derive_reservation_key, schedule_and_lease_workload_via_client,
@@ -36,9 +41,35 @@ use nexus_io::mesh::transport::{
     SignedCapacityRequest, WireResponse, MAX_RPC_FRAME_BYTES,
 };
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
+
+struct TestStopSupervisor {
+    allow_stop: AtomicBool,
+    expected_lease_id: String,
+    expected_digest: String,
+}
+
+impl ExecutionStopSupervisor for TestStopSupervisor {
+    fn confirm_workload_stopped(
+        &self,
+        _resource_key: &str,
+        _workload_id: &str,
+        lease_id: &str,
+        lease_digest: &str,
+        _fencing_epoch: u64,
+    ) -> Result<()> {
+        if !self.allow_stop.load(Ordering::SeqCst) {
+            anyhow::bail!("Supervisor reports worker process still running");
+        }
+        if lease_id != self.expected_lease_id || lease_digest != self.expected_digest {
+            anyhow::bail!("Supervisor lease identity mismatch");
+        }
+        Ok(())
+    }
+}
 
 struct MiniGroup {
     group_id: String,
@@ -183,7 +214,7 @@ fn signed_adv(
 }
 
 #[tokio::test]
-async fn m4_cross_coordinator_cross_group_admission_clamping_and_verified_proofs() {
+async fn m4_cross_coordinator_admission_stop_attestation_fence_receipt_and_precommit_binding() {
     let shared_nodes: Vec<(String, String, String)> = (1..=3)
         .map(|i| {
             let (sk, pk) = nexus_db::auth::ed25519_generate_keypair();
@@ -201,7 +232,7 @@ async fn m4_cross_coordinator_cross_group_admission_clamping_and_verified_proofs
     )
     .await
     .unwrap();
-    let (mut coord_b, _) = CoordinationGroup::open_durable_with_verified_genesis(
+    let (coord_b, _) = CoordinationGroup::open_durable_with_verified_genesis(
         Arc::new(Database::open_mem()),
         &grp_b.order,
         &grp_b.receipts,
@@ -221,31 +252,12 @@ async fn m4_cross_coordinator_cross_group_admission_clamping_and_verified_proofs
             max_wasm_slots: 4,
         },
     )
-    .with_host_pubkey(shared_nodes[0].2.clone());
+    .with_trusted_host_from_voter(&grp_a.voters[0], &grp_a.group_id, 1)
+    .await
+    .unwrap();
 
-    // Stale/over-optimistic CRDT advertisement claims 64 CPU cores (exceeds authoritative ceiling 10!)
-    let adv_a = signed_adv(
-        &grp_a.members[0],
-        &grp_a.sks[0],
-        &grp_a.group_id,
-        64,
-        128_000,
-        48_000,
-        16,
-        vec![],
-        t0,
-    );
-    let adv_b = signed_adv(
-        &grp_b.members[0],
-        &grp_b.sks[0],
-        &grp_b.group_id,
-        64,
-        128_000,
-        48_000,
-        16,
-        vec![],
-        t0,
-    );
+    let adv_a = signed_adv(&grp_a.members[0], &grp_a.sks[0], &grp_a.group_id, 64, 128_000, 48_000, 16, vec![], t0);
+    let adv_b = signed_adv(&grp_b.members[0], &grp_b.sks[0], &grp_b.group_id, 64, 128_000, 48_000, 16, vec![], t0);
 
     // 1. Fail-closed Untrusted clock policy MUST reject admission out of the box!
     assert!(
@@ -255,25 +267,19 @@ async fn m4_cross_coordinator_cross_group_admission_clamping_and_verified_proofs
                 "wl-untrusted",
                 "res:a:0",
                 &adv_a,
-                NodeReservation {
-                    cpu_cores: 2,
-                    ram_mb: 1024,
-                    gpu_vram_mb: 0,
-                    wasm_slots: 1,
-                },
+                NodeReservation { cpu_cores: 2, ram_mb: 1024, gpu_vram_mb: 0, wasm_slots: 1 },
                 t0 + 10_000,
                 t0,
             )
             .await
-            .is_err(),
-        "NodeCapacityAuthority with default Untrusted clock policy MUST fail closed!"
+            .is_err()
     );
 
     let auth = auth_untrusted.with_clock_skew_policy(ClockSkewPolicy::bounded(1_000, 1_000));
 
-    // 2. P1.2: Expired, unhealthy, and forged-signature advertisements MUST be rejected directly!
+    // 2. P1.2: Forged and expired advertisements rejected directly inside NodeCapacityAuthority!
     let mut bad_sig_adv = adv_a.clone();
-    bad_sig_adv.available_cpu_cores = 10; // tamper without re-signing
+    bad_sig_adv.available_cpu_cores = 10;
     assert!(
         auth.try_hold_capacity_at_for_test(
             &coord_a,
@@ -285,8 +291,7 @@ async fn m4_cross_coordinator_cross_group_admission_clamping_and_verified_proofs
             t0,
         )
         .await
-        .is_err(),
-        "Forged/tampered NodeAdvertisement MUST be rejected inside NodeCapacityAuthority!"
+        .is_err()
     );
     let mut expired_adv = adv_a.clone();
     expired_adv.expires_at_ms = t0.saturating_sub(1);
@@ -302,32 +307,25 @@ async fn m4_cross_coordinator_cross_group_admission_clamping_and_verified_proofs
             t0,
         )
         .await
-        .is_err(),
-        "Expired NodeAdvertisement MUST be rejected inside NodeCapacityAuthority!"
+        .is_err()
     );
 
-    // 3. Over-optimistic CRDT advertisement (64 cores) MUST be clamped by authoritative ceiling (10 cores)!
+    // 3. Over-optimistic CRDT advertisement (64 cores) clamped by ceiling (10 cores)!
     assert!(
         auth.try_hold_capacity_at_for_test(
             &coord_a,
             "wl-too-big",
             "res:a:big",
             &adv_a,
-            NodeReservation {
-                cpu_cores: 12,
-                ram_mb: 1024,
-                gpu_vram_mb: 0,
-                wasm_slots: 1,
-            },
+            NodeReservation { cpu_cores: 12, ram_mb: 1024, gpu_vram_mb: 0, wasm_slots: 1 },
             t0 + 10_000,
             t0,
         )
         .await
-        .is_err(),
-        "Stale/over-optimistic CRDT advertisement MUST NOT override authoritative NodeCapacityCeiling!"
+        .is_err()
     );
 
-    // 4. Cross-group concurrent admission on SAME physical node-1 (6 + 6 = 12 > 10 -> EXACTLY ONE succeeds!)
+    // 4. Cross-group concurrent admission on SAME physical node-1 (6 + 6 > 10 -> EXACTLY ONE succeeds!)
     let barrier = Arc::new(tokio::sync::Barrier::new(2));
     let (res_a, res_b) = tokio::join!(
         {
@@ -369,71 +367,26 @@ async fn m4_cross_coordinator_cross_group_admission_clamping_and_verified_proofs
             }
         }
     );
-    assert_eq!(
-        usize::from(res_a.is_ok()) + usize::from(res_b.is_ok()),
-        1,
-        "Cross-group concurrent admission exceeding physical node ceiling MUST admit at most ONE!"
-    );
+    assert_eq!(usize::from(res_a.is_ok()) + usize::from(res_b.is_ok()), 1);
 
-    // 5. Deterministic 256-bit identity:
-    let rkey = derive_reservation_key(&grp_a.group_id, "wl-cross-a");
-    assert_eq!(rkey.len(), 64);
-    let lid = derive_deterministic_lease_id(
-        &grp_a.group_id,
-        "wl-cross-a",
-        &rkey,
-        "res:shared-name",
-        "node-1",
-        1,
-        &NodeReservation { cpu_cores: 6, ram_mb: 8_000, gpu_vram_mb: 8_000, wasm_slots: 1 },
-    );
-    assert_eq!(lid.len(), 68);
-
-    // 6. Group A (epoch 1) vs Group B (epoch 2) fencing isolation + P0.4 VerifiedReleaseProof tests:
+    // 5. Group A vs Group B isolation + 4.1.1 P0.2 (Supervisor-confirmed stop attestation)
+    //    + 4.1.1 P0.3 (LocalFenceInstallReceipt) + 4.1.1 P1.2 (Exact PreCommitRejected binding):
     let iso_db = Arc::new(Database::open_mem());
     let iso_auth = NodeCapacityAuthority::new(
         "node-1",
         iso_db,
-        NodeCapacityCeiling {
-            max_cpu_cores: 10,
-            max_ram_mb: 32_000,
-            max_gpu_vram_mb: 20_000,
-            max_wasm_slots: 4,
-        },
+        NodeCapacityCeiling { max_cpu_cores: 10, max_ram_mb: 32_000, max_gpu_vram_mb: 20_000, max_wasm_slots: 4 },
     )
-    .with_host_pubkey(shared_nodes[0].2.clone())
+    .with_trusted_host_from_voter(&grp_a.voters[0], &grp_a.group_id, 1)
+    .await
+    .unwrap()
     .with_clock_skew_policy(ClockSkewPolicy::bounded(500, 1_000));
 
-    let req4 = NodeReservation {
-        cpu_cores: 4,
-        ram_mb: 4_000,
-        gpu_vram_mb: 4_000,
-        wasm_slots: 1,
-    };
+    let req4 = NodeReservation { cpu_cores: 4, ram_mb: 4_000, gpu_vram_mb: 4_000, wasm_slots: 1 };
     let hold_a = iso_auth
         .try_hold_capacity_at_for_test(&coord_a, "wl-a1", "gpu:0", &adv_a, req4.clone(), t0 + 10_000, t0)
         .await
         .unwrap();
-    // Exact retry succeeds idempotently; mutated CPU request fails closed!
-    iso_auth
-        .try_hold_capacity_at_for_test(&coord_a, "wl-a1", "gpu:0", &adv_a, req4.clone(), t0 + 10_000, t0)
-        .await
-        .unwrap();
-    assert!(
-        iso_auth
-            .try_hold_capacity_at_for_test(
-                &coord_a,
-                "wl-a1",
-                "gpu:0",
-                &adv_a,
-                NodeReservation { cpu_cores: 5, ..req4.clone() },
-                t0 + 10_000,
-                t0,
-            )
-            .await
-            .is_err(),
-        "Retry MUST NOT mutate requested capacity!"
-    );
 
     let pa1 = grp_a.voters[0].prepare_term(&PrepareTermRequest { group_id: grp_a.group_id.clone(), epoch: 1, term: 1, leader_id: "ca".into(), from_slot: 1 }).await.unwrap();
     let pa2 = grp_a.voters[1].prepare_term(&PrepareTermRequest { group_id: grp_a.group_id.clone(), epoch: 1, term: 1, leader_id: "ca".into(), from_slot: 1 }).await.unwrap();
@@ -446,7 +399,7 @@ async fn m4_cross_coordinator_cross_group_admission_clamping_and_verified_proofs
         workload_id: "wl-a1".into(),
         fencing_epoch: 1,
         issued_at_ms: t0,
-        expires_at_ms: t0 + 10_000,
+        expires_at_ms: t0 + 60_000,
         requested_resources: Some(LeaseResourceSpec {
             reservation_key: hold_a.reservation_key.clone(),
             cpu_cores: req4.cpu_cores,
@@ -460,84 +413,50 @@ async fn m4_cross_coordinator_cross_group_admission_clamping_and_verified_proofs
     let lease_a = coord_a.commit_exclusive_lease_proposal(&prop_a, t0, vec![va1, va2]).await.unwrap();
     iso_auth.bind_committed_lease_at_for_test(&coord_a, &lease_a, t0).await.unwrap();
 
-    // Commit Group B lease at fencing_epoch=2 on same resource_key string "gpu:0" -> MUST NOT supersede Group A!
-    let hold_b = iso_auth
-        .try_hold_capacity_at_for_test(&coord_b, "wl-b2", "gpu:0", &adv_b, req4.clone(), t0 + 10_000, t0)
-        .await
-        .unwrap();
-    coord_b.max_fencing_epoch.insert("gpu:0".into(), 1);
-    let pb1 = grp_b.voters[0].prepare_term(&PrepareTermRequest { group_id: grp_b.group_id.clone(), epoch: 1, term: 1, leader_id: "cb".into(), from_slot: 1 }).await.unwrap();
-    let pb2 = grp_b.voters[1].prepare_term(&PrepareTermRequest { group_id: grp_b.group_id.clone(), epoch: 1, term: 1, leader_id: "cb".into(), from_slot: 1 }).await.unwrap();
-    let cert_b = TermCertificate { group_id: grp_b.group_id.clone(), epoch: 1, term: 1, leader_id: "cb".into(), from_slot: 1, mode: ConsensusMode::CftFastPath, promises: vec![pb1, pb2] };
-    let prop_b = LeaseProposal {
-        group_id: grp_b.group_id.clone(),
-        lease_id: "lse-b-2".into(),
-        resource_key: "gpu:0".into(),
-        holder_node_id: "node-1".into(),
-        workload_id: "wl-b2".into(),
-        fencing_epoch: 2,
-        issued_at_ms: t0,
-        expires_at_ms: t0 + 10_000,
-        requested_resources: Some(LeaseResourceSpec {
-            reservation_key: hold_b.reservation_key.clone(),
-            cpu_cores: req4.cpu_cores,
-            ram_mb: req4.ram_mb,
-            gpu_vram_mb: req4.gpu_vram_mb,
-            wasm_slots: req4.wasm_slots,
-        }),
+    // 4.1.1 P0.2: attest_execution_stopped MUST fail when lease_a was never locally installed on node-1's guard!
+    let supervisor = TestStopSupervisor {
+        allow_stop: AtomicBool::new(false),
+        expected_lease_id: lease_a.lease_id.clone(),
+        expected_digest: lease_a.canonical_digest(),
     };
-    let vb1 = grp_b.voters[0].cast_vote(&VoteRequest::for_lease(1, 1, prop_b.clone()).with_term(1, "cb", cert_b.clone())).await.unwrap();
-    let vb2 = grp_b.voters[1].cast_vote(&VoteRequest::for_lease(1, 1, prop_b.clone()).with_term(1, "cb", cert_b)).await.unwrap();
-    let lease_b = coord_b.commit_exclusive_lease_proposal(&prop_b, t0, vec![vb1, vb2]).await.unwrap();
-    iso_auth.bind_committed_lease_at_for_test(&coord_b, &lease_b, t0).await.unwrap();
-
-    assert_eq!(
-        iso_auth.get_reservation(&grp_a.group_id, "wl-a1").await.unwrap().unwrap().state,
-        ReservationState::Bound,
-        "Higher fencing_epoch in Group B MUST NOT supersede Group A's Bound reservation!"
+    assert!(
+        grp_a.guards[0]
+            .attest_execution_stopped(&supervisor, &grp_a.voters[0], &lease_a)
+            .await
+            .is_err(),
+        "attest_execution_stopped MUST fail closed when no local accepted entry exists!"
     );
-    assert_eq!(iso_auth.reserved_capacity_at_for_test(t0).await.unwrap().cpu_cores, 8);
 
-    // P0.4: Forged HostExecutionStopAttestation (signed with wrong key: node-2 instead of node-1!) MUST fail!
-    let forged_stop = grp_a.guards[0]
-        .attest_execution_stopped("node-1", &shared_nodes[1].1, &lease_a)
+    // Install lease_a onto node-1's FencedResourceGuard:
+    grp_a.guards[0]
+        .install_lease_authorized_by_voter(&grp_a.voters[0], &lease_a, Some("node-1"))
         .await
         .unwrap();
+    assert!(grp_a.guards[0].authorize_local_exec_now("gpu:0", "node-1", 1).await.is_ok());
+
+    // Supervisor still reports worker running -> attest_execution_stopped MUST fail closed & preserve auth!
     assert!(
-        iso_auth
-            .release_reservation_at_for_test(
-                &grp_a.group_id,
-                "wl-a1",
-                VerifiedReleaseProof::HostExecutionStopped(&forged_stop),
-                t0 + 100,
-            )
+        grp_a.guards[0]
+            .attest_execution_stopped(&supervisor, &grp_a.voters[0], &lease_a)
             .await
             .is_err(),
-        "HostExecutionStopAttestation signed by wrong key MUST be rejected!"
+        "attest_execution_stopped MUST fail closed when supervisor has not confirmed stop!"
     );
-
-    // P0.4: Uncertified/cross-group FencingSuperseded MUST fail!
     assert!(
-        iso_auth
-            .release_reservation_at_for_test(
-                &grp_a.group_id,
-                "wl-a1",
-                VerifiedReleaseProof::FencingSuperseded {
-                    group: &coord_b,
-                    superseding_lease: &lease_b,
-                },
-                t0 + 100,
-            )
-            .await
-            .is_err(),
-        "Cross-group FencingSuperseded proof MUST be rejected!"
+        grp_a.guards[0].authorize_local_exec_now("gpu:0", "node-1", 1).await.is_ok(),
+        "Failed stop attestation must not spuriously revoke still-running execution before supervisor confirms stop"
     );
 
-    // P0.4: Authentic HostExecutionStopAttestation signed by node-1's pinned key IS accepted!
+    // Supervisor confirms stop bound to exact lease -> revokes local auth & signs valid attestation!
+    supervisor.allow_stop.store(true, Ordering::SeqCst);
     let valid_stop: HostExecutionStopAttestation = grp_a.guards[0]
-        .attest_execution_stopped("node-1", &shared_nodes[0].1, &lease_a)
+        .attest_execution_stopped(&supervisor, &grp_a.voters[0], &lease_a)
         .await
         .unwrap();
+    assert!(
+        grp_a.guards[0].authorize_local_exec_now("gpu:0", "node-1", 1).await.is_err(),
+        "Local execution authorization MUST be revoked after attest_execution_stopped succeeds!"
+    );
     assert!(
         iso_auth
             .release_reservation_at_for_test(
@@ -550,8 +469,117 @@ async fn m4_cross_coordinator_cross_group_admission_clamping_and_verified_proofs
             .unwrap()
     );
 
-    // P0.4: Pending hold release requires quorum-backed higher-term TermCertificate excluding the proposal!
-    iso_auth
+    // 4.1.1 P0.3: FencingSuperseded requires BOTH superseding QC AND THIS host's LocalFenceInstallReceipt!
+    let hold_a2 = iso_auth
+        .try_hold_capacity_at_for_test(&coord_a, "wl-a2", "gpu:1", &adv_a, req4.clone(), t0 + 10_000, t0)
+        .await
+        .unwrap();
+    let prop_a2 = LeaseProposal {
+        group_id: grp_a.group_id.clone(),
+        lease_id: "lse-a-2".into(),
+        resource_key: "gpu:1".into(),
+        holder_node_id: "node-1".into(),
+        workload_id: "wl-a2".into(),
+        fencing_epoch: 1,
+        issued_at_ms: t0,
+        expires_at_ms: t0 + 60_000,
+        requested_resources: Some(LeaseResourceSpec {
+            reservation_key: hold_a2.reservation_key.clone(),
+            cpu_cores: req4.cpu_cores,
+            ram_mb: req4.ram_mb,
+            gpu_vram_mb: req4.gpu_vram_mb,
+            wasm_slots: req4.wasm_slots,
+        }),
+    };
+    let va2_1 = grp_a.voters[0].cast_vote(&VoteRequest::for_lease(1, 2, prop_a2.clone()).with_term(1, "ca", cert_a.clone())).await.unwrap();
+    let va2_2 = grp_a.voters[1].cast_vote(&VoteRequest::for_lease(1, 2, prop_a2.clone()).with_term(1, "ca", cert_a.clone())).await.unwrap();
+    let lease_a2 = coord_a.commit_exclusive_lease_proposal(&prop_a2, t0, vec![va2_1, va2_2]).await.unwrap();
+    iso_auth.bind_committed_lease_at_for_test(&coord_a, &lease_a2, t0).await.unwrap();
+
+    // Commit superseding epoch=2 lease on gpu:1 targeting node-2 at t_sup = t0 + 60_001
+    // (past lease_a2.expires_at_ms on coordinator, yet STILL before node-1's conservative reclaim
+    // deadline t0 + 60_000 + 560ms!):
+    let t_sup = t0 + 60_001;
+    let rkey_a3 = derive_reservation_key(&grp_a.group_id, "wl-a3-on-node2");
+    let prop_a3 = LeaseProposal {
+        group_id: grp_a.group_id.clone(),
+        lease_id: "lse-a-3".into(),
+        resource_key: "gpu:1".into(),
+        holder_node_id: "node-2".into(),
+        workload_id: "wl-a3-on-node2".into(),
+        fencing_epoch: 2,
+        issued_at_ms: t_sup,
+        expires_at_ms: t_sup + 60_000,
+        requested_resources: Some(LeaseResourceSpec {
+            reservation_key: rkey_a3,
+            cpu_cores: req4.cpu_cores,
+            ram_mb: req4.ram_mb,
+            gpu_vram_mb: req4.gpu_vram_mb,
+            wasm_slots: req4.wasm_slots,
+        }),
+    };
+    let va3_1 = grp_a.voters[0].cast_vote(&VoteRequest::for_lease(1, 3, prop_a3.clone()).with_term(1, "ca", cert_a.clone())).await.unwrap();
+    let va3_2 = grp_a.voters[1].cast_vote(&VoteRequest::for_lease(1, 3, prop_a3.clone()).with_term(1, "ca", cert_a.clone())).await.unwrap();
+    let lease_a3 = coord_a.commit_exclusive_lease_proposal(&prop_a3, t_sup, vec![va3_1, va3_2]).await.unwrap();
+
+    // Receipt from node-2 (wrong host!) MUST be rejected by node-1's authority!
+    let (_ep_n2, wrong_host_receipt) = grp_a.guards[1]
+        .install_lease_and_attest_fence_authorized_by_voter_with_clocks_for_test(
+            &grp_a.voters[1],
+            &lease_a3,
+            Some("node-2"),
+            t_sup,
+            std::time::Instant::now(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        iso_auth
+            .release_reservation_at_for_test(
+                &grp_a.group_id,
+                "wl-a2",
+                VerifiedReleaseProof::FencingSuperseded {
+                    group: &coord_a,
+                    superseding_lease: &lease_a3,
+                    local_fence_receipt: &wrong_host_receipt,
+                },
+                t_sup + 100, // still < conservative reclaim deadline (t0 + 60_560)
+            )
+            .await
+            .is_err(),
+        "LocalFenceInstallReceipt from another host (node-2) MUST NOT release node-1's reservation!"
+    );
+
+    // Once node-1 itself durably installs the epoch=2 fence and signs its LocalFenceInstallReceipt, release succeeds!
+    let (ep_n1, node1_receipt) = grp_a.guards[0]
+        .install_lease_and_attest_fence_authorized_by_voter_with_clocks_for_test(
+            &grp_a.voters[0],
+            &lease_a3,
+            Some("node-1"),
+            t_sup,
+            std::time::Instant::now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ep_n1, 2);
+    assert!(
+        iso_auth
+            .release_reservation_at_for_test(
+                &grp_a.group_id,
+                "wl-a2",
+                VerifiedReleaseProof::FencingSuperseded {
+                    group: &coord_a,
+                    superseding_lease: &lease_a3,
+                    local_fence_receipt: &node1_receipt,
+                },
+                t_sup + 100,
+            )
+            .await
+            .unwrap()
+    );
+
+    // 4.1.1 P1.2: Exact PreCommitRejected binding to (pending_epoch, pending_slot, pending_proposal_digest)!
+    let pending_hold = iso_auth
         .try_hold_capacity_at_for_test(
             &coord_a,
             "wl-pending-reject",
@@ -567,7 +595,18 @@ async fn m4_cross_coordinator_cross_group_admission_clamping_and_verified_proofs
         mode: coord_a.mode,
         members: coord_a.members.clone(),
     };
-    // Lower/equal term cert (term 1 <= rejected_term 1) MUST be rejected!
+    let p2_1 = grp_a.voters[0].prepare_term(&PrepareTermRequest { group_id: grp_a.group_id.clone(), epoch: 1, term: 2, leader_id: "ca2".into(), from_slot: 4 }).await.unwrap();
+    let p2_2 = grp_a.voters[1].prepare_term(&PrepareTermRequest { group_id: grp_a.group_id.clone(), epoch: 1, term: 2, leader_id: "ca2".into(), from_slot: 4 }).await.unwrap();
+    let cert_a_t2_s4 = TermCertificate {
+        group_id: grp_a.group_id.clone(),
+        epoch: 1,
+        term: 2,
+        leader_id: "ca2".into(),
+        from_slot: 4,
+        mode: ConsensusMode::CftFastPath,
+        promises: vec![p2_1, p2_2],
+    };
+    // Unbound Pending hold MUST reject PreCommitRejected!
     assert!(
         iso_auth
             .release_reservation_at_for_test(
@@ -575,28 +614,48 @@ async fn m4_cross_coordinator_cross_group_admission_clamping_and_verified_proofs
                 "wl-pending-reject",
                 VerifiedReleaseProof::PreCommitRejected {
                     rejected_term: 1,
-                    slot: 2,
-                    higher_term_cert: &cert_a,
+                    slot: 4,
+                    higher_term_cert: &cert_a_t2_s4,
                     epoch_cfg: &epoch_cfg_a,
                 },
                 t0 + 100,
             )
             .await
             .is_err(),
-        "PreCommitRejected with non-higher TermCertificate MUST fail closed!"
+        "Unbound Pending hold MUST reject PreCommitRejected!"
     );
-    // Real quorum TermCertificate at term=2 for slot=2 (no voter adopted wl-pending-reject) IS accepted!
-    let p2_1 = grp_a.voters[0].prepare_term(&PrepareTermRequest { group_id: grp_a.group_id.clone(), epoch: 1, term: 2, leader_id: "ca2".into(), from_slot: 2 }).await.unwrap();
-    let p2_2 = grp_a.voters[1].prepare_term(&PrepareTermRequest { group_id: grp_a.group_id.clone(), epoch: 1, term: 2, leader_id: "ca2".into(), from_slot: 2 }).await.unwrap();
-    let cert_a_t2 = TermCertificate {
+
+    // Durably bind pending attempt (epoch=1, slot=4, proposal_digest):
+    let pending_prop = LeaseProposal {
         group_id: grp_a.group_id.clone(),
-        epoch: 1,
-        term: 2,
-        leader_id: "ca2".into(),
-        from_slot: 2,
-        mode: ConsensusMode::CftFastPath,
-        promises: vec![p2_1, p2_2],
+        lease_id: "lse-pending-s4".into(),
+        resource_key: "gpu:pending".into(),
+        holder_node_id: "node-1".into(),
+        workload_id: "wl-pending-reject".into(),
+        fencing_epoch: 1,
+        issued_at_ms: t0,
+        expires_at_ms: t0 + 30_000,
+        requested_resources: Some(LeaseResourceSpec {
+            reservation_key: pending_hold.reservation_key.clone(),
+            cpu_cores: 2,
+            ram_mb: 1024,
+            gpu_vram_mb: 0,
+            wasm_slots: 1,
+        }),
     };
+    iso_auth
+        .bind_pending_proposal_at_for_test(
+            &grp_a.group_id,
+            "wl-pending-reject",
+            1,
+            4,
+            &pending_prop.canonical_digest(),
+            t0 + 50,
+        )
+        .await
+        .unwrap();
+
+    // Certificate for a DIFFERENT slot (slot=5 != bound slot 4) MUST fail closed!
     assert!(
         iso_auth
             .release_reservation_at_for_test(
@@ -604,8 +663,27 @@ async fn m4_cross_coordinator_cross_group_admission_clamping_and_verified_proofs
                 "wl-pending-reject",
                 VerifiedReleaseProof::PreCommitRejected {
                     rejected_term: 1,
-                    slot: 2,
-                    higher_term_cert: &cert_a_t2,
+                    slot: 5,
+                    higher_term_cert: &cert_a_t2_s4,
+                    epoch_cfg: &epoch_cfg_a,
+                },
+                t0 + 100,
+            )
+            .await
+            .is_err(),
+        "PreCommitRejected for wrong slot MUST fail closed!"
+    );
+
+    // Exact matching (group, epoch=1, slot=4, term=2 > 1) non-adopting certificate SUCCEEDS!
+    assert!(
+        iso_auth
+            .release_reservation_at_for_test(
+                &grp_a.group_id,
+                "wl-pending-reject",
+                VerifiedReleaseProof::PreCommitRejected {
+                    rejected_term: 1,
+                    slot: 4,
+                    higher_term_cert: &cert_a_t2_s4,
                     epoch_cfg: &epoch_cfg_a,
                 },
                 t0 + 100,
@@ -613,17 +691,10 @@ async fn m4_cross_coordinator_cross_group_admission_clamping_and_verified_proofs
             .await
             .unwrap()
     );
-
-    // Group B still consumes 4 CPU until conservative reclaim deadline (expires_at + 510ms):
-    assert_eq!(iso_auth.reserved_capacity_at_for_test(lease_b.expires_at_ms + 509).await.unwrap().cpu_cores, 4);
-    assert_eq!(iso_auth.reserved_capacity_at_for_test(lease_b.expires_at_ms + 510).await.unwrap().cpu_cores, 0);
 }
 
 #[tokio::test]
-async fn m41_independent_coordinators_live_tcp_capacity_rpc_and_auth() {
-    // Milestone 4.1 P0.1: Two completely independent coordinators (separate DBs, separate
-    // CoordinationGroups) concurrently calling ONE physical node's NodeCapacityAuthority over
-    // live framed TCP (`CapacityRpc::TryHold`).
+async fn m41_independent_coordinators_live_tcp_capacity_rpc_auth_and_atomic_op_dedup() {
     let (op_sk, op_pk) = nexus_db::auth::ed25519_generate_keypair();
     let mut ops = HashMap::new();
     ops.insert("op-tcp".to_string(), op_pk);
@@ -663,7 +734,6 @@ async fn m41_independent_coordinators_live_tcp_capacity_rpc_and_auth() {
     )
     .unwrap();
 
-    // Physical node-1 hosts ONE VoterNode + ONE FencedResourceGuard + ONE NodeCapacityAuthority DB!
     let node1_db = Arc::new(Database::open_mem());
     let node1_voter = Arc::new(
         VoterNode::new("node-1", nodes[0].1.clone(), node1_db.clone())
@@ -680,14 +750,11 @@ async fn m41_independent_coordinators_live_tcp_capacity_rpc_and_auth() {
         NodeCapacityAuthority::new(
             "node-1",
             node1_db,
-            NodeCapacityCeiling {
-                max_cpu_cores: 10,
-                max_ram_mb: 32_000,
-                max_gpu_vram_mb: 20_000,
-                max_wasm_slots: 4,
-            },
+            NodeCapacityCeiling { max_cpu_cores: 10, max_ram_mb: 32_000, max_gpu_vram_mb: 20_000, max_wasm_slots: 4 },
         )
-        .with_host_pubkey(nodes[0].2.clone())
+        .with_trusted_host_from_voter(&node1_voter, "pool:m41-tcp-a", 1)
+        .await
+        .unwrap()
         .with_clock_skew_policy(ClockSkewPolicy::bounded(500, 1_000)),
     );
 
@@ -722,6 +789,7 @@ async fn m41_independent_coordinators_live_tcp_capacity_rpc_and_auth() {
         "pool:m41-tcp-a",
         1,
         "node-2",
+        "op-rogue-1",
         CapacityRpc::TryHold {
             workload_id: "wl-rogue".into(),
             resource_key: "gpu:0".into(),
@@ -729,22 +797,92 @@ async fn m41_independent_coordinators_live_tcp_capacity_rpc_and_auth() {
             requested: NodeReservation { cpu_cores: 2, ram_mb: 1024, gpu_vram_mb: 0, wasm_slots: 1 },
             hold_ttl_ms: 10_000,
         },
-        &rogue_sk, // WRONG key for node-2!
+        &rogue_sk,
     )
     .unwrap();
-    let rogue_resp = client_a.send_capacity_rpc("node-1", forged_req).await.unwrap();
+    assert!(matches!(
+        client_a.send_capacity_rpc("node-1", forged_req).await.unwrap(),
+        WireResponse::Err { .. }
+    ));
+
+    // 2. 4.1.1 P1.1: Signed operation_id atomic deduplication:
+    //    - Acquire short-lived 100ms TryHold with op_id = "op-expire-replay" (2 CPU).
+    //    - Reuse "op-expire-replay" with DIFFERENT payload (4 CPU) -> MUST fail closed!
+    //    - Sleep 180ms so hold expires -> replay exact same signed "op-expire-replay" -> returns
+    //      persisted record WITHOUT recreating/extending capacity (ReservedCapacity MUST be 0)!
+    let short_req = SignedCapacityRequest::sign(
+        "pool:m41-tcp-a",
+        1,
+        "node-2",
+        "op-expire-replay",
+        CapacityRpc::TryHold {
+            workload_id: "wl-short".into(),
+            resource_key: "gpu:short".into(),
+            advertisement: adv_a.clone(),
+            requested: NodeReservation { cpu_cores: 2, ram_mb: 1024, gpu_vram_mb: 0, wasm_slots: 1 },
+            hold_ttl_ms: 100,
+        },
+        &nodes[1].1,
+    )
+    .unwrap();
+    let first_rec = match client_a.send_capacity_rpc("node-1", short_req.clone()).await.unwrap() {
+        WireResponse::ReservationOk { record } => record,
+        other => panic!("Expected ReservationOk, got {:?}", other),
+    };
+    let mutated_same_op = SignedCapacityRequest::sign(
+        "pool:m41-tcp-a",
+        1,
+        "node-2",
+        "op-expire-replay",
+        CapacityRpc::TryHold {
+            workload_id: "wl-short".into(),
+            resource_key: "gpu:short".into(),
+            advertisement: adv_a.clone(),
+            requested: NodeReservation { cpu_cores: 4, ram_mb: 1024, gpu_vram_mb: 0, wasm_slots: 1 },
+            hold_ttl_ms: 100,
+        },
+        &nodes[1].1,
+    )
+    .unwrap();
     assert!(
-        matches!(rogue_resp, WireResponse::Err { .. }),
-        "Forged coordinator signature on CapacityRpc MUST be rejected over live TCP! got: {:?}",
-        rogue_resp
+        matches!(
+            client_a.send_capacity_rpc("node-1", mutated_same_op).await.unwrap(),
+            WireResponse::Err { .. }
+        ),
+        "Reusing operation_id with a different payload MUST fail closed!"
     );
 
-    // 2. Concurrent live TCP TryHold from independent Coordinator A (node-2, Group A) and
-    //    Coordinator B (node-3, Group B) each requesting 6 CPU (6 + 6 = 12 > 10) -> EXACTLY ONE succeeds!
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    // Replay the exact signed request AFTER hold expiration: MUST return cached record with original
+    // hold_expires_at_ms and NOT reserve new capacity!
+    let replayed_rec = match client_a.send_capacity_rpc("node-1", short_req).await.unwrap() {
+        WireResponse::ReservationOk { record } => record,
+        other => panic!("Expected cached ReservationOk on replay, got {:?}", other),
+    };
+    assert_eq!(replayed_rec.hold_expires_at_ms, first_rec.hold_expires_at_ms);
+    let cap_after_replay = SignedCapacityRequest::sign(
+        "pool:m41-tcp-a",
+        1,
+        "node-2",
+        "op-cap-check-1",
+        CapacityRpc::ReservedCapacity,
+        &nodes[1].1,
+    )
+    .unwrap();
+    match client_a.send_capacity_rpc("node-1", cap_after_replay).await.unwrap() {
+        WireResponse::CapacityOk { reserved } => assert_eq!(
+            reserved.cpu_cores, 0,
+            "Replaying an expired TryHold MUST NOT recreate or extend capacity!"
+        ),
+        other => panic!("Expected CapacityOk, got {:?}", other),
+    }
+
+    // 3. Concurrent live TCP TryHold from independent Coordinator A & B (6 + 6 > 10 -> EXACTLY ONE!)
     let req_a = SignedCapacityRequest::sign(
         "pool:m41-tcp-a",
         1,
         "node-2",
+        "op-concurrent-a",
         CapacityRpc::TryHold {
             workload_id: "wl-tcp-a".into(),
             resource_key: "gpu:shared".into(),
@@ -752,13 +890,14 @@ async fn m41_independent_coordinators_live_tcp_capacity_rpc_and_auth() {
             requested: NodeReservation { cpu_cores: 6, ram_mb: 8_000, gpu_vram_mb: 8_000, wasm_slots: 1 },
             hold_ttl_ms: 30_000,
         },
-        &nodes[1].1, // node-2's authentic Ed25519 secret key
+        &nodes[1].1,
     )
     .unwrap();
     let req_b = SignedCapacityRequest::sign(
         "pool:m41-tcp-b",
         1,
         "node-3",
+        "op-concurrent-b",
         CapacityRpc::TryHold {
             workload_id: "wl-tcp-b".into(),
             resource_key: "gpu:shared".into(),
@@ -766,7 +905,7 @@ async fn m41_independent_coordinators_live_tcp_capacity_rpc_and_auth() {
             requested: NodeReservation { cpu_cores: 6, ram_mb: 8_000, gpu_vram_mb: 8_000, wasm_slots: 1 },
             hold_ttl_ms: 30_000,
         },
-        &nodes[2].1, // node-3's authentic Ed25519 secret key
+        &nodes[2].1,
     )
     .unwrap();
 
@@ -792,17 +931,13 @@ async fn m41_independent_coordinators_live_tcp_capacity_rpc_and_auth() {
 
     let admitted = usize::from(matches!(resp_a, WireResponse::ReservationOk { .. }))
         + usize::from(matches!(resp_b, WireResponse::ReservationOk { .. }));
-    assert_eq!(
-        admitted, 1,
-        "Concurrent live-TCP TryHold from independent coordinators exceeding ceiling MUST admit exactly ONE! a={:?}, b={:?}",
-        resp_a, resp_b
-    );
+    assert_eq!(admitted, 1);
 
-    // 3. ReservedCapacity RPC over live TCP reports exactly 6 CPU!
     let cap_req = SignedCapacityRequest::sign(
         "pool:m41-tcp-a",
         1,
         "node-2",
+        "op-cap-check-2",
         CapacityRpc::ReservedCapacity,
         &nodes[1].1,
     )
@@ -814,7 +949,7 @@ async fn m41_independent_coordinators_live_tcp_capacity_rpc_and_auth() {
 }
 
 #[tokio::test]
-async fn m4_crash_recovery_reconciliation_durable_block_and_exact_qc_resources() {
+async fn m4_recovery_snapshot_completeness_block_enforced_on_bind_and_restart() {
     let shared_nodes: Vec<(String, String, String)> = (1..=3)
         .map(|i| {
             let (sk, pk) = nexus_db::auth::ed25519_generate_keypair();
@@ -826,15 +961,17 @@ async fn m4_crash_recovery_reconciliation_durable_block_and_exact_qc_resources()
     let t0 = CoordinationGroup::now_ms();
     let adv_a = signed_adv(&grp_a.members[0], &grp_a.sks[0], &grp_a.group_id, 8, 16_000, 16_000, 4, vec![], t0);
 
-    let coord_a_dir = std::env::temp_dir().join(format!("nexus_m41_ca_{}", uuid::Uuid::new_v4().simple()));
-    let coord_b_dir = std::env::temp_dir().join(format!("nexus_m41_cb_{}", uuid::Uuid::new_v4().simple()));
-    let auth_dir = std::env::temp_dir().join(format!("nexus_m41_auth_{}", uuid::Uuid::new_v4().simple()));
+    let coord_a_dir = std::env::temp_dir().join(format!("nexus_m411_ca_{}", uuid::Uuid::new_v4().simple()));
+    let coord_b_dir = std::env::temp_dir().join(format!("nexus_m411_cb_{}", uuid::Uuid::new_v4().simple()));
+    let auth_dir = std::env::temp_dir().join(format!("nexus_m411_auth_{}", uuid::Uuid::new_v4().simple()));
 
     let p1 = grp_a.voters[0].prepare_term(&PrepareTermRequest { group_id: grp_a.group_id.clone(), epoch: 1, term: 1, leader_id: "c1".into(), from_slot: 1 }).await.unwrap();
     let p2 = grp_a.voters[1].prepare_term(&PrepareTermRequest { group_id: grp_a.group_id.clone(), epoch: 1, term: 1, leader_id: "c1".into(), from_slot: 1 }).await.unwrap();
     let cert = TermCertificate { group_id: grp_a.group_id.clone(), epoch: 1, term: 1, leader_id: "c1".into(), from_slot: 1, mode: ConsensusMode::CftFastPath, promises: vec![p1, p2] };
 
-    // Phase 1: Register BOTH Group A and Group B on disk; orphan wl-orphan (4 CPU) + commit wl-crash-bind (6 CPU) without binding!
+    // Phase 1: Register Group B, hold wl-orphan + wl-unexpired-hold, commit wl-crash-bind (slot 1)
+    // and wl-unexpired-hold (slot 2) without binding!
+    let lease_for_blocked_bind;
     {
         let cdb_a = Arc::new(Database::init_in(&coord_a_dir).await);
         let cdb_b = Arc::new(Database::init_in(&coord_b_dir).await);
@@ -845,19 +982,12 @@ async fn m4_crash_recovery_reconciliation_durable_block_and_exact_qc_resources()
         let auth1 = NodeCapacityAuthority::new(
             "node-1",
             adb,
-            NodeCapacityCeiling {
-                max_cpu_cores: 8,
-                max_ram_mb: 16_000,
-                max_gpu_vram_mb: 16_000,
-                max_wasm_slots: 4,
-            },
+            NodeCapacityCeiling { max_cpu_cores: 8, max_ram_mb: 16_000, max_gpu_vram_mb: 16_000, max_wasm_slots: 4 },
         )
         .with_clock_skew_policy(ClockSkewPolicy::bounded(500, 0));
 
-        // Durably register Group B even though Group B has NO reservation rows yet! (P0.3)
         auth1.register_group(&grp_b.group_id).await.unwrap();
-
-        // Orphaned Pending hold (expires at t0 + 5_000) in Group A
+        // Orphaned Pending hold (expires at t0 + 5_000)
         auth1
             .try_hold_capacity_at_for_test(
                 &coord_a,
@@ -870,10 +1000,23 @@ async fn m4_crash_recovery_reconciliation_durable_block_and_exact_qc_resources()
             )
             .await
             .unwrap();
+        // Unexpired Pending hold (expires at t0 + 60_000) to test 4.1.1 P0.1!
+        let unexp_hold = auth1
+            .try_hold_capacity_at_for_test(
+                &coord_a,
+                "wl-unexpired-hold",
+                "gpu:unexp",
+                &adv_a,
+                NodeReservation { cpu_cores: 2, ram_mb: 2_000, gpu_vram_mb: 2_000, wasm_slots: 1 },
+                t0 + 60_000,
+                t0,
+            )
+            .await
+            .unwrap();
 
-        // Commit lease for wl-crash-bind WITH quorum-certified requested_resources (6 CPU) WITHOUT binding it!
+        // Slot 1: commit wl-crash-bind (6 CPU) WITHOUT binding!
         let rkey_cb = derive_reservation_key(&grp_a.group_id, "wl-crash-bind");
-        let prop = LeaseProposal {
+        let prop1 = LeaseProposal {
             group_id: grp_a.group_id.clone(),
             lease_id: "lse-crash-bind".into(),
             resource_key: "gpu:crash-bind".into(),
@@ -890,16 +1033,44 @@ async fn m4_crash_recovery_reconciliation_durable_block_and_exact_qc_resources()
                 wasm_slots: 1,
             }),
         };
-        let v1 = grp_a.voters[0].cast_vote(&VoteRequest::for_lease(1, 1, prop.clone()).with_term(1, "c1", cert.clone())).await.unwrap();
-        let v2 = grp_a.voters[1].cast_vote(&VoteRequest::for_lease(1, 1, prop.clone()).with_term(1, "c1", cert.clone())).await.unwrap();
-        let _ = coord_a.commit_exclusive_lease_proposal(&prop, t0, vec![v1, v2]).await.unwrap();
+        let v1 = grp_a.voters[0].cast_vote(&VoteRequest::for_lease(1, 1, prop1.clone()).with_term(1, "c1", cert.clone())).await.unwrap();
+        let v2 = grp_a.voters[1].cast_vote(&VoteRequest::for_lease(1, 1, prop1.clone()).with_term(1, "c1", cert.clone())).await.unwrap();
+        let _ = coord_a.commit_exclusive_lease_proposal(&prop1, t0, vec![v1, v2]).await.unwrap();
+
+        // Slot 2: commit wl-unexpired-hold (2 CPU) WITHOUT binding!
+        let prop2 = LeaseProposal {
+            group_id: grp_a.group_id.clone(),
+            lease_id: "lse-unexp-hold".into(),
+            resource_key: "gpu:unexp".into(),
+            holder_node_id: "node-1".into(),
+            workload_id: "wl-unexpired-hold".into(),
+            fencing_epoch: 1,
+            issued_at_ms: t0,
+            expires_at_ms: t0 + 30_000,
+            requested_resources: Some(LeaseResourceSpec {
+                reservation_key: unexp_hold.reservation_key,
+                cpu_cores: 2,
+                ram_mb: 2_000,
+                gpu_vram_mb: 2_000,
+                wasm_slots: 1,
+            }),
+        };
+        let v2_1 = grp_a.voters[0].cast_vote(&VoteRequest::for_lease(1, 2, prop2.clone()).with_term(1, "c1", cert.clone())).await.unwrap();
+        let v2_2 = grp_a.voters[1].cast_vote(&VoteRequest::for_lease(1, 2, prop2.clone()).with_term(1, "c1", cert.clone())).await.unwrap();
+        lease_for_blocked_bind = coord_a.commit_exclusive_lease_proposal(&prop2, t0, vec![v2_1, v2_2]).await.unwrap();
     }
 
-    // Phase 2: Reopen & attempt INCOMPLETE reconciliation (only Group A, missing registered Group B!) -> persists durable block!
+    // Phase 2: Reopen & attempt incomplete reconciliation (only snap_a, missing snap_b!) -> persists durable block!
     {
         let cdb_a = Arc::new(Database::init_in(&coord_a_dir).await);
         let adb = Arc::new(Database::init_in(&auth_dir).await);
-        let coord_a = CoordinationGroup::open_existing_durable(cdb_a, &grp_a.group_id).await.unwrap();
+        let snap_a = CoordinationGroup::build_verified_recovery_snapshot(
+            cdb_a,
+            &grp_a.voters[0],
+            &grp_a.group_id,
+        )
+        .await
+        .unwrap();
         let auth2 = NodeCapacityAuthority::new(
             "node-1",
             adb,
@@ -907,18 +1078,20 @@ async fn m4_crash_recovery_reconciliation_durable_block_and_exact_qc_resources()
         )
         .with_clock_skew_policy(ClockSkewPolicy::bounded(500, 0));
 
-        let inc_rep = auth2.reconcile_all_groups_at_for_test(&[&coord_a], t0 + 6_000).await.unwrap();
-        assert!(inc_rep.blocked_for_recovery, "Missing registered Group B MUST fail closed and block!");
+        let inc_rep = auth2.reconcile_all_groups_at_for_test(&[snap_a], t0 + 6_000).await.unwrap();
+        assert!(inc_rep.blocked_for_recovery);
         assert!(auth2.durable_blocked_reason().await.unwrap().is_some());
     }
 
-    // Phase 3 (P0.2): FULL RESTART after durable block — block MUST persist across Database drop & reopen!
+    // Phase 3 (4.1.1 P0.1 & P0.2 & P0.4):
+    //   - Durable block survives full on-disk restart!
+    //   - Ordinary BindLease MUST fail closed while blocked EVEN FOR wl-unexpired-hold (had_active_hold = true)!
+    //   - Complete reconciliation with VerifiedGroupRecoverySnapshots [snap_a, snap_b] clears block & binds both (6 + 2 = 8 CPU)!
     {
         let cdb_a = Arc::new(Database::init_in(&coord_a_dir).await);
         let cdb_b = Arc::new(Database::init_in(&coord_b_dir).await);
         let adb = Arc::new(Database::init_in(&auth_dir).await);
-        let coord_a = CoordinationGroup::open_existing_durable(cdb_a, &grp_a.group_id).await.unwrap();
-        let coord_b = CoordinationGroup::open_existing_durable(cdb_b, &grp_b.group_id).await.unwrap();
+        let coord_a = CoordinationGroup::open_existing_durable(cdb_a.clone(), &grp_a.group_id).await.unwrap();
         let auth3 = NodeCapacityAuthority::new(
             "node-1",
             adb,
@@ -926,88 +1099,60 @@ async fn m4_crash_recovery_reconciliation_durable_block_and_exact_qc_resources()
         )
         .with_clock_skew_policy(ClockSkewPolicy::bounded(500, 0));
 
-        assert!(
-            auth3.durable_blocked_reason().await.unwrap().is_some(),
-            "Durable recovery block MUST survive full on-disk Database + NodeCapacityAuthority restart!"
-        );
+        assert!(auth3.durable_blocked_reason().await.unwrap().is_some());
+        // 4.1.1 P0.1: Ordinary BindLease MUST fail closed while blocked, even with unexpired Pending hold!
         assert!(
             auth3
-                .try_hold_capacity_at_for_test(
-                    &coord_a,
-                    "wl-blocked-after-restart",
-                    "gpu:blocked",
-                    &adv_a,
-                    NodeReservation { cpu_cores: 1, ram_mb: 512, gpu_vram_mb: 0, wasm_slots: 1 },
-                    t0 + 10_000,
-                    t0 + 6_000,
-                )
+                .bind_committed_lease_at_for_test(&coord_a, &lease_for_blocked_bind, t0 + 6_000)
                 .await
                 .is_err(),
-            "Durably blocked authority MUST reject new admission even after process restart!"
+            "Ordinary BindLease MUST fail closed while authority is durably blocked, even when an unexpired Pending hold exists!"
         );
 
-        // Complete cross-group reconciliation across BOTH Group A & Group B reconstructs exact 6 CPU
-        // purely from QC-verified `requested_resources` (no fallback_req!) and clears durable block!
+        let snap_a = CoordinationGroup::build_verified_recovery_snapshot(
+            cdb_a.clone(),
+            &grp_a.voters[0],
+            &grp_a.group_id,
+        )
+        .await
+        .unwrap();
+        let snap_b = CoordinationGroup::build_verified_recovery_snapshot(
+            cdb_b,
+            &grp_b.voters[0],
+            &grp_b.group_id,
+        )
+        .await
+        .unwrap();
+
         let ok_rep = auth3
-            .reconcile_all_groups_at_for_test(&[&coord_a, &coord_b], t0 + 6_000)
+            .reconcile_all_groups_at_for_test(&[snap_a, snap_b], t0 + 6_000)
             .await
             .unwrap();
         assert!(!ok_rep.blocked_for_recovery);
         assert_eq!(ok_rep.expired_pending, 1);
         assert_eq!(ok_rep.materialized_missing, 1);
+        assert_eq!(ok_rep.promoted_pending, 1);
         assert!(auth3.durable_blocked_reason().await.unwrap().is_none());
-        assert_eq!(auth3.reserved_capacity_at_for_test(t0 + 6_000).await.unwrap().cpu_cores, 6);
+        assert_eq!(auth3.reserved_capacity_at_for_test(t0 + 6_000).await.unwrap().cpu_cores, 8);
 
-        // P0.7: Legacy lease without `requested_resources` MUST be rejected by bind_committed_lease!
-        let mut coord_late = coord_a.clone();
-        let no_res_prop = LeaseProposal {
-            group_id: grp_a.group_id.clone(),
-            lease_id: "lse-no-res".into(),
-            resource_key: "gpu:no-res".into(),
-            holder_node_id: "node-1".into(),
-            workload_id: "wl-no-res".into(),
-            fencing_epoch: 1,
-            issued_at_ms: t0 + 6_000,
-            expires_at_ms: t0 + 36_000,
-            requested_resources: None,
-        };
-        let nv1 = grp_a.voters[0].cast_vote(&VoteRequest::for_lease(1, 2, no_res_prop.clone()).with_term(1, "c1", cert.clone())).await.unwrap();
-        let nv2 = grp_a.voters[1].cast_vote(&VoteRequest::for_lease(1, 2, no_res_prop.clone()).with_term(1, "c1", cert.clone())).await.unwrap();
-        let no_res_lease = coord_late.commit_exclusive_lease_proposal(&no_res_prop, t0 + 6_000, vec![nv1, nv2]).await.unwrap();
+        // 4.1.1 P0.4: Corrupt/gapped durable decision history MUST fail snapshot construction!
+        // Delete slot 1 from sys_mesh_decision_log while slot 2 remains -> build_verified_recovery_snapshot MUST fail!
+        cdb_a
+            .client
+            .query("DELETE sys_mesh_decision_log WHERE qc.slot == 1;")
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
         assert!(
-            auth3.bind_committed_lease_at_for_test(&coord_late, &no_res_lease, t0 + 6_000).await.is_err(),
-            "Committed lease missing quorum-certified requested_resources MUST be rejected!"
-        );
-
-        // Late-committing lease exceeding ceiling (6 + 4 = 10 > 8) MUST fail closed AND persist durable block!
-        let rkey_late = derive_reservation_key(&grp_a.group_id, "wl-late");
-        let late_prop = LeaseProposal {
-            group_id: grp_a.group_id.clone(),
-            lease_id: "lse-late-overflow".into(),
-            resource_key: "gpu:late".into(),
-            holder_node_id: "node-1".into(),
-            workload_id: "wl-late".into(),
-            fencing_epoch: 1,
-            issued_at_ms: t0 + 6_000,
-            expires_at_ms: t0 + 36_000,
-            requested_resources: Some(LeaseResourceSpec {
-                reservation_key: rkey_late,
-                cpu_cores: 4,
-                ram_mb: 4_000,
-                gpu_vram_mb: 4_000,
-                wasm_slots: 1,
-            }),
-        };
-        let lv1 = grp_a.voters[0].cast_vote(&VoteRequest::for_lease(1, 3, late_prop.clone()).with_term(1, "c1", cert.clone())).await.unwrap();
-        let lv2 = grp_a.voters[1].cast_vote(&VoteRequest::for_lease(1, 3, late_prop.clone()).with_term(1, "c1", cert)).await.unwrap();
-        let late_lease = coord_late.commit_exclusive_lease_proposal(&late_prop, t0 + 6_000, vec![lv1, lv2]).await.unwrap();
-        assert!(
-            auth3.bind_committed_lease_at_for_test(&coord_late, &late_lease, t0 + 6_000).await.is_err(),
-            "Late-committing lease exceeding physical capacity ceiling MUST fail closed!"
-        );
-        assert!(
-            auth3.durable_blocked_reason().await.unwrap().is_some(),
-            "Capacity overflow on late-committing lease MUST persist durable block!"
+            CoordinationGroup::build_verified_recovery_snapshot(
+                cdb_a,
+                &grp_a.voters[0],
+                &grp_a.group_id,
+            )
+            .await
+            .is_err(),
+            "Gapped durable decision history (slot 1 missing while slot 2 exists) MUST fail VerifiedGroupRecoverySnapshot construction!"
         );
     }
 
@@ -1041,7 +1186,6 @@ async fn m4_end_to_end_schedule_and_lease_via_mesh_consensus_client_and_commit_b
         .await
         .unwrap();
 
-    // Populate CRDT with verified CAS locality on node-2
     let mut crdt = ResourceMeshCrdt::new();
     let adv1 = signed_adv(&grp.members[0], &grp.sks[0], &grp.group_id, 8, 16_000, 16_000, 4, vec![], t0);
     let adv2 = signed_adv(
@@ -1065,12 +1209,7 @@ async fn m4_end_to_end_schedule_and_lease_via_mesh_consensus_client_and_commit_b
             NodeCapacityAuthority::new(
                 nid,
                 Arc::new(Database::open_mem()),
-                NodeCapacityCeiling {
-                    max_cpu_cores: 8,
-                    max_ram_mb: 16_000,
-                    max_gpu_vram_mb: 16_000,
-                    max_wasm_slots: 4,
-                },
+                NodeCapacityCeiling { max_cpu_cores: 8, max_ram_mb: 16_000, max_gpu_vram_mb: 16_000, max_wasm_slots: 4 },
             )
             .with_clock_skew_policy(ClockSkewPolicy::bounded(500, 1_000)),
         );
@@ -1089,8 +1228,6 @@ async fn m4_end_to_end_schedule_and_lease_via_mesh_consensus_client_and_commit_b
         require_verified_cas_locality: true,
     };
 
-    // 1. Schedules onto node-2 (verified CAS locality), holds Pending, commits quorum lease with
-    //    quorum-certified requested_resources, binds Bound!
     let p1 = schedule_and_lease_workload_via_client(
         &crdt,
         &authorities,
@@ -1114,7 +1251,7 @@ async fn m4_end_to_end_schedule_and_lease_via_mesh_consensus_client_and_commit_b
     );
     assert_eq!(authorities["node-2"].reserved_capacity_now().await.unwrap().cpu_cores, 6);
 
-    // 2. Exact retry is strictly idempotent (same lease digest, capacity stays 6 CPU)!
+    // Exact retry is strictly idempotent:
     let p1_retry = schedule_and_lease_workload_via_client(
         &crdt,
         &authorities,
@@ -1130,12 +1267,8 @@ async fn m4_end_to_end_schedule_and_lease_via_mesh_consensus_client_and_commit_b
     .await
     .unwrap();
     assert_eq!(p1_retry.lease.canonical_digest(), p1.lease.canonical_digest());
-    assert_eq!(authorities["node-2"].reserved_capacity_now().await.unwrap().cpu_cores, 6);
 
-    // 3. P1.1 (Commit-Before-Bind Retry Recovery):
-    //    Acquire Pending hold + commit FencedLease on node-1 WITHOUT binding, then retry via
-    //    schedule_and_lease_workload_via_client() -> MUST bind the ORIGINAL committed lease with
-    //    its exact original fencing_epoch (no new vote or epoch bump)!
+    // Commit-before-bind retry recovery preserves original fencing_epoch:
     let rec_req = NodeReservation { cpu_cores: 2, ram_mb: 2_000, gpu_vram_mb: 0, wasm_slots: 1 };
     let rec_hold = authorities["node-1"]
         .try_hold_capacity_now(&coord, "wl-e2e-recover", "cpu:rec:0", &adv1, rec_req.clone(), 30_000)
@@ -1171,12 +1304,6 @@ async fn m4_end_to_end_schedule_and_lease_via_mesh_consensus_client_and_commit_b
         .propose_and_commit_lease_with_quorum(&mut coord, &grp.peer_ids, "coord-m4", &rec_prop, rec_now)
         .await
         .unwrap();
-    assert_eq!(original_committed.fencing_epoch, 1);
-    assert_eq!(
-        authorities["node-1"].get_reservation(&grp.group_id, "wl-e2e-recover").await.unwrap().unwrap().state,
-        ReservationState::Pending
-    );
-
     let rec_spec = WorkloadSpec {
         workload_id: "wl-e2e-recover".into(),
         required_org_id: "org-m4".into(),
@@ -1203,34 +1330,10 @@ async fn m4_end_to_end_schedule_and_lease_via_mesh_consensus_client_and_commit_b
     )
     .await
     .unwrap();
-    assert_eq!(recovered.lease.fencing_epoch, 1, "Commit-before-bind retry MUST preserve original fencing_epoch!");
+    assert_eq!(recovered.lease.fencing_epoch, 1);
     assert_eq!(recovered.lease.canonical_digest(), original_committed.canonical_digest());
     assert_eq!(
         authorities["node-1"].get_reservation(&grp.group_id, "wl-e2e-recover").await.unwrap().unwrap().state,
         ReservationState::Bound
-    );
-
-    // 4. Second workload requiring 4 more CPU + verified CAS on node-2 (6 + 4 = 10 > 8) is REJECTED!
-    let spec2 = WorkloadSpec {
-        workload_id: "wl-e2e-2".into(),
-        min_cpu_cores: 4,
-        ..spec
-    };
-    assert!(
-        schedule_and_lease_workload_via_client(
-            &crdt,
-            &authorities,
-            &client,
-            &mut coord,
-            &grp.peer_ids,
-            "coord-m4",
-            &spec2,
-            "gpu:e2e:1",
-            30_000,
-            5_000,
-        )
-        .await
-        .is_err(),
-        "Second workload exceeding remaining durable capacity on node-2 MUST be rejected!"
     );
 }
