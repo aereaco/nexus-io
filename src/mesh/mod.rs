@@ -8,5 +8,6 @@
 //!    detection), Ed25519 signed Quorum Certificates, and monotonic fencing epochs on all leases.
 
 pub mod consensus;
+pub mod openraft_proto;
 pub mod resources;
 pub mod transport;
