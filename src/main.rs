@@ -6,11 +6,18 @@ fn print_cli_help() {
     println!("  nexus <COMMAND> [OPTIONS]");
     println!();
     println!("COMMANDS:");
-    println!("  start, serve   Start node strictly from a declared manifest (all services opt-in)");
-    println!("  check          Validate a manifest (schema, paths, compiled features) without starting");
-    println!("  init           Scaffold a declarative nexus.toml manifest (--preset erp|api|empty)");
-    println!("  install        Resolve, verify, and pin a package (github:..., oci://..., ns/pkg@ver)");
-    println!("  help           Print this command reference");
+    println!("  cluster init        Generate signed multi-node cluster bootstrap file");
+    println!("  node start          Start a Nexus-IO fabric node daemon (mesh RPC + /api/v1)");
+    println!("  node capabilities   Query a daemon's live signed capabilities via /api/v1");
+    println!("  mesh status         Query live mesh quorum, nodes, and active cells via /api/v1");
+    println!("  deploy              Deploy a Cell (wasm|container|vm) via daemon /api/v1");
+    println!("  cell inspect        Inspect a live Cell across the mesh via /api/v1");
+    println!("  cell terminate      Terminate a Cell and reclaim capacity via /api/v1");
+    println!("  start, serve        Start legacy manifest gateway");
+    println!("  check               Validate a manifest without starting");
+    println!("  init                Scaffold a declarative nexus.toml manifest");
+    println!("  install             Resolve, verify, and pin a package");
+    println!("  help                Print this command reference");
     println!();
     println!("OPTIONS:");
     println!("  -m, --manifest <PATH>   Path to AppManifest (.toml, .json, or .yaml)");
@@ -242,6 +249,215 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "✅ Installed {}/{}@{} (pinned blake3:{}, {} bytes)",
                 lock.namespace, lock.package, lock.version, lock.pinned_blake3, lock.size_bytes
             );
+            return Ok(());
+        }
+        "cluster" => {
+            if args.get(2).map(|s| s.as_str()) != Some("init") {
+                eprintln!("Usage: nexus cluster init --out <file> --group <id> [--org <org>] --nodes <id=mesh@api,...>");
+                std::process::exit(2);
+            }
+            let out = parse_flag_value(&args[3..], "-o", "--out")
+                .unwrap_or_else(|| "cluster.json".to_string());
+            let group = parse_flag_value(&args[3..], "-g", "--group")
+                .unwrap_or_else(|| "pool:nexus-default".to_string());
+            let org = parse_flag_value(&args[3..], "", "--org")
+                .unwrap_or_else(|| "org-nexus".to_string());
+            let nodes_raw = parse_flag_value(&args[3..], "-n", "--nodes").unwrap_or_else(|| {
+                eprintln!("Missing required --nodes <id=mesh_addr@api_addr,...>");
+                std::process::exit(2);
+            });
+            let mut specs = Vec::new();
+            for item in nodes_raw.split(',') {
+                let (nid, addrs) = item.split_once('=').unwrap_or_else(|| {
+                    eprintln!("Invalid node spec '{}': expected id=mesh_addr@api_addr", item);
+                    std::process::exit(2);
+                });
+                let (mesh_addr, api_addr) = addrs.split_once('@').unwrap_or_else(|| {
+                    eprintln!("Invalid node spec '{}': expected id=mesh_addr@api_addr", item);
+                    std::process::exit(2);
+                });
+                specs.push((nid.trim().to_string(), mesh_addr.trim().to_string(), api_addr.trim().to_string()));
+            }
+            let cfg = nexus_io::daemon::init_cluster_bootstrap(
+                std::path::Path::new(&out),
+                &group,
+                &org,
+                &specs,
+            )?;
+            println!(
+                "Initialized signed cluster '{}' ({} nodes) -> {}",
+                cfg.group_id,
+                cfg.nodes.len(),
+                out
+            );
+            return Ok(());
+        }
+        "node" => {
+            let sub = args.get(2).map(|s| s.as_str()).unwrap_or("");
+            match sub {
+                "start" => {
+                    let node_id = parse_flag_value(&args[3..], "", "--id").unwrap_or_else(|| {
+                        eprintln!("Missing required --id <node-id>");
+                        std::process::exit(2);
+                    });
+                    let cluster_file = parse_flag_value(&args[3..], "-c", "--cluster").unwrap_or_else(|| {
+                        eprintln!("Missing required --cluster <cluster.json>");
+                        std::process::exit(2);
+                    });
+                    let data_dir = parse_flag_value(&args[3..], "-d", "--data-dir")
+                        .unwrap_or_else(|| format!("./data-{}", node_id));
+                    let region = parse_flag_value(&args[3..], "", "--region")
+                        .unwrap_or_else(|| "local".to_string());
+                    let cpu_cores: u32 = parse_flag_value(&args[3..], "", "--cpu")
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(8);
+                    let ram_mb: u64 = parse_flag_value(&args[3..], "", "--ram-mb")
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(16_384);
+                    let enable_wasm = args[3..].iter().any(|a| a == "--wasm");
+                    let enable_container = args[3..].iter().any(|a| a == "--container");
+                    let enable_vm = args[3..].iter().any(|a| a == "--vm");
+                    let cfg = nexus_io::daemon::NodeDaemonConfig {
+                        node_id,
+                        cluster_file: std::path::PathBuf::from(cluster_file),
+                        data_dir: std::path::PathBuf::from(data_dir),
+                        region,
+                        cpu_cores,
+                        ram_mb,
+                        enable_wasm,
+                        wasm_slots: 4,
+                        enable_container,
+                        container_slots: 4,
+                        enable_vm,
+                        vm_slots: 2,
+                    };
+                    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+                    rt.block_on(nexus_io::daemon::run_node_daemon(cfg))?;
+                    return Ok(());
+                }
+                "capabilities" => {
+                    let api = parse_flag_value(&args[3..], "", "--api")
+                        .unwrap_or_else(|| "http://127.0.0.1:8101".to_string());
+                    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+                    let (status, json) = rt.block_on(nexus_io::daemon::client::daemon_api_json(
+                        "GET",
+                        &api,
+                        "/api/v1/node/capabilities",
+                        None,
+                    ))?;
+                    println!("{}", serde_json::to_string_pretty(&json)?);
+                    if status != 200 {
+                        std::process::exit(1);
+                    }
+                    return Ok(());
+                }
+                _ => {
+                    eprintln!("Usage: nexus node <start|capabilities> [OPTIONS]");
+                    std::process::exit(2);
+                }
+            }
+        }
+        "mesh" => {
+            if args.get(2).map(|s| s.as_str()) != Some("status") {
+                eprintln!("Usage: nexus mesh status --api <url>");
+                std::process::exit(2);
+            }
+            let api = parse_flag_value(&args[3..], "", "--api")
+                .unwrap_or_else(|| "http://127.0.0.1:8101".to_string());
+            let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+            let (status, json) = rt.block_on(nexus_io::daemon::client::daemon_api_json(
+                "GET",
+                &api,
+                "/api/v1/mesh/status",
+                None,
+            ))?;
+            println!("{}", serde_json::to_string_pretty(&json)?);
+            if status != 200 {
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+        "deploy" => {
+            use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+            let api = parse_flag_value(&args[2..], "", "--api")
+                .unwrap_or_else(|| "http://127.0.0.1:8101".to_string());
+            let cell_id = parse_flag_value(&args[2..], "", "--cell-id").unwrap_or_else(|| {
+                eprintln!("Missing required --cell-id <id>");
+                std::process::exit(2);
+            });
+            let replica_id = parse_flag_value(&args[2..], "", "--replica-id")
+                .unwrap_or_else(|| "r0".to_string());
+            let backend = parse_flag_value(&args[2..], "", "--backend").unwrap_or_else(|| {
+                eprintln!("Missing required --backend <wasm|container|vm>");
+                std::process::exit(2);
+            });
+            let artifact_path = parse_flag_value(&args[2..], "", "--artifact").unwrap_or_else(|| {
+                eprintln!("Missing required --artifact <file>");
+                std::process::exit(2);
+            });
+            let artifact_bytes = std::fs::read(&artifact_path)?;
+            let entrypoint = parse_flag_value(&args[2..], "", "--entrypoint");
+            let cell_args: Vec<String> = parse_flag_value(&args[2..], "", "--args")
+                .map(|s| s.split(',').map(|p| p.to_string()).collect())
+                .unwrap_or_default();
+            let cpu_cores: u32 = parse_flag_value(&args[2..], "", "--cpu")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1);
+            let ram_mb: u64 = parse_flag_value(&args[2..], "", "--ram-mb")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(128);
+            let require_hard_isolated = args[2..].iter().any(|a| a == "--hard-isolated");
+            let payload = serde_json::json!({
+                "cell_id": cell_id,
+                "replica_id": replica_id,
+                "backend": backend,
+                "artifact_b64": B64.encode(&artifact_bytes),
+                "cpu_cores": cpu_cores,
+                "ram_mb": ram_mb,
+                "require_hard_isolated": require_hard_isolated,
+                "entrypoint": entrypoint,
+                "args": cell_args
+            });
+            let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+            let (status, json) = rt.block_on(nexus_io::daemon::client::daemon_api_json(
+                "POST",
+                &api,
+                "/api/v1/cells/deploy",
+                Some(&payload),
+            ))?;
+            println!("{}", serde_json::to_string_pretty(&json)?);
+            if status != 200 {
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+        "cell" => {
+            let sub = args.get(2).map(|s| s.as_str()).unwrap_or("");
+            let api = parse_flag_value(&args[3..], "", "--api")
+                .unwrap_or_else(|| "http://127.0.0.1:8101".to_string());
+            let cell_id = parse_flag_value(&args[3..], "", "--cell-id").unwrap_or_else(|| {
+                eprintln!("Missing required --cell-id <id>");
+                std::process::exit(2);
+            });
+            let replica_id = parse_flag_value(&args[3..], "", "--replica-id")
+                .unwrap_or_else(|| "r0".to_string());
+            let path = format!("/api/v1/cells/{}/{}", cell_id, replica_id);
+            let method = match sub {
+                "inspect" => "GET",
+                "terminate" => "DELETE",
+                _ => {
+                    eprintln!("Usage: nexus cell <inspect|terminate> --api <url> --cell-id <id> [--replica-id r0]");
+                    std::process::exit(2);
+                }
+            };
+            let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+            let (status, json) = rt.block_on(nexus_io::daemon::client::daemon_api_json(
+                method, &api, &path, None,
+            ))?;
+            println!("{}", serde_json::to_string_pretty(&json)?);
+            if status != 200 {
+                std::process::exit(1);
+            }
             return Ok(());
         }
         other => {

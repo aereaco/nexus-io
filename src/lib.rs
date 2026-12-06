@@ -1,6 +1,7 @@
 pub mod arena;
 pub mod artifact;
 pub mod compute;
+pub mod daemon;
 pub mod db;
 pub mod economy;
 pub mod execution;
