@@ -1399,14 +1399,12 @@ impl Handler for DeployedAppHandler {
     }
 }
 
-#[cfg(feature = "runtime-wasm")]
 #[derive(Clone)]
 struct MeshStatusHandler {
     db: Arc<Database>,
     garage: Arc<BlobBridge>,
 }
 
-#[cfg(feature = "runtime-wasm")]
 #[async_trait]
 impl Handler for MeshStatusHandler {
     async fn handle(
@@ -1442,14 +1440,12 @@ impl Handler for MeshStatusHandler {
     }
 }
 
-#[cfg(feature = "runtime-wasm")]
 #[derive(Clone)]
 struct MeshGossipHandler {
     db: Arc<Database>,
     garage: Arc<BlobBridge>,
 }
 
-#[cfg(feature = "runtime-wasm")]
 #[async_trait]
 impl Handler for MeshGossipHandler {
     async fn handle(
@@ -1515,13 +1511,11 @@ impl Handler for MeshGossipHandler {
     }
 }
 
-#[cfg(feature = "runtime-wasm")]
 #[derive(Clone)]
 struct MeshBlobTransferHandler {
     garage: Arc<BlobBridge>,
 }
 
-#[cfg(feature = "runtime-wasm")]
 #[async_trait]
 impl Handler for MeshBlobTransferHandler {
     async fn handle(

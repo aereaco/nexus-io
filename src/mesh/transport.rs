@@ -28,6 +28,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
+use crate::execution::{
+    BackendKind, CellExecutionSpec, ExecutionInstanceReport, ExecutionManager,
+};
 use crate::mesh::consensus::{
     verify_signed_vote_signature, verify_term_promise_signature, CoordinationGroup,
     EpochInstallReceipt, FencedLease, FencedResourceGuard, GenesisAgreementReceipt,
@@ -40,6 +43,7 @@ use crate::mesh::resources::{
     CapacityOpContext, DurableReservationRecord, NodeAdvertisement, NodeCapacityAuthority,
     NodeReservation, VerifiedReleaseProof,
 };
+use crate::storage::cas_store::CasStore;
 
 /// Explicit wire protocol version verified on every incoming and outgoing RPC envelope.
 pub const WIRE_PROTOCOL_VERSION: u16 = 1;
@@ -253,7 +257,122 @@ impl SignedCapacityRequest {
     }
 }
 
-/// Top-level wire request with explicit separation of bootstrap, consensus, execution, and capacity boundaries.
+/// Boundary 5: Backend-neutral authenticated remote workload dispatch RPCs (Prototype Step 1).
+///
+/// Separate from `ExecutionBackend` (which is strictly host-local): this boundary authenticates
+/// the coordinator against locally trusted active membership, installs & verifies the quorum
+/// `FencedLease` on `FencedResourceGuard`, retrieves & verifies the immutable artifact from
+/// `CasStore`, and invokes `ExecutionManager` idempotently across WASM, Containers, and VMs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum WorkloadRpc {
+    Launch {
+        spec: CellExecutionSpec,
+        lease: FencedLease,
+    },
+    Inspect {
+        backend: BackendKind,
+        cell_id: String,
+        replica_id: String,
+    },
+    Terminate {
+        backend: BackendKind,
+        cell_id: String,
+        replica_id: String,
+        lease: FencedLease,
+    },
+}
+
+/// Coordinator-signed request targeting a host's `ExecutionManager` over the shared bounded transport.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SignedWorkloadRequest {
+    pub group_id: String,
+    pub membership_epoch: u64,
+    pub coordinator_node_id: String,
+    pub operation_id: String,
+    pub rpc: WorkloadRpc,
+    pub signature_b64: String,
+}
+
+impl SignedWorkloadRequest {
+    pub fn canonical_payload(
+        group_id: &str,
+        membership_epoch: u64,
+        coordinator_node_id: &str,
+        operation_id: &str,
+        rpc: &WorkloadRpc,
+    ) -> Result<Vec<u8>> {
+        let mut buf = Vec::with_capacity(256);
+        buf.extend_from_slice(b"NEXUS-WORKLOAD-RPC-v1");
+        let push_str = |b: &mut Vec<u8>, s: &str| {
+            b.extend_from_slice(&(s.len() as u32).to_be_bytes());
+            b.extend_from_slice(s.as_bytes());
+        };
+        push_str(&mut buf, group_id);
+        buf.extend_from_slice(&membership_epoch.to_be_bytes());
+        push_str(&mut buf, coordinator_node_id);
+        push_str(&mut buf, operation_id);
+        let rpc_bytes = serde_json::to_vec(rpc)?;
+        buf.extend_from_slice(&(rpc_bytes.len() as u32).to_be_bytes());
+        buf.extend_from_slice(&rpc_bytes);
+        Ok(buf)
+    }
+
+    pub fn sign(
+        group_id: impl Into<String>,
+        membership_epoch: u64,
+        coordinator_node_id: impl Into<String>,
+        operation_id: impl Into<String>,
+        rpc: WorkloadRpc,
+        coordinator_ed25519_sk_b64: &str,
+    ) -> Result<Self> {
+        let group_id = group_id.into();
+        let coordinator_node_id = coordinator_node_id.into();
+        let operation_id = operation_id.into();
+        if operation_id.trim().is_empty() {
+            anyhow::bail!("SignedWorkloadRequest requires a non-empty operation_id");
+        }
+        let payload = Self::canonical_payload(
+            &group_id,
+            membership_epoch,
+            &coordinator_node_id,
+            &operation_id,
+            &rpc,
+        )?;
+        let signature_b64 = nexus_db::auth::ed25519_sign(coordinator_ed25519_sk_b64, &payload)?;
+        Ok(Self {
+            group_id,
+            membership_epoch,
+            coordinator_node_id,
+            operation_id,
+            rpc,
+            signature_b64,
+        })
+    }
+
+    pub fn verify(&self, coordinator_ed25519_pk_b64: &str) -> Result<()> {
+        if self.operation_id.trim().is_empty() {
+            anyhow::bail!("SignedWorkloadRequest requires a non-empty operation_id");
+        }
+        let payload = Self::canonical_payload(
+            &self.group_id,
+            self.membership_epoch,
+            &self.coordinator_node_id,
+            &self.operation_id,
+            &self.rpc,
+        )?;
+        if !nexus_db::auth::ed25519_verify(coordinator_ed25519_pk_b64, &payload, &self.signature_b64) {
+            anyhow::bail!(
+                "Invalid Ed25519 signature from coordinator '{}' on SignedWorkloadRequest",
+                self.coordinator_node_id
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Top-level wire request with explicit separation of bootstrap, consensus, execution, capacity,
+/// and backend-neutral workload dispatch boundaries.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "boundary", content = "payload", rename_all = "snake_case")]
 pub enum WireRequest {
@@ -261,6 +380,7 @@ pub enum WireRequest {
     Consensus(ConsensusRpc),
     Execution(ExecutionRpc),
     Capacity(SignedCapacityRequest),
+    Workload(SignedWorkloadRequest),
 }
 
 /// Top-level wire response preserving typed `VoterRejectReason` across the network boundary.
@@ -297,6 +417,16 @@ pub enum WireResponse {
     },
     ReleasedOk {
         released: bool,
+    },
+    WorkloadOk {
+        report: ExecutionInstanceReport,
+    },
+    WorkloadInspectOk {
+        report: Option<ExecutionInstanceReport>,
+    },
+    WorkloadTerminatedOk {
+        report: ExecutionInstanceReport,
+        stop_attestation: HostExecutionStopAttestation,
     },
     Rejected {
         reason: VoterRejectReason,
@@ -398,6 +528,27 @@ pub async fn dispatch_wire_request_with_authority(
     voter: &VoterNode,
     guard: &FencedResourceGuard,
     authority: Option<&NodeCapacityAuthority>,
+    req: WireRequest,
+    authenticated_peer_node_id: Option<&str>,
+) -> WireResponse {
+    dispatch_wire_request_full(
+        voter,
+        guard,
+        authority,
+        None,
+        None,
+        req,
+        authenticated_peer_node_id,
+    )
+    .await
+}
+
+pub async fn dispatch_wire_request_full(
+    voter: &VoterNode,
+    guard: &FencedResourceGuard,
+    authority: Option<&NodeCapacityAuthority>,
+    execution: Option<&ExecutionManager>,
+    cas: Option<&CasStore>,
     req: WireRequest,
     authenticated_peer_node_id: Option<&str>,
 ) -> WireResponse {
@@ -639,6 +790,183 @@ pub async fn dispatch_wire_request_with_authority(
             )
             .await
         }
+        WireRequest::Workload(signed_req) => {
+            dispatch_workload_request_authenticated(
+                voter,
+                guard,
+                execution,
+                cas,
+                signed_req,
+                authenticated_peer_node_id,
+            )
+            .await
+        }
+    }
+}
+
+async fn dispatch_workload_request_authenticated(
+    voter: &VoterNode,
+    guard: &FencedResourceGuard,
+    execution: Option<&ExecutionManager>,
+    cas: Option<&CasStore>,
+    signed_req: SignedWorkloadRequest,
+    authenticated_peer_node_id: Option<&str>,
+) -> WireResponse {
+    let Some(exec_mgr) = execution else {
+        return WireResponse::Err {
+            message: "ExecutionManager is not mounted on this fabric node".into(),
+        };
+    };
+    if let Some(peer_nid) = authenticated_peer_node_id {
+        if peer_nid != signed_req.coordinator_node_id {
+            return WireResponse::Err {
+                message: format!(
+                    "Workload RPC peer mismatch: authenticated peer '{}' cannot act as coordinator '{}'",
+                    peer_nid, signed_req.coordinator_node_id
+                ),
+            };
+        }
+    }
+    let epoch_cfg = match voter
+        .active_epoch_config(&signed_req.group_id, signed_req.membership_epoch)
+        .await
+    {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            if let Some(reason) = e.downcast_ref::<VoterRejectReason>() {
+                return WireResponse::Rejected {
+                    reason: reason.clone(),
+                };
+            }
+            return WireResponse::Err {
+                message: e.to_string(),
+            };
+        }
+    };
+    let Some(member) = epoch_cfg.members.get(&signed_req.coordinator_node_id) else {
+        return WireResponse::Err {
+            message: format!(
+                "Coordinator '{}' is not an authorized member of group '{}' at active epoch {}",
+                signed_req.coordinator_node_id, signed_req.group_id, signed_req.membership_epoch
+            ),
+        };
+    };
+    if let Err(e) = signed_req.verify(&member.ed25519_pubkey) {
+        return WireResponse::Err {
+            message: e.to_string(),
+        };
+    }
+
+    match signed_req.rpc {
+        WorkloadRpc::Launch { spec, lease } => {
+            if lease.group_id != signed_req.group_id
+                || lease.holder_node_id != voter.node_id
+                || lease.resource_key != spec.resource_key
+                || lease.workload_id != spec.workload_id
+            {
+                return WireResponse::Err {
+                    message: format!(
+                        "WorkloadRpc::Launch lease ('{}', holder='{}', res='{}', wl='{}') does not match target node '{}' / spec",
+                        lease.group_id,
+                        lease.holder_node_id,
+                        lease.resource_key,
+                        lease.workload_id,
+                        voter.node_id
+                    ),
+                };
+            }
+            // 1. Install & authorize the quorum FencedLease on this host's FencedResourceGuard.
+            if let Err(e) = guard
+                .install_lease_authorized_by_voter(
+                    voter,
+                    &lease,
+                    Some(&signed_req.coordinator_node_id),
+                )
+                .await
+            {
+                return WireResponse::Err {
+                    message: e.to_string(),
+                };
+            }
+            // 2. Retrieve & verify immutable artifact bytes from CasStore by BLAKE3 CID.
+            let Some(cas_store) = cas else {
+                return WireResponse::Err {
+                    message: "CasStore is not mounted on this execution node".into(),
+                };
+            };
+            let artifact_bytes = match cas_store
+                .get_verified_blob(crate::registry::REGISTRY_BUCKET, "blobs/", &spec.artifact_cid)
+                .await
+            {
+                Ok(b) => b,
+                Err(e) => {
+                    return WireResponse::Err {
+                        message: e.to_string(),
+                    };
+                }
+            };
+            // 3. Launch via backend-neutral ExecutionManager (idempotent by lease_digest).
+            match exec_mgr.launch(&spec, &lease, &artifact_bytes).await {
+                Ok(report) => WireResponse::WorkloadOk { report },
+                Err(e) => WireResponse::Err {
+                    message: e.to_string(),
+                },
+            }
+        }
+        WorkloadRpc::Inspect {
+            backend,
+            cell_id,
+            replica_id,
+        } => match exec_mgr.inspect(backend, &cell_id, &replica_id).await {
+            Ok(report) => WireResponse::WorkloadInspectOk { report },
+            Err(e) => WireResponse::Err {
+                message: e.to_string(),
+            },
+        },
+        WorkloadRpc::Terminate {
+            backend,
+            cell_id,
+            replica_id,
+            lease,
+        } => {
+            if lease.group_id != signed_req.group_id || lease.holder_node_id != voter.node_id {
+                return WireResponse::Err {
+                    message: format!(
+                        "WorkloadRpc::Terminate lease ('{}', holder='{}') does not match node '{}'",
+                        lease.group_id, lease.holder_node_id, voter.node_id
+                    ),
+                };
+            }
+            let digest = lease.canonical_digest();
+            let report = match exec_mgr
+                .terminate(
+                    backend,
+                    &cell_id,
+                    &replica_id,
+                    &lease.lease_id,
+                    &digest,
+                    lease.fencing_epoch,
+                )
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    return WireResponse::Err {
+                        message: e.to_string(),
+                    };
+                }
+            };
+            // Supervisor-confirmed stop -> revoke local authorization -> sign HostExecutionStopAttestation!
+            match guard.attest_execution_stopped(exec_mgr, voter, &lease).await {
+                Ok(stop_attestation) => WireResponse::WorkloadTerminatedOk {
+                    report,
+                    stop_attestation,
+                },
+                Err(e) => WireResponse::Err {
+                    message: e.to_string(),
+                },
+            }
+        }
     }
 }
 
@@ -853,6 +1181,24 @@ pub async fn serve_framed_consensus_and_capacity_listener(
     authority: Option<Arc<NodeCapacityAuthority>>,
     limits: ServerTransportLimits,
 ) {
+    serve_framed_fabric_node_listener(listener, voter, guard, authority, None, None, limits).await;
+}
+
+/// Serve all 5 bounded, versioned fabric RPC boundaries (`Bootstrap`, `Consensus`, `Execution`,
+/// `Capacity`, and backend-neutral `Workload`) on a `TcpListener`.
+///
+/// Pure non-executing fabric nodes pass `execution = None` (or an empty `ExecutionManager`),
+/// remaining full participants in consensus, capacity, and storage!
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_framed_fabric_node_listener(
+    listener: TcpListener,
+    voter: Arc<VoterNode>,
+    guard: Arc<FencedResourceGuard>,
+    authority: Option<Arc<NodeCapacityAuthority>>,
+    execution: Option<Arc<ExecutionManager>>,
+    cas: Option<Arc<CasStore>>,
+    limits: ServerTransportLimits,
+) {
     let conn_sem = Arc::new(Semaphore::new(limits.max_concurrent_connections.max(1)));
     let max_frame_bytes = limits.max_frame_bytes.min(MAX_RPC_FRAME_BYTES);
     loop {
@@ -867,6 +1213,8 @@ pub async fn serve_framed_consensus_and_capacity_listener(
         let v = voter.clone();
         let g = guard.clone();
         let a = authority.clone();
+        let e_mgr = execution.clone();
+        let c_store = cas.clone();
         let read_timeout = limits.read_timeout;
         let write_timeout = limits.write_timeout;
         tokio::spawn(async move {
@@ -878,10 +1226,12 @@ pub async fn serve_framed_consensus_and_capacity_listener(
             .await;
             match read_res {
                 Ok(Ok(env)) => {
-                    let body = dispatch_wire_request_with_authority(
+                    let body = dispatch_wire_request_full(
                         &v,
                         &g,
                         a.as_deref(),
+                        e_mgr.as_deref(),
+                        c_store.as_deref(),
                         env.body,
                         None,
                     )
@@ -1890,6 +2240,18 @@ impl<C: ConsensusPeerChannel> MeshConsensusClient<C> {
     ) -> Result<WireResponse> {
         let deadline = Instant::now() + self.config.round_timeout;
         self.send_single_with_retry(target_node_id, WireRequest::Capacity(req), deadline)
+            .await
+    }
+
+    /// Send a coordinator-signed, backend-neutral `WorkloadRpc` to a target execution node over
+    /// the shared bounded transport (framed TCP or Iroh/QUIC).
+    pub async fn send_workload_rpc(
+        &self,
+        target_node_id: &str,
+        req: SignedWorkloadRequest,
+    ) -> Result<WireResponse> {
+        let deadline = Instant::now() + self.config.round_timeout;
+        self.send_single_with_retry(target_node_id, WireRequest::Workload(req), deadline)
             .await
     }
 

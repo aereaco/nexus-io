@@ -207,6 +207,7 @@ fn signed_adv(
         tombstone: false,
         expires_at_ms: now + 120_000,
         lamport_ts: 1,
+        capabilities: Default::default(),
         signature: String::new(),
     };
     adv.sign(sk).unwrap();

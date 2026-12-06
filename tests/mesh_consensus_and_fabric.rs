@@ -157,6 +157,7 @@ async fn p0_resource_trust_crdt_expiry_membership_digest_and_authenticated_bound
         expires_at_ms: exp,
         lamport_ts: 1,
         signature: String::new(),
+        capabilities: Default::default(),
     };
     adv_c.sign(&sk_c).unwrap();
 
@@ -185,6 +186,9 @@ async fn p0_resource_trust_crdt_expiry_membership_digest_and_authenticated_bound
         preferred_region: Some("us-east".into()),
         input_cas_cid: Some(cid.clone()),
         require_verified_cas_locality: true,
+        required_backend: None,
+        min_enforcement: None,
+        required_backend_slots: 0,
     };
     let dec1 = schedule_and_lease_workload(
         &crdt_a,

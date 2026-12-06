@@ -19,10 +19,11 @@
 
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::db::Database;
+use crate::execution::{BackendKind, EnforcementProfile, NodeCapabilities};
 use crate::mesh::consensus::{
     verify_term_certificate_and_adoption, ClockSkewPolicy, CoordinationGroup, FencedLease,
     HostExecutionStopAttestation, LeaseProposal, LeaseResourceSpec, LocalFenceInstallReceipt,
@@ -63,6 +64,10 @@ pub struct NodeAdvertisement {
     pub advertised_cas_cids: Vec<String>,
     pub gpus: Vec<GpuCapability>,
     pub wasm_slots: u32,
+    /// Versioned, signed node execution capabilities (ADR-001 / ADR-002 / Prototype Step 1).
+    /// Pure non-executing fabric nodes advertise empty `execution_backends: []`.
+    #[serde(default)]
+    pub capabilities: NodeCapabilities,
     pub healthy: bool,
     #[serde(default)]
     pub tombstone: bool,
@@ -131,6 +136,7 @@ impl NodeAdvertisement {
                 push_len_prefixed(&mut out, api.as_bytes());
             }
         }
+        self.capabilities.canonical_encode(&mut out);
         out
     }
 
@@ -253,30 +259,52 @@ impl ResourceMeshCrdt {
     }
 }
 
-/// Authoritative per-node reservation resource vector.
+/// Authoritative per-node reservation resource vector (backend-neutral across WASM, Containers, VMs).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeReservation {
     pub cpu_cores: u32,
     pub ram_mb: u64,
     pub gpu_vram_mb: u64,
     pub wasm_slots: u32,
+    /// Backend-neutral execution slot reservations (`Wasm`, `Container`, `Vm`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub backend_slots: BTreeMap<BackendKind, u32>,
 }
 
 impl NodeReservation {
     pub fn saturating_add(&self, other: &Self) -> Self {
+        let mut backend_slots = self.backend_slots.clone();
+        for (k, v) in &other.backend_slots {
+            let entry = backend_slots.entry(*k).or_insert(0);
+            *entry = entry.saturating_add(*v);
+        }
         Self {
             cpu_cores: self.cpu_cores.saturating_add(other.cpu_cores),
             ram_mb: self.ram_mb.saturating_add(other.ram_mb),
             gpu_vram_mb: self.gpu_vram_mb.saturating_add(other.gpu_vram_mb),
             wasm_slots: self.wasm_slots.saturating_add(other.wasm_slots),
+            backend_slots,
         }
     }
 
     pub fn fits_within(&self, ceiling: &NodeCapacityCeiling) -> bool {
-        self.cpu_cores <= ceiling.max_cpu_cores
-            && self.ram_mb <= ceiling.max_ram_mb
-            && self.gpu_vram_mb <= ceiling.max_gpu_vram_mb
-            && self.wasm_slots <= ceiling.max_wasm_slots
+        if self.cpu_cores > ceiling.max_cpu_cores
+            || self.ram_mb > ceiling.max_ram_mb
+            || self.gpu_vram_mb > ceiling.max_gpu_vram_mb
+            || self.wasm_slots > ceiling.max_wasm_slots
+        {
+            return false;
+        }
+        for (kind, needed) in &self.backend_slots {
+            if *needed == 0 {
+                continue;
+            }
+            let cap = ceiling.max_backend_slots.get(kind).copied().unwrap_or(0);
+            if *needed > cap {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -291,16 +319,25 @@ pub struct NodeCapacityCeiling {
     pub max_ram_mb: u64,
     pub max_gpu_vram_mb: u64,
     pub max_wasm_slots: u32,
+    /// Backend-neutral execution slot ceilings keyed by `BackendKind` (`Wasm`, `Container`, `Vm`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub max_backend_slots: BTreeMap<BackendKind, u32>,
 }
 
 impl NodeCapacityCeiling {
     pub fn conservative_with_advertisement(&self, adv: &NodeAdvertisement) -> Self {
         let adv_gpu = adv.gpus.iter().map(|g| g.free_vram_mb).max().unwrap_or(0);
+        let mut max_backend_slots = BTreeMap::new();
+        for (kind, cap) in &self.max_backend_slots {
+            let adv_cap = adv.capabilities.slot_capacity_for(*kind);
+            max_backend_slots.insert(*kind, (*cap).min(adv_cap));
+        }
         Self {
             max_cpu_cores: self.max_cpu_cores.min(adv.available_cpu_cores),
             max_ram_mb: self.max_ram_mb.min(adv.available_ram_mb),
             max_gpu_vram_mb: self.max_gpu_vram_mb.min(adv_gpu),
             max_wasm_slots: self.max_wasm_slots.min(adv.wasm_slots),
+            max_backend_slots,
         }
     }
 }
@@ -1325,26 +1362,34 @@ impl NodeCapacityAuthority {
     /// Production entrypoint: atomically promote a `Pending` hold to `Bound` (and mark any
     /// superseded same-group reservations `Superseded`) in ONE database transaction.
     ///
-    /// Requires `lease.requested_resources` to be `Some(...)` (no legacy `None` admission bypass)
-    /// and validates exact binding of `(reservation_key, cpu, ram, gpu, wasm)`.
+    /// Fails closed unless this `NodeCapacityAuthority` is enrolled with a local `VoterNode`
+    /// (`with_trusted_host_from_voter`) so production binding NEVER falls back to trusting an
+    /// unverified caller-supplied `CoordinationGroup`!
     pub async fn bind_committed_lease_now(
         &self,
         group: &CoordinationGroup,
         lease: &FencedLease,
     ) -> Result<DurableReservationRecord> {
-        self.bind_committed_lease_internal(group, lease, CoordinationGroup::now_ms(), None)
+        self.bind_committed_lease_internal(group, lease, CoordinationGroup::now_ms(), None, true)
             .await
     }
 
     /// Signed RPC entrypoint with atomic durable operation deduplication (Milestone 4.1.1 P1.1).
+    /// Fails closed unless this `NodeCapacityAuthority` is enrolled with a local `VoterNode`.
     pub async fn bind_committed_lease_with_op_now(
         &self,
         group: &CoordinationGroup,
         lease: &FencedLease,
         op_ctx: CapacityOpContext<'_>,
     ) -> Result<DurableReservationRecord> {
-        self.bind_committed_lease_internal(group, lease, CoordinationGroup::now_ms(), Some(op_ctx))
-            .await
+        self.bind_committed_lease_internal(
+            group,
+            lease,
+            CoordinationGroup::now_ms(),
+            Some(op_ctx),
+            true,
+        )
+        .await
     }
 
     /// Deterministic clock entrypoint strictly for tests.
@@ -1354,7 +1399,7 @@ impl NodeCapacityAuthority {
         lease: &FencedLease,
         now_ms: u64,
     ) -> Result<DurableReservationRecord> {
-        self.bind_committed_lease_internal(group, lease, now_ms, None)
+        self.bind_committed_lease_internal(group, lease, now_ms, None, false)
             .await
     }
 
@@ -1364,6 +1409,7 @@ impl NodeCapacityAuthority {
         lease: &FencedLease,
         now_ms: u64,
         op_ctx: Option<CapacityOpContext<'_>>,
+        require_enrolled_voter: bool,
     ) -> Result<DurableReservationRecord> {
         self.require_trusted_clock()?;
         if lease.holder_node_id != self.node_id {
@@ -1400,11 +1446,11 @@ impl NodeCapacityAuthority {
             ram_mb: res_spec.ram_mb,
             gpu_vram_mb: res_spec.gpu_vram_mb,
             wasm_slots: res_spec.wasm_slots,
+            backend_slots: res_spec.backend_slots.clone(),
         };
 
-        // Milestone 4.1.1.1: When enrolled with a local `VoterNode`, derive the authoritative active
-        // membership strictly from the host's locally trusted durable voter state rather than
-        // trusting a caller-supplied `CoordinationGroup`!
+        // Production trust boundary: derive the authoritative active membership strictly from
+        // this host's locally enrolled durable `VoterNode` (no untrusted fallback in production!).
         if let Some(ref voter) = self.trusted_voter {
             let active_cfg = voter
                 .active_epoch_config(&lease.group_id, lease.qc.epoch)
@@ -1415,6 +1461,11 @@ impl NodeCapacityAuthority {
                 active_cfg,
             );
             locally_verified_group.verify_qc(&lease.qc)?;
+        } else if require_enrolled_voter {
+            anyhow::bail!(
+                "NodeCapacityAuthority '{}' is not enrolled with a local trusted VoterNode (call with_trusted_host_from_voter); refusing untrusted production BindLease fallback",
+                self.node_id
+            );
         } else {
             group.verify_qc(&lease.qc)?;
         }
@@ -2076,6 +2127,7 @@ impl NodeCapacityAuthority {
                 ram_mb: res_spec.ram_mb,
                 gpu_vram_mb: res_spec.gpu_vram_mb,
                 wasm_slots: res_spec.wasm_slots,
+                backend_slots: res_spec.backend_slots.clone(),
             };
 
             let existing_idx = records.iter().position(|r| r.reservation_key == rkey);
@@ -2298,6 +2350,16 @@ pub struct WorkloadSpec {
     pub required_gpu_api: Option<String>,
     #[serde(default)]
     pub required_wasm_slots: u32,
+    /// Optional required execution backend (`Wasm`, `Container`, `Vm`). When `Some(kind)`,
+    /// pure non-executing fabric nodes and nodes lacking that backend are never eligible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_backend: Option<BackendKind>,
+    /// Optional minimum per-dimension enforcement profile required by this workload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_enforcement: Option<EnforcementProfile>,
+    /// Execution slots required on `required_backend` (defaults to 1 when `required_backend` is `Some`).
+    #[serde(default)]
+    pub required_backend_slots: u32,
     pub preferred_region: Option<String>,
     pub input_cas_cid: Option<String>,
     /// If true, only nodes with `input_cas_cid` in `verified_local_cas_cids` are eligible.
@@ -2461,6 +2523,7 @@ pub async fn schedule_and_lease_workload(
             ram_mb: spec.min_ram_mb,
             gpu_vram_mb: spec.min_gpu_vram_mb,
             wasm_slots: spec.required_wasm_slots,
+            backend_slots: BTreeMap::new(),
         },
     )?;
 
@@ -2500,11 +2563,17 @@ pub async fn schedule_and_lease_workload_via_client<C: ConsensusPeerChannel>(
     hold_ttl_ms: u64,
 ) -> Result<PlacementDecision> {
     let now = CoordinationGroup::now_ms();
+    let mut backend_slots = BTreeMap::new();
+    if let Some(kind) = spec.required_backend {
+        let slots = spec.required_backend_slots.max(1);
+        backend_slots.insert(kind, slots);
+    }
     let req = NodeReservation {
         cpu_cores: spec.min_cpu_cores,
         ram_mb: spec.min_ram_mb,
         gpu_vram_mb: spec.min_gpu_vram_mb,
         wasm_slots: spec.required_wasm_slots,
+        backend_slots,
     };
 
     // Fast idempotent retry check:
@@ -2601,6 +2670,14 @@ pub async fn schedule_and_lease_workload_via_client<C: ConsensusPeerChannel>(
     for n in crdt.nodes.values() {
         if !n.healthy || n.tombstone || now >= n.expires_at_ms || n.org_id != spec.required_org_id {
             continue;
+        }
+        if let Some(req_backend) = spec.required_backend {
+            if !n
+                .capabilities
+                .supports_backend(req_backend, spec.min_enforcement.as_ref())
+            {
+                continue;
+            }
         }
         let Some(member) = group.members.get(&n.node_id) else {
             continue;
@@ -2718,6 +2795,7 @@ pub async fn schedule_and_lease_workload_via_client<C: ConsensusPeerChannel>(
             ram_mb: req.ram_mb,
             gpu_vram_mb: req.gpu_vram_mb,
             wasm_slots: req.wasm_slots,
+            backend_slots: req.backend_slots.clone(),
         }),
     };
 

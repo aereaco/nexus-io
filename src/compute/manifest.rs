@@ -1193,6 +1193,7 @@ impl ManifestReconciler {
                     .await?;
 
                 // Resolve verified module bytes if present in registry; otherwise keep declarative artifact ref
+                #[cfg(feature = "runtime-wasm")]
                 let module_bytes = if let Some(cid) = compiled.artifact.strip_prefix("blake3:") {
                     match cells.runtimes().resolve_runtime(cid).await {
                         Ok(crate::compute::wasm_registry::ResolvedRuntime::Wasm(b))
@@ -1202,6 +1203,8 @@ impl ManifestReconciler {
                 } else {
                     Vec::new()
                 };
+                #[cfg(not(feature = "runtime-wasm"))]
+                let module_bytes: Vec<u8> = Vec::new();
 
                 cells
                     .wake_workload(

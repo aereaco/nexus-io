@@ -15,14 +15,14 @@ path = "src/lib.rs"
 
 [features]
 # =============================================================================
-# Deployment Profiles (2 clean tiers — compose any profile with `gui-all`)
+# Deployment Profiles (compose fabric `core` with optional `exec-*` / `gui-all`)
 # =============================================================================
-default = ["core"]
+default = ["core", "exec-wasm"]
 
-# Minimal sovereign microkernel: Wasmtime 51 + WASI, Nexus-DB (core+auth+cbor),
-# BlobBridge + CasStore, UxGateway (HTTP/WS), IAM + CapabilitySet, NexusMetrics.
+# Pure fabric participant (ADR-001): identity, IAM, mesh consensus & fencing,
+# NodeCapacityAuthority, CasStore + BlobBridge, Nexus-DB (core+auth+cbor), UxGateway.
+# Empirically ZERO Wasmtime/Cranelift crates!
 core = [
-    "runtime-wasm",
     "db-auth",
     "db-cbor",
 ]
@@ -30,6 +30,7 @@ core = [
 # Full headless platform: every domain bundle enabled (compose with `gui-all` for native WebView).
 full = [
     "core",
+    "exec-wasm",
     "runtime-all",
     "db-all",
     "net-all",
@@ -44,8 +45,9 @@ full = [
 iam-webauthn = ["dep:webauthn-rs"]
 
 # =============================================================================
-# Domain 1: Runtime (Wasmtime is the sole guest runtime; JS/TS/DBs run as Wasm)
+# Domain 1: Execution Backends & Artifact Clients (ADR-001 / ADR-002 / ADR-003)
 # =============================================================================
+exec-wasm = ["runtime-wasm"]
 runtime-wasm = ["dep:wasmtime", "dep:wasmtime-wasi"]
 runtime-oci = [
     "dep:hyper",

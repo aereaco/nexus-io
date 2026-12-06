@@ -85,6 +85,9 @@ pub struct LeaseResourceSpec {
     pub ram_mb: u64,
     pub gpu_vram_mb: u64,
     pub wasm_slots: u32,
+    /// Backend-neutral execution slot reservations (`Wasm`, `Container`, `Vm`) bound into the lease digest.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub backend_slots: std::collections::BTreeMap<crate::execution::BackendKind, u32>,
 }
 
 /// Cryptographically signed resource-host attestation proving that execution of a specific
@@ -1775,6 +1778,14 @@ pub fn hash_lease_proposal_with_resources(
         hasher.update(&res.ram_mb.to_be_bytes());
         hasher.update(&res.gpu_vram_mb.to_be_bytes());
         hasher.update(&res.wasm_slots.to_be_bytes());
+        if !res.backend_slots.is_empty() {
+            hasher.update(b"NEXUS-LEASE-BACKEND-SLOTS-v1");
+            hasher.update(&(res.backend_slots.len() as u32).to_be_bytes());
+            for (kind, slots) in &res.backend_slots {
+                push_len_prefixed(&mut hasher, kind.canonical_tag().as_bytes());
+                hasher.update(&slots.to_be_bytes());
+            }
+        }
     }
     hasher.finalize().to_hex().to_string()
 }
