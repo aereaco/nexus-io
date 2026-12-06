@@ -14,6 +14,10 @@
 
 #[cfg(feature = "runtime-wasm")]
 pub mod wasm;
+#[cfg(feature = "exec-container")]
+pub mod container;
+#[cfg(feature = "exec-vm")]
+pub mod vm;
 
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};

@@ -250,7 +250,7 @@ async fn m4_cross_coordinator_admission_stop_attestation_fence_receipt_and_preco
             max_cpu_cores: 10,
             max_ram_mb: 32_000,
             max_gpu_vram_mb: 20_000,
-            max_wasm_slots: 4,
+            max_wasm_slots: 4, max_backend_slots: Default::default()
         },
     )
     .with_trusted_host_from_voter(&grp_a.voters[0], &grp_a.group_id, 1)
@@ -268,7 +268,7 @@ async fn m4_cross_coordinator_admission_stop_attestation_fence_receipt_and_preco
                 "wl-untrusted",
                 "res:a:0",
                 &adv_a,
-                NodeReservation { cpu_cores: 2, ram_mb: 1024, gpu_vram_mb: 0, wasm_slots: 1 },
+                NodeReservation { cpu_cores: 2, ram_mb: 1024, gpu_vram_mb: 0, wasm_slots: 1 , backend_slots: Default::default()},
                 t0 + 10_000,
                 t0,
             )
@@ -287,7 +287,7 @@ async fn m4_cross_coordinator_admission_stop_attestation_fence_receipt_and_preco
             "wl-forged-adv",
             "res:a:forged",
             &bad_sig_adv,
-            NodeReservation { cpu_cores: 2, ram_mb: 1024, gpu_vram_mb: 0, wasm_slots: 1 },
+            NodeReservation { cpu_cores: 2, ram_mb: 1024, gpu_vram_mb: 0, wasm_slots: 1 , backend_slots: Default::default()},
             t0 + 10_000,
             t0,
         )
@@ -303,7 +303,7 @@ async fn m4_cross_coordinator_admission_stop_attestation_fence_receipt_and_preco
             "wl-expired-adv",
             "res:a:expired",
             &expired_adv,
-            NodeReservation { cpu_cores: 2, ram_mb: 1024, gpu_vram_mb: 0, wasm_slots: 1 },
+            NodeReservation { cpu_cores: 2, ram_mb: 1024, gpu_vram_mb: 0, wasm_slots: 1 , backend_slots: Default::default()},
             t0 + 10_000,
             t0,
         )
@@ -318,7 +318,7 @@ async fn m4_cross_coordinator_admission_stop_attestation_fence_receipt_and_preco
             "wl-too-big",
             "res:a:big",
             &adv_a,
-            NodeReservation { cpu_cores: 12, ram_mb: 1024, gpu_vram_mb: 0, wasm_slots: 1 },
+            NodeReservation { cpu_cores: 12, ram_mb: 1024, gpu_vram_mb: 0, wasm_slots: 1 , backend_slots: Default::default()},
             t0 + 10_000,
             t0,
         )
@@ -341,7 +341,7 @@ async fn m4_cross_coordinator_admission_stop_attestation_fence_receipt_and_preco
                     "wl-cross-a",
                     "res:shared-name",
                     &adv,
-                    NodeReservation { cpu_cores: 6, ram_mb: 8_000, gpu_vram_mb: 8_000, wasm_slots: 1 },
+                    NodeReservation { cpu_cores: 6, ram_mb: 8_000, gpu_vram_mb: 8_000, wasm_slots: 1 , backend_slots: Default::default()},
                     t0 + 10_000,
                     t0,
                 )
@@ -360,7 +360,7 @@ async fn m4_cross_coordinator_admission_stop_attestation_fence_receipt_and_preco
                     "wl-cross-b",
                     "res:shared-name",
                     &adv,
-                    NodeReservation { cpu_cores: 6, ram_mb: 8_000, gpu_vram_mb: 8_000, wasm_slots: 1 },
+                    NodeReservation { cpu_cores: 6, ram_mb: 8_000, gpu_vram_mb: 8_000, wasm_slots: 1 , backend_slots: Default::default()},
                     t0 + 10_000,
                     t0,
                 )
@@ -376,14 +376,14 @@ async fn m4_cross_coordinator_admission_stop_attestation_fence_receipt_and_preco
     let iso_auth = NodeCapacityAuthority::new(
         "node-1",
         iso_db,
-        NodeCapacityCeiling { max_cpu_cores: 10, max_ram_mb: 32_000, max_gpu_vram_mb: 20_000, max_wasm_slots: 4 },
+        NodeCapacityCeiling { max_cpu_cores: 10, max_ram_mb: 32_000, max_gpu_vram_mb: 20_000, max_wasm_slots: 4 , max_backend_slots: Default::default()},
     )
     .with_trusted_host_from_voter(&grp_a.voters[0], &grp_a.group_id, 1)
     .await
     .unwrap()
     .with_clock_skew_policy(ClockSkewPolicy::bounded(500, 1_000));
 
-    let req4 = NodeReservation { cpu_cores: 4, ram_mb: 4_000, gpu_vram_mb: 4_000, wasm_slots: 1 };
+    let req4 = NodeReservation { cpu_cores: 4, ram_mb: 4_000, gpu_vram_mb: 4_000, wasm_slots: 1 , backend_slots: Default::default()};
     let hold_a = iso_auth
         .try_hold_capacity_at_for_test(&coord_a, "wl-a1", "gpu:0", &adv_a, req4.clone(), t0 + 10_000, t0)
         .await
@@ -406,7 +406,7 @@ async fn m4_cross_coordinator_admission_stop_attestation_fence_receipt_and_preco
             cpu_cores: req4.cpu_cores,
             ram_mb: req4.ram_mb,
             gpu_vram_mb: req4.gpu_vram_mb,
-            wasm_slots: req4.wasm_slots,
+            wasm_slots: req4.wasm_slots, backend_slots: Default::default()
         }),
     };
     let va1 = grp_a.voters[0].cast_vote(&VoteRequest::for_lease(1, 1, prop_a.clone()).with_term(1, "ca", cert_a.clone())).await.unwrap();
@@ -514,7 +514,7 @@ async fn m4_cross_coordinator_admission_stop_attestation_fence_receipt_and_preco
                 cpu_cores: 2,
                 ram_mb: 2_000,
                 gpu_vram_mb: 0,
-                wasm_slots: 1,
+                wasm_slots: 1, backend_slots: Default::default()
             }),
         };
         let rv_vote1 = rv1.cast_vote(&VoteRequest::for_lease(1, 1, forged_prop.clone())).await.unwrap();
@@ -554,7 +554,7 @@ async fn m4_cross_coordinator_admission_stop_attestation_fence_receipt_and_preco
             cpu_cores: req4.cpu_cores,
             ram_mb: req4.ram_mb,
             gpu_vram_mb: req4.gpu_vram_mb,
-            wasm_slots: req4.wasm_slots,
+            wasm_slots: req4.wasm_slots, backend_slots: Default::default()
         }),
     };
     let va2_1 = grp_a.voters[0].cast_vote(&VoteRequest::for_lease(1, 2, prop_a2.clone()).with_term(1, "ca", cert_a.clone())).await.unwrap();
@@ -581,7 +581,7 @@ async fn m4_cross_coordinator_admission_stop_attestation_fence_receipt_and_preco
             cpu_cores: req4.cpu_cores,
             ram_mb: req4.ram_mb,
             gpu_vram_mb: req4.gpu_vram_mb,
-            wasm_slots: req4.wasm_slots,
+            wasm_slots: req4.wasm_slots, backend_slots: Default::default()
         }),
     };
     let va3_1 = grp_a.voters[0].cast_vote(&VoteRequest::for_lease(1, 3, prop_a3.clone()).with_term(1, "ca", cert_a.clone())).await.unwrap();
@@ -651,7 +651,7 @@ async fn m4_cross_coordinator_admission_stop_attestation_fence_receipt_and_preco
             "wl-pending-reject",
             "gpu:pending",
             &adv_a,
-            NodeReservation { cpu_cores: 2, ram_mb: 1024, gpu_vram_mb: 0, wasm_slots: 1 },
+            NodeReservation { cpu_cores: 2, ram_mb: 1024, gpu_vram_mb: 0, wasm_slots: 1 , backend_slots: Default::default()},
             t0 + 10_000,
             t0,
         )
@@ -706,7 +706,7 @@ async fn m4_cross_coordinator_admission_stop_attestation_fence_receipt_and_preco
             cpu_cores: 2,
             ram_mb: 1024,
             gpu_vram_mb: 0,
-            wasm_slots: 1,
+            wasm_slots: 1, backend_slots: Default::default()
         }),
     };
     iso_auth
@@ -816,7 +816,7 @@ async fn m41_independent_coordinators_live_tcp_capacity_rpc_auth_and_atomic_op_d
         NodeCapacityAuthority::new(
             "node-1",
             node1_db,
-            NodeCapacityCeiling { max_cpu_cores: 10, max_ram_mb: 32_000, max_gpu_vram_mb: 20_000, max_wasm_slots: 4 },
+            NodeCapacityCeiling { max_cpu_cores: 10, max_ram_mb: 32_000, max_gpu_vram_mb: 20_000, max_wasm_slots: 4 , max_backend_slots: Default::default()},
         )
         .with_trusted_host_from_voter(&node1_voter, "pool:m41-tcp-a", 1)
         .await
@@ -860,7 +860,7 @@ async fn m41_independent_coordinators_live_tcp_capacity_rpc_auth_and_atomic_op_d
             workload_id: "wl-rogue".into(),
             resource_key: "gpu:0".into(),
             advertisement: adv_a.clone(),
-            requested: NodeReservation { cpu_cores: 2, ram_mb: 1024, gpu_vram_mb: 0, wasm_slots: 1 },
+            requested: NodeReservation { cpu_cores: 2, ram_mb: 1024, gpu_vram_mb: 0, wasm_slots: 1 , backend_slots: Default::default()},
             hold_ttl_ms: 10_000,
         },
         &rogue_sk,
@@ -885,7 +885,7 @@ async fn m41_independent_coordinators_live_tcp_capacity_rpc_auth_and_atomic_op_d
             workload_id: "wl-short".into(),
             resource_key: "gpu:short".into(),
             advertisement: adv_a.clone(),
-            requested: NodeReservation { cpu_cores: 2, ram_mb: 1024, gpu_vram_mb: 0, wasm_slots: 1 },
+            requested: NodeReservation { cpu_cores: 2, ram_mb: 1024, gpu_vram_mb: 0, wasm_slots: 1 , backend_slots: Default::default()},
             hold_ttl_ms: 100,
         },
         &nodes[1].1,
@@ -904,7 +904,7 @@ async fn m41_independent_coordinators_live_tcp_capacity_rpc_auth_and_atomic_op_d
             workload_id: "wl-short".into(),
             resource_key: "gpu:short".into(),
             advertisement: adv_a.clone(),
-            requested: NodeReservation { cpu_cores: 4, ram_mb: 1024, gpu_vram_mb: 0, wasm_slots: 1 },
+            requested: NodeReservation { cpu_cores: 4, ram_mb: 1024, gpu_vram_mb: 0, wasm_slots: 1 , backend_slots: Default::default()},
             hold_ttl_ms: 100,
         },
         &nodes[1].1,
@@ -953,7 +953,7 @@ async fn m41_independent_coordinators_live_tcp_capacity_rpc_auth_and_atomic_op_d
             workload_id: "wl-tcp-a".into(),
             resource_key: "gpu:shared".into(),
             advertisement: adv_a,
-            requested: NodeReservation { cpu_cores: 6, ram_mb: 8_000, gpu_vram_mb: 8_000, wasm_slots: 1 },
+            requested: NodeReservation { cpu_cores: 6, ram_mb: 8_000, gpu_vram_mb: 8_000, wasm_slots: 1 , backend_slots: Default::default()},
             hold_ttl_ms: 30_000,
         },
         &nodes[1].1,
@@ -968,7 +968,7 @@ async fn m41_independent_coordinators_live_tcp_capacity_rpc_auth_and_atomic_op_d
             workload_id: "wl-tcp-b".into(),
             resource_key: "gpu:shared".into(),
             advertisement: adv_b,
-            requested: NodeReservation { cpu_cores: 6, ram_mb: 8_000, gpu_vram_mb: 8_000, wasm_slots: 1 },
+            requested: NodeReservation { cpu_cores: 6, ram_mb: 8_000, gpu_vram_mb: 8_000, wasm_slots: 1 , backend_slots: Default::default()},
             hold_ttl_ms: 30_000,
         },
         &nodes[2].1,
@@ -1048,7 +1048,7 @@ async fn m4_recovery_snapshot_completeness_block_enforced_on_bind_and_restart() 
         let auth1 = NodeCapacityAuthority::new(
             "node-1",
             adb,
-            NodeCapacityCeiling { max_cpu_cores: 8, max_ram_mb: 16_000, max_gpu_vram_mb: 16_000, max_wasm_slots: 4 },
+            NodeCapacityCeiling { max_cpu_cores: 8, max_ram_mb: 16_000, max_gpu_vram_mb: 16_000, max_wasm_slots: 4 , max_backend_slots: Default::default()},
         )
         .with_clock_skew_policy(ClockSkewPolicy::bounded(500, 0));
 
@@ -1060,7 +1060,7 @@ async fn m4_recovery_snapshot_completeness_block_enforced_on_bind_and_restart() 
                 "wl-orphan",
                 "gpu:orphan",
                 &adv_a,
-                NodeReservation { cpu_cores: 4, ram_mb: 4_000, gpu_vram_mb: 4_000, wasm_slots: 1 },
+                NodeReservation { cpu_cores: 4, ram_mb: 4_000, gpu_vram_mb: 4_000, wasm_slots: 1 , backend_slots: Default::default()},
                 t0 + 5_000,
                 t0,
             )
@@ -1073,7 +1073,7 @@ async fn m4_recovery_snapshot_completeness_block_enforced_on_bind_and_restart() 
                 "wl-unexpired-hold",
                 "gpu:unexp",
                 &adv_a,
-                NodeReservation { cpu_cores: 2, ram_mb: 2_000, gpu_vram_mb: 2_000, wasm_slots: 1 },
+                NodeReservation { cpu_cores: 2, ram_mb: 2_000, gpu_vram_mb: 2_000, wasm_slots: 1 , backend_slots: Default::default()},
                 t0 + 60_000,
                 t0,
             )
@@ -1096,7 +1096,7 @@ async fn m4_recovery_snapshot_completeness_block_enforced_on_bind_and_restart() 
                 cpu_cores: 6,
                 ram_mb: 8_000,
                 gpu_vram_mb: 8_000,
-                wasm_slots: 1,
+                wasm_slots: 1, backend_slots: Default::default()
             }),
         };
         let v1 = grp_a.voters[0].cast_vote(&VoteRequest::for_lease(1, 1, prop1.clone()).with_term(1, "c1", cert.clone())).await.unwrap();
@@ -1118,7 +1118,7 @@ async fn m4_recovery_snapshot_completeness_block_enforced_on_bind_and_restart() 
                 cpu_cores: 2,
                 ram_mb: 2_000,
                 gpu_vram_mb: 2_000,
-                wasm_slots: 1,
+                wasm_slots: 1, backend_slots: Default::default()
             }),
         };
         let v2_1 = grp_a.voters[0].cast_vote(&VoteRequest::for_lease(1, 2, prop2.clone()).with_term(1, "c1", cert.clone())).await.unwrap();
@@ -1140,7 +1140,7 @@ async fn m4_recovery_snapshot_completeness_block_enforced_on_bind_and_restart() 
         let auth2 = NodeCapacityAuthority::new(
             "node-1",
             adb,
-            NodeCapacityCeiling { max_cpu_cores: 8, max_ram_mb: 16_000, max_gpu_vram_mb: 16_000, max_wasm_slots: 4 },
+            NodeCapacityCeiling { max_cpu_cores: 8, max_ram_mb: 16_000, max_gpu_vram_mb: 16_000, max_wasm_slots: 4 , max_backend_slots: Default::default()},
         )
         .with_clock_skew_policy(ClockSkewPolicy::bounded(500, 0));
 
@@ -1161,7 +1161,7 @@ async fn m4_recovery_snapshot_completeness_block_enforced_on_bind_and_restart() 
         let auth3 = NodeCapacityAuthority::new(
             "node-1",
             adb,
-            NodeCapacityCeiling { max_cpu_cores: 8, max_ram_mb: 16_000, max_gpu_vram_mb: 16_000, max_wasm_slots: 4 },
+            NodeCapacityCeiling { max_cpu_cores: 8, max_ram_mb: 16_000, max_gpu_vram_mb: 16_000, max_wasm_slots: 4 , max_backend_slots: Default::default()},
         )
         .with_clock_skew_policy(ClockSkewPolicy::bounded(500, 0));
 
@@ -1294,7 +1294,7 @@ async fn m4_end_to_end_schedule_and_lease_via_mesh_consensus_client_and_commit_b
             NodeCapacityAuthority::new(
                 *nid,
                 Arc::new(Database::open_mem()),
-                NodeCapacityCeiling { max_cpu_cores: 8, max_ram_mb: 16_000, max_gpu_vram_mb: 16_000, max_wasm_slots: 4 },
+                NodeCapacityCeiling { max_cpu_cores: 8, max_ram_mb: 16_000, max_gpu_vram_mb: 16_000, max_wasm_slots: 4 , max_backend_slots: Default::default()},
             )
             .with_trusted_host_from_voter(&grp.voters[idx], &grp.group_id, 1)
             .await
@@ -1313,7 +1313,7 @@ async fn m4_end_to_end_schedule_and_lease_via_mesh_consensus_client_and_commit_b
         required_wasm_slots: 1,
         preferred_region: Some("us-east".into()),
         input_cas_cid: Some("blake3:dataset-alpha".into()),
-        require_verified_cas_locality: true,
+        require_verified_cas_locality: true, required_backend: None, min_enforcement: None, required_backend_slots: 0
     };
 
     let p1 = schedule_and_lease_workload_via_client(
@@ -1357,7 +1357,7 @@ async fn m4_end_to_end_schedule_and_lease_via_mesh_consensus_client_and_commit_b
     assert_eq!(p1_retry.lease.canonical_digest(), p1.lease.canonical_digest());
 
     // Commit-before-bind retry recovery preserves original fencing_epoch:
-    let rec_req = NodeReservation { cpu_cores: 2, ram_mb: 2_000, gpu_vram_mb: 0, wasm_slots: 1 };
+    let rec_req = NodeReservation { cpu_cores: 2, ram_mb: 2_000, gpu_vram_mb: 0, wasm_slots: 1 , backend_slots: Default::default()};
     let rec_hold = authorities["node-1"]
         .try_hold_capacity_now(&coord, "wl-e2e-recover", "cpu:rec:0", &adv1, rec_req.clone(), 30_000)
         .await
@@ -1385,7 +1385,7 @@ async fn m4_end_to_end_schedule_and_lease_via_mesh_consensus_client_and_commit_b
             cpu_cores: rec_req.cpu_cores,
             ram_mb: rec_req.ram_mb,
             gpu_vram_mb: rec_req.gpu_vram_mb,
-            wasm_slots: rec_req.wasm_slots,
+            wasm_slots: rec_req.wasm_slots, backend_slots: Default::default()
         }),
     };
     let original_committed = client
@@ -1402,7 +1402,7 @@ async fn m4_end_to_end_schedule_and_lease_via_mesh_consensus_client_and_commit_b
         required_wasm_slots: 1,
         preferred_region: Some("us-east".into()),
         input_cas_cid: None,
-        require_verified_cas_locality: false,
+        require_verified_cas_locality: false, required_backend: None, min_enforcement: None, required_backend_slots: 0
     };
     let recovered = schedule_and_lease_workload_via_client(
         &crdt,

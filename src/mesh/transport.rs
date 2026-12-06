@@ -895,15 +895,25 @@ async fn dispatch_workload_request_authenticated(
                 };
             };
             let artifact_bytes = match cas_store
-                .get_verified_blob(crate::registry::REGISTRY_BUCKET, "blobs/", &spec.artifact_cid)
+                .get_verified_blob(
+                    crate::artifact::ARTIFACTS_BUCKET,
+                    crate::artifact::ARTIFACT_BLOBS_PREFIX,
+                    &spec.artifact_cid,
+                )
                 .await
             {
                 Ok(b) => b,
-                Err(e) => {
-                    return WireResponse::Err {
-                        message: e.to_string(),
-                    };
-                }
+                Err(_) => match cas_store
+                    .get_verified_blob(crate::registry::REGISTRY_BUCKET, "blobs/", &spec.artifact_cid)
+                    .await
+                {
+                    Ok(b) => b,
+                    Err(e) => {
+                        return WireResponse::Err {
+                            message: e.to_string(),
+                        };
+                    }
+                },
             };
             // 3. Launch via backend-neutral ExecutionManager (idempotent by lease_digest).
             match exec_mgr.launch(&spec, &lease, &artifact_bytes).await {

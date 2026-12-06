@@ -25,12 +25,15 @@ default = ["core", "exec-wasm"]
 core = [
     "db-auth",
     "db-cbor",
+    "dep:sha2",
 ]
 
 # Full headless platform: every domain bundle enabled (compose with `gui-all` for native WebView).
 full = [
     "core",
     "exec-wasm",
+    "exec-container",
+    "exec-vm",
     "runtime-all",
     "db-all",
     "net-all",
@@ -48,6 +51,8 @@ iam-webauthn = ["dep:webauthn-rs"]
 # Domain 1: Execution Backends & Artifact Clients (ADR-001 / ADR-002 / ADR-003)
 # =============================================================================
 exec-wasm = ["runtime-wasm"]
+exec-container = []
+exec-vm = []
 runtime-wasm = ["dep:wasmtime", "dep:wasmtime-wasi"]
 runtime-oci = [
     "dep:hyper",
@@ -148,7 +153,7 @@ gui-all = ["gui-webview"]
 [dependencies]
 # 1. The Mind (100% MIT-licensed embedded nexus-db — all features controlled strictly via `db-*` flags)
 nexus-db = { path = "crates/nexus-db", default-features = false }
-tokio = { version = "1.0", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "fs", "macros", "signal"] }
+tokio = { version = "1.0", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "fs", "macros", "signal", "process"] }
 
 # 2. The Nerves (Optional Interactive Nushell — gated behind `ops-shell`)
 nu-engine = { version = "0.117.0", optional = true }

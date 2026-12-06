@@ -1,4 +1,5 @@
 pub mod arena;
+pub mod artifact;
 pub mod compute;
 pub mod db;
 pub mod economy;
