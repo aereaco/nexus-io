@@ -219,6 +219,35 @@ pub fn build_oci_runtime_spec(
     let cpu_quota: u64 = (spec.cpu_cores.max(1) as u64) * cpu_period;
     let mem_limit: u64 = spec.ram_mb.max(16) * 1024 * 1024;
 
+    let mut namespaces = vec![
+        serde_json::json!({ "type": "pid" }),
+        serde_json::json!({ "type": "network" }),
+        serde_json::json!({ "type": "ipc" }),
+        serde_json::json!({ "type": "uts" }),
+        serde_json::json!({ "type": "mount" }),
+    ];
+
+    let mut linux = serde_json::json!({
+        "resources": {
+            "memory": { "limit": mem_limit },
+            "cpu": { "quota": cpu_quota, "period": cpu_period }
+        },
+        "namespaces": namespaces
+    });
+
+    // If running rootless on Linux, add user namespace mappings so `crun`/`runc` can run unprivileged.
+    #[cfg(target_os = "linux")]
+    if let Some((uid, gid)) = current_linux_uid_gid() {
+        if uid != 0 {
+            namespaces.push(serde_json::json!({ "type": "user" }));
+            linux = serde_json::json!({
+                "namespaces": namespaces,
+                "uidMappings": [{ "containerID": 0, "hostID": uid, "size": 1 }],
+                "gidMappings": [{ "containerID": 0, "hostID": gid, "size": 1 }]
+            });
+        }
+    }
+
     serde_json::json!({
         "ociVersion": "1.0.2",
         "process": {
@@ -233,6 +262,10 @@ pub fn build_oci_runtime_spec(
             "path": "rootfs",
             "readonly": false
         },
+        "mounts": [
+            { "destination": "/proc", "type": "proc", "source": "proc" },
+            { "destination": "/dev", "type": "tmpfs", "source": "tmpfs", "options": ["nosuid", "strictatime", "mode=755", "size=65536k"] }
+        ],
         "hostname": format!("cell-{}", sanitize_container_id(&spec.cell_id)),
         "annotations": {
             "io.nexus.cell_id": spec.cell_id,
@@ -242,20 +275,23 @@ pub fn build_oci_runtime_spec(
             "io.nexus.fencing_epoch": lease.fencing_epoch.to_string(),
             "io.nexus.artifact_cid": spec.artifact_cid
         },
-        "linux": {
-            "resources": {
-                "memory": { "limit": mem_limit },
-                "cpu": { "quota": cpu_quota, "period": cpu_period }
-            },
-            "namespaces": [
-                { "type": "pid" },
-                { "type": "network" },
-                { "type": "ipc" },
-                { "type": "uts" },
-                { "type": "mount" }
-            ]
-        }
+        "linux": linux
     })
+}
+
+#[cfg(target_os = "linux")]
+fn current_linux_uid_gid() -> Option<(u32, u32)> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let mut uid = None;
+    let mut gid = None;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            uid = rest.split_whitespace().next().and_then(|s| s.parse().ok());
+        } else if let Some(rest) = line.strip_prefix("Gid:") {
+            gid = rest.split_whitespace().next().and_then(|s| s.parse().ok());
+        }
+    }
+    Some((uid?, gid?))
 }
 
 fn sanitize_container_id(raw: &str) -> String {
@@ -392,8 +428,32 @@ impl ContainerExecutionBackend {
                 }
                 for (i, layer) in manifest.layers.iter().enumerate() {
                     let d = ArtifactDigest::parse(&layer.digest)?;
-                    if let Ok(file) = tokio::fs::File::create(layers_dir.join(format!("layer-{}.bin", i))).await {
-                        let _ = mgr.read_blob_to_writer(&d, file).await;
+                    let layer_path = layers_dir.join(format!("layer-{}.bin", i));
+                    if let Ok(file) = tokio::fs::File::create(&layer_path).await {
+                        if mgr.read_blob_to_writer(&d, file).await.is_ok() {
+                            // Extract real OCI tar / tar+gzip layers into `bundle/rootfs/` for native crun/runc.
+                            if layer.media_type == crate::artifact::OCI_IMAGE_LAYER_TAR
+                                || layer.media_type == crate::artifact::OCI_IMAGE_LAYER_TAR_GZIP
+                            {
+                                let flag = if layer.media_type == crate::artifact::OCI_IMAGE_LAYER_TAR_GZIP {
+                                    "-xzf"
+                                } else {
+                                    "-xf"
+                                };
+                                let _ = Command::new("tar")
+                                    .args([
+                                        flag,
+                                        &layer_path.to_string_lossy(),
+                                        "-C",
+                                        &rootfs.to_string_lossy(),
+                                    ])
+                                    .stdin(Stdio::null())
+                                    .stdout(Stdio::null())
+                                    .stderr(Stdio::null())
+                                    .status()
+                                    .await;
+                            }
+                        }
                     }
                 }
             }
@@ -603,29 +663,55 @@ impl ExecutionBackend for ContainerExecutionBackend {
 
             match &self.capabilities.driver {
                 ContainerDriverKind::OciCli { binary } => {
-                    let create = Command::new(binary)
+                    let state_root = self.work_root.join("oci-state");
+                    tokio::fs::create_dir_all(&state_root).await?;
+                    let out_path = bundle_dir.join("container.out");
+                    let err_path = bundle_dir.join("container.err");
+                    let pid_path = bundle_dir.join("container.pid");
+                    let out_file = std::fs::File::create(&out_path)?;
+                    let err_file = std::fs::File::create(&err_path)?;
+
+                    // Use file-backed stdout/stderr (NEVER pipes) so the detached OCI container
+                    // init process never inherits an open pipe FD that would block `.output()`!
+                    let status = Command::new(binary)
                         .args([
-                            "create",
+                            "--root",
+                            &state_root.to_string_lossy(),
+                            "run",
+                            "-d",
                             "--bundle",
                             &bundle_dir.to_string_lossy(),
+                            "--pid-file",
+                            &pid_path.to_string_lossy(),
                             &container_name,
                         ])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::from(out_file))
+                        .stderr(Stdio::from(err_file))
                         .status()
                         .await
-                        .with_context(|| format!("Failed spawning {} create", binary))?;
-                    if !create.success() {
-                        anyhow::bail!("{} create failed for '{}'", binary, container_name);
+                        .with_context(|| format!("Failed spawning {} run -d", binary))?;
+                    if !status.success() {
+                        let err_msg = tokio::fs::read_to_string(&err_path)
+                            .await
+                            .unwrap_or_default();
+                        anyhow::bail!(
+                            "{} run -d failed for '{}' (code={:?}): {}",
+                            binary,
+                            container_name,
+                            status.code(),
+                            err_msg.trim()
+                        );
                     }
-                    let start = Command::new(binary)
-                        .args(["start", &container_name])
-                        .status()
+                    child_pid = tokio::fs::read_to_string(&pid_path)
                         .await
-                        .with_context(|| format!("Failed spawning {} start", binary))?;
-                    if !start.success() {
-                        anyhow::bail!("{} start failed for '{}'", binary, container_name);
-                    }
+                        .ok()
+                        .and_then(|s| s.trim().parse::<u32>().ok());
                     exit_code = None;
-                    msg = format!("OCI runtime '{}' started container '{}'", binary, container_name);
+                    msg = format!(
+                        "OCI runtime '{}' started container '{}' (pid={:?})",
+                        binary, container_name, child_pid
+                    );
                 }
                 ContainerDriverKind::EngineCli { binary } => {
                     let image = engine_image_ref
@@ -732,10 +818,36 @@ impl ExecutionBackend for ContainerExecutionBackend {
         replica_id: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<Option<ExecutionInstanceReport>>> + Send + 'a>> {
         Box::pin(async move {
-            let guard = self.instances.read().map_err(|_| anyhow!("lock poisoned"))?;
-            Ok(guard
-                .get(&(cell_id.to_string(), replica_id.to_string()))
-                .map(|r| r.report.clone()))
+            let existing = {
+                let guard = self.instances.read().map_err(|_| anyhow!("lock poisoned"))?;
+                guard
+                    .get(&(cell_id.to_string(), replica_id.to_string()))
+                    .map(|r| (r.report.clone(), r.container_name.clone()))
+            };
+            let Some((mut report, container_name)) = existing else {
+                return Ok(None);
+            };
+            if report.status == ExecutionStatus::Running {
+                if let ContainerDriverKind::OciCli { binary } = &self.capabilities.driver {
+                    let state_root = self.work_root.join("oci-state");
+                    if let Ok(out) = Command::new(binary)
+                        .args(["--root", &state_root.to_string_lossy(), "state", &container_name])
+                        .output()
+                        .await
+                    {
+                        if out.status.success() {
+                            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+                                if let Some(st) = v.get("status").and_then(|s| s.as_str()) {
+                                    if st == "stopped" {
+                                        report.status = ExecutionStatus::Stopped;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Some(report))
         })
     }
 
@@ -781,12 +893,25 @@ impl ExecutionBackend for ContainerExecutionBackend {
 
             match &self.capabilities.driver {
                 ContainerDriverKind::OciCli { binary } => {
+                    let state_root = self.work_root.join("oci-state");
                     let _ = Command::new(binary)
-                        .args(["kill", &container_name, "SIGKILL"])
+                        .args([
+                            "--root",
+                            &state_root.to_string_lossy(),
+                            "kill",
+                            &container_name,
+                            "SIGKILL",
+                        ])
                         .status()
                         .await;
                     let _ = Command::new(binary)
-                        .args(["delete", "--force", &container_name])
+                        .args([
+                            "--root",
+                            &state_root.to_string_lossy(),
+                            "delete",
+                            "--force",
+                            &container_name,
+                        ])
                         .status()
                         .await;
                 }
