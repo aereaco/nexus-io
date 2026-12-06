@@ -4261,7 +4261,10 @@ impl CoordinationGroup {
                 );
             }
         }
-        if max_slot > 0 && group.next_slot != max_slot.saturating_add(1) {
+        // Unconditional completeness invariant (Milestone 4.1.1.1):
+        // Preserves valid empty history (next_slot == 1, max_slot == 0) while rejecting wiped
+        // decision logs whenever durable membership state proves prior decisions existed (next_slot > 1).
+        if group.next_slot != max_slot.saturating_add(1) {
             anyhow::bail!(
                 "Durable group '{}' next_slot {} disagrees with complete decision history max_slot {} (expected {})",
                 group_id,

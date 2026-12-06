@@ -492,8 +492,12 @@ pub struct NodeCapacityAuthority {
     ceiling: NodeCapacityCeiling,
     clock_skew_policy: ClockSkewPolicy,
     /// Pinned Ed25519 public key of this physical resource host used to verify
-    /// `HostExecutionStopAttestation` proofs.
+    /// `HostExecutionStopAttestation` and `LocalFenceInstallReceipt` proofs.
     host_ed25519_pubkey: Option<String>,
+    /// Locally enrolled `VoterNode` for this physical host. When present, `bind_committed_lease`
+    /// resolves the authoritative active `MembershipEpochConfig` strictly from this voter's
+    /// durable state rather than trusting a caller-supplied `CoordinationGroup` (Milestone 4.1.1.1).
+    trusted_voter: Option<VoterNode>,
 }
 
 impl NodeCapacityAuthority {
@@ -509,6 +513,7 @@ impl NodeCapacityAuthority {
             ceiling,
             clock_skew_policy: ClockSkewPolicy::Untrusted,
             host_ed25519_pubkey: None,
+            trusted_voter: None,
         }
     }
 
@@ -517,9 +522,9 @@ impl NodeCapacityAuthority {
         self
     }
 
-    /// Pin this physical resource host's trusted Ed25519 public key strictly from the locally
-    /// enrolled `VoterNode`'s verified active `MembershipEpochConfig` for `(group_id, epoch)`
-    /// (Milestone 4.1.1 P0.2 — prevents arbitrary unverified builder-supplied host keys).
+    /// Pin this physical resource host's trusted Ed25519 public key and local `VoterNode` strictly
+    /// from the locally enrolled `VoterNode`'s verified active `MembershipEpochConfig` for
+    /// `(group_id, epoch)` (Milestone 4.1.1 P0.2 & 4.1.1.1).
     pub async fn with_trusted_host_from_voter(
         mut self,
         voter: &VoterNode,
@@ -543,6 +548,7 @@ impl NodeCapacityAuthority {
             )
         })?;
         self.host_ed25519_pubkey = Some(member.ed25519_pubkey.clone());
+        self.trusted_voter = Some(voter.clone());
         Ok(self)
     }
 
@@ -1396,7 +1402,22 @@ impl NodeCapacityAuthority {
             wasm_slots: res_spec.wasm_slots,
         };
 
-        group.verify_qc(&lease.qc)?;
+        // Milestone 4.1.1.1: When enrolled with a local `VoterNode`, derive the authoritative active
+        // membership strictly from the host's locally trusted durable voter state rather than
+        // trusting a caller-supplied `CoordinationGroup`!
+        if let Some(ref voter) = self.trusted_voter {
+            let active_cfg = voter
+                .active_epoch_config(&lease.group_id, lease.qc.epoch)
+                .await?;
+            let locally_verified_group = CoordinationGroup::from_verified_epoch_config(
+                &lease.group_id,
+                lease.qc.epoch,
+                active_cfg,
+            );
+            locally_verified_group.verify_qc(&lease.qc)?;
+        } else {
+            group.verify_qc(&lease.qc)?;
+        }
         let digest = lease.canonical_digest();
         if lease.qc.proposal_hash != digest {
             anyhow::bail!("Lease QC proposal_hash does not match canonical lease digest");

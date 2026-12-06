@@ -469,6 +469,71 @@ async fn m4_cross_coordinator_admission_stop_attestation_fence_receipt_and_preco
             .unwrap()
     );
 
+    // 4.1.1.1: Untrusted / independently constructed CoordinationGroup::new(...) with attacker keys
+    // MUST NOT authorize bind_committed_lease on a voter-enrolled NodeCapacityAuthority!
+    {
+        let (rsk1, rpk1) = nexus_db::auth::ed25519_generate_keypair();
+        let (rsk2, rpk2) = nexus_db::auth::ed25519_generate_keypair();
+        let rogue_members = vec![
+            grp_a.members[0].clone(),
+            GroupMember {
+                node_id: "rogue-1".into(),
+                identity_id: "id-rogue-1".into(),
+                org_id: "org-m4".into(),
+                ed25519_pubkey: rpk1,
+            },
+            GroupMember {
+                node_id: "rogue-2".into(),
+                identity_id: "id-rogue-2".into(),
+                org_id: "org-m4".into(),
+                ed25519_pubkey: rpk2,
+            },
+        ];
+        let mut rogue_group = CoordinationGroup::new(
+            &grp_a.group_id,
+            ConsensusMode::CftFastPath,
+            rogue_members.clone(),
+        );
+        let rv1 = VoterNode::new("rogue-1", rsk1, Arc::new(Database::open_mem()))
+            .with_legacy_term_zero_compat();
+        let rv2 = VoterNode::new("rogue-2", rsk2, Arc::new(Database::open_mem()))
+            .with_legacy_term_zero_compat();
+        let forged_rkey = derive_reservation_key(&grp_a.group_id, "wl-rogue-bind");
+        let forged_prop = LeaseProposal {
+            group_id: grp_a.group_id.clone(),
+            lease_id: "lse-rogue-bind".into(),
+            resource_key: "gpu:rogue".into(),
+            holder_node_id: "node-1".into(),
+            workload_id: "wl-rogue-bind".into(),
+            fencing_epoch: 1,
+            issued_at_ms: t0,
+            expires_at_ms: t0 + 30_000,
+            requested_resources: Some(LeaseResourceSpec {
+                reservation_key: forged_rkey,
+                cpu_cores: 2,
+                ram_mb: 2_000,
+                gpu_vram_mb: 0,
+                wasm_slots: 1,
+            }),
+        };
+        let rv_vote1 = rv1.cast_vote(&VoteRequest::for_lease(1, 1, forged_prop.clone())).await.unwrap();
+        let rv_vote2 = rv2.cast_vote(&VoteRequest::for_lease(1, 1, forged_prop.clone())).await.unwrap();
+        let forged_lease = rogue_group
+            .commit_exclusive_lease_proposal(&forged_prop, t0, vec![rv_vote1, rv_vote2])
+            .await
+            .unwrap();
+        // Sanity check: the rogue group itself considers its own forged QC valid...
+        assert!(rogue_group.verify_qc(&forged_lease.qc).is_ok());
+        // ...but voter-enrolled iso_auth MUST reject it using locally trusted VoterNode membership!
+        assert!(
+            iso_auth
+                .bind_committed_lease_at_for_test(&rogue_group, &forged_lease, t0)
+                .await
+                .is_err(),
+            "Voter-enrolled NodeCapacityAuthority MUST reject a lease certified only by an untrusted CoordinationGroup::new(...)!"
+        );
+    }
+
     // 4.1.1 P0.3: FencingSuperseded requires BOTH superseding QC AND THIS host's LocalFenceInstallReceipt!
     let hold_a2 = iso_auth
         .try_hold_capacity_at_for_test(&coord_a, "wl-a2", "gpu:1", &adv_a, req4.clone(), t0 + 10_000, t0)
@@ -1146,13 +1211,32 @@ async fn m4_recovery_snapshot_completeness_block_enforced_on_bind_and_restart() 
             .unwrap();
         assert!(
             CoordinationGroup::build_verified_recovery_snapshot(
-                cdb_a,
+                cdb_a.clone(),
                 &grp_a.voters[0],
                 &grp_a.group_id,
             )
             .await
             .is_err(),
             "Gapped durable decision history (slot 1 missing while slot 2 exists) MUST fail VerifiedGroupRecoverySnapshot construction!"
+        );
+
+        // 4.1.1.1: Delete ALL remaining decision records while next_slot == 3 -> MUST ALSO fail closed!
+        cdb_a
+            .client
+            .query("DELETE sys_mesh_decision_log;")
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        assert!(
+            CoordinationGroup::build_verified_recovery_snapshot(
+                cdb_a,
+                &grp_a.voters[0],
+                &grp_a.group_id,
+            )
+            .await
+            .is_err(),
+            "Wiped durable decision history (0 records while next_slot == 3) MUST fail VerifiedGroupRecoverySnapshot construction!"
         );
     }
 
@@ -1203,14 +1287,17 @@ async fn m4_end_to_end_schedule_and_lease_via_mesh_consensus_client_and_commit_b
     crdt.merge_advertisement(adv2, &coord, t0).unwrap();
 
     let mut authorities = HashMap::new();
-    for nid in ["node-1", "node-2"] {
+    for (idx, nid) in ["node-1", "node-2"].iter().enumerate() {
         authorities.insert(
-            nid.to_string(),
+            (*nid).to_string(),
             NodeCapacityAuthority::new(
-                nid,
+                *nid,
                 Arc::new(Database::open_mem()),
                 NodeCapacityCeiling { max_cpu_cores: 8, max_ram_mb: 16_000, max_gpu_vram_mb: 16_000, max_wasm_slots: 4 },
             )
+            .with_trusted_host_from_voter(&grp.voters[idx], &grp.group_id, 1)
+            .await
+            .unwrap()
             .with_clock_skew_policy(ClockSkewPolicy::bounded(500, 1_000)),
         );
     }
