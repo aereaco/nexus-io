@@ -1,21 +1,24 @@
-//! Nexus-IO Node Daemon & Versioned Management API (`/api/v1/...`) — Step 3B.
+//! Nexus-IO Node Daemon & Authenticated Versioned Management API (`/api/v1/...`) — Step 3B + Workstream A.
 //!
 //! Architectural separation:
-//! - `NexusNodeDaemon` owns node identity, durable `VoterNode`, `FencedResourceGuard`,
-//!   `NodeCapacityAuthority`, `CasStore`, `ArtifactManager`, `ExecutionManager`, live mesh
-//!   coordination (`CoordinationGroup`, `ResourceMeshCrdt`, `MeshConsensusClient`), and the
-//!   framed fabric RPC listener (`serve_framed_fabric_node_listener`).
-//! - The CLI (`nexus node capabilities`, `nexus mesh status`, `nexus deploy`, `nexus cell inspect`,
-//!   `nexus cell terminate`) is a pure thin HTTP+JSON client of `/api/v1/...` — zero orchestration
-//!   logic is duplicated in the CLI.
+//! - `NexusNodeDaemon` owns per-node private identity (`<data_dir>/identity.json`, never in `cluster.json`),
+//!   durable `redb` security store (`<data_dir>/state.db` for key registry, rotation/revocation, durable
+//!   replay protection, and quorum freshness), `VoterNode`, `FencedResourceGuard`, `NodeCapacityAuthority`,
+//!   `CasStore`, `ArtifactManager` (fail-closed scoped provenance trust by default), `ExecutionManager`,
+//!   live mesh coordination, and framed fabric RPC listener.
+//! - Every `/api/v1/*` management endpoint requires an Ed25519-signed `PrincipalKind::Operator` request
+//!   bound to `(method, path, query, sha256(body), key_id, timestamp, nonce)` with RBAC role enforcement
+//!   (`ReadOnly`, `Deployer`, `ClusterAdmin`) and durable `redb` replay protection.
+//! - Internal node-to-node HTTP endpoints (`/mesh/v1/*`) strictly require `PrincipalKind::Node` signatures
+//!   and reject operator/artifact-signer keys.
 
 pub mod client;
 
 use anyhow::{anyhow, Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use bytes::Bytes;
-use nexus_db::auth::ed25519_generate_keypair;
 use salvo::prelude::*;
+use salvo::server::ServerHandle;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -25,9 +28,10 @@ use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 
 use crate::artifact::{
-    ArtifactManager, ArtifactTrustPolicy, DualDigest, PublishLayerInput,
+    ArtifactManager, ArtifactSignatureEnvelope, DualDigest, PublishLayerInput,
     NEXUS_CONTAINER_ARTIFACT_TYPE, NEXUS_VM_DISK_ARTIFACT_TYPE, NEXUS_VM_DISK_QCOW2_MEDIA_TYPE,
-    OCI_EMPTY_CONFIG_MEDIA_TYPE, OCI_IMAGE_CONFIG_MEDIA_TYPE, OCI_IMAGE_LAYER_TAR,
+    NEXUS_WASM_ARTIFACT_TYPE, OCI_EMPTY_CONFIG_MEDIA_TYPE, OCI_IMAGE_CONFIG_MEDIA_TYPE,
+    OCI_IMAGE_LAYER_TAR,
 };
 use crate::db::Database;
 use crate::execution::{
@@ -49,22 +53,36 @@ use crate::mesh::transport::{
     WireReleaseProof, WireResponse, WorkloadRpc, MAX_RPC_FRAME_BYTES,
 };
 use crate::registry::REGISTRY_BUCKET;
+use crate::security::{
+    assert_no_private_key_fields, open_security_redb, write_public_json_file, ApiAuthError,
+    ApiSignatureHeaders, ArtifactSignerPublicDescriptor, ArtifactSignerScope, DurableSecurityStore,
+    KeyRegistryEntry, NodeLocalIdentity, NodePublicDescriptor, OperatorLocalIdentity,
+    OperatorPublicDescriptor, OperatorRole, PrincipalKind, VerifiedOperatorPrincipal,
+    HEADER_NEXUS_KEY_ID, HEADER_NEXUS_NONCE, HEADER_NEXUS_SIGNATURE, HEADER_NEXUS_TIMESTAMP,
+};
 use crate::storage::{BlobBridge, CasStore};
 
+const MAX_API_BODY_BYTES: usize = 64 * 1024 * 1024;
+
 // =============================================================================
-// 1. Cluster Bootstrap Specification (`nexus cluster init`)
+// 1. Public-Only Cluster Bootstrap Specification (`cluster.json` — ZERO Private Keys)
 // =============================================================================
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Public-only node entry in `cluster.json`. Private keys NEVER appear here — each node
+/// loads its own secret key exclusively from `<data_dir>/identity.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BootstrapNodeEntry {
     pub node_id: String,
     pub identity_id: String,
     pub mesh_addr: String,
     pub api_addr: String,
     pub ed25519_pubkey: String,
-    pub ed25519_privkey: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iroh_endpoint_id: Option<String>,
 }
 
+/// Public-only cluster bootstrap metadata containing enrolled Node, Operator, and ArtifactSigner
+/// public keys plus the operator-signed `GenesisProvisioningOrder`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClusterBootstrapFile {
     pub api_version: String,
@@ -74,70 +92,99 @@ pub struct ClusterBootstrapFile {
     pub operator_pubkey: String,
     pub genesis_order: GenesisProvisioningOrder,
     pub nodes: BTreeMap<String, BootstrapNodeEntry>,
+    #[serde(default)]
+    pub operators: BTreeMap<String, OperatorPublicDescriptor>,
+    #[serde(default)]
+    pub artifact_signers: BTreeMap<String, ArtifactSignerPublicDescriptor>,
 }
 
-/// Generate a signed multi-node `ClusterBootstrapFile` with fresh Ed25519 identities for
-/// every node and an operator-signed `GenesisProvisioningOrder`.
-pub fn init_cluster_bootstrap(
+/// Generate a public-only signed `ClusterBootstrapFile` strictly from public node, operator,
+/// and artifact-signer descriptors, signed by a `ClusterAdmin` operator's local keypair.
+pub fn init_cluster_bootstrap_from_public(
     out_path: &Path,
     group_id: &str,
     org_id: &str,
-    node_specs: &[(String, String, String)], // (node_id, mesh_addr, api_addr)
+    signing_admin: &OperatorLocalIdentity,
+    node_pubs: &[NodePublicDescriptor],
+    operator_pubs: &[OperatorPublicDescriptor],
+    artifact_signer_pubs: &[ArtifactSignerPublicDescriptor],
 ) -> Result<ClusterBootstrapFile> {
-    if node_specs.is_empty() {
-        anyhow::bail!("At least one node specification is required");
+    if node_pubs.is_empty() {
+        anyhow::bail!("At least one node public descriptor is required");
     }
-    let (op_sk, op_pk) = ed25519_generate_keypair();
-    let mut nodes = BTreeMap::new();
-    let mut members = Vec::with_capacity(node_specs.len());
+    if signing_admin.principal_kind != PrincipalKind::Operator
+        || signing_admin.role != OperatorRole::ClusterAdmin
+    {
+        anyhow::bail!(
+            "Cluster bootstrap must be signed by a ClusterAdmin operator (got {:?}, {:?})",
+            signing_admin.principal_kind,
+            signing_admin.role
+        );
+    }
 
-    for (nid, mesh_addr, api_addr) in node_specs {
-        let (sk, pk) = ed25519_generate_keypair();
-        let identity_id = format!("id-{}", nid);
+    let mut nodes = BTreeMap::new();
+    let mut members = Vec::with_capacity(node_pubs.len());
+    for np in node_pubs {
         members.push(GroupMember {
-            node_id: nid.clone(),
-            identity_id: identity_id.clone(),
+            node_id: np.node_id.clone(),
+            identity_id: np.identity_id.clone(),
             org_id: org_id.to_string(),
-            ed25519_pubkey: pk.clone(),
+            ed25519_pubkey: np.ed25519_pubkey.clone(),
         });
         nodes.insert(
-            nid.clone(),
+            np.node_id.clone(),
             BootstrapNodeEntry {
-                node_id: nid.clone(),
-                identity_id,
-                mesh_addr: mesh_addr.clone(),
-                api_addr: api_addr.clone(),
-                ed25519_pubkey: pk,
-                ed25519_privkey: sk,
+                node_id: np.node_id.clone(),
+                identity_id: np.identity_id.clone(),
+                mesh_addr: np.mesh_addr.clone(),
+                api_addr: np.api_addr.clone(),
+                ed25519_pubkey: np.ed25519_pubkey.clone(),
+                iroh_endpoint_id: np.iroh_endpoint_id.clone(),
             },
         );
+    }
+
+    let mut operators = BTreeMap::new();
+    operators.insert(
+        signing_admin.key_id.clone(),
+        OperatorPublicDescriptor {
+            key_id: signing_admin.key_id.clone(),
+            org_id: signing_admin.org_id.clone(),
+            role: signing_admin.role,
+            ed25519_pubkey: signing_admin.ed25519_pubkey.clone(),
+        },
+    );
+    for op in operator_pubs {
+        operators.insert(op.key_id.clone(), op.clone());
+    }
+
+    let mut artifact_signers = BTreeMap::new();
+    for sp in artifact_signer_pubs {
+        artifact_signers.insert(sp.key_id.clone(), sp.clone());
     }
 
     let genesis_order = GenesisProvisioningOrder::new_signed(
         group_id,
         ConsensusMode::CftFastPath,
         members,
-        "op-bootstrap",
+        &signing_admin.key_id,
         CoordinationGroup::now_ms(),
-        &op_sk,
+        &signing_admin.ed25519_privkey,
     )?;
 
     let cfg = ClusterBootstrapFile {
         api_version: "nexus.io/v1".to_string(),
         group_id: group_id.to_string(),
         org_id: org_id.to_string(),
-        operator_id: "op-bootstrap".to_string(),
-        operator_pubkey: op_pk,
+        operator_id: signing_admin.key_id.clone(),
+        operator_pubkey: signing_admin.ed25519_pubkey.clone(),
         genesis_order,
         nodes,
+        operators,
+        artifact_signers,
     };
 
-    if let Some(parent) = out_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-    std::fs::write(out_path, serde_json::to_vec_pretty(&cfg)?)?;
+    write_public_json_file(out_path, &cfg)?;
     Ok(cfg)
 }
 
@@ -159,6 +206,10 @@ pub struct NodeDaemonConfig {
     pub container_slots: u32,
     pub enable_vm: bool,
     pub vm_slots: u32,
+    /// Explicit development opt-in allowing unsigned artifacts and arbitrary registries.
+    /// MUST default to `false` (fail closed)!
+    pub dev_allow_unsigned_artifacts: bool,
+    pub allowed_registries: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -196,6 +247,8 @@ pub struct PublishArtifactRequest {
     #[serde(default)]
     pub reference: Option<String>,
     pub data_b64: String,
+    #[serde(default)]
+    pub provenance: Option<ArtifactSignatureEnvelope>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -208,6 +261,8 @@ pub struct DeployCellRequest {
     pub artifact_b64: String,
     #[serde(default)]
     pub artifact_reference: Option<String>,
+    #[serde(default)]
+    pub artifact_provenance: Option<ArtifactSignatureEnvelope>,
     #[serde(default = "default_cpu")]
     pub cpu_cores: u32,
     #[serde(default = "default_ram")]
@@ -222,6 +277,35 @@ pub struct DeployCellRequest {
     pub env: BTreeMap<String, String>,
     #[serde(default = "default_lease_ttl")]
     pub lease_ttl_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EnrollKeyRequest {
+    pub key_id: String,
+    pub principal_kind: PrincipalKind,
+    pub org_id: String,
+    pub pubkey_b64: String,
+    #[serde(default)]
+    pub operator_role: Option<OperatorRole>,
+    #[serde(default)]
+    pub artifact_scope: Option<ArtifactSignerScope>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RotateKeyRequest {
+    pub old_key_id: String,
+    pub new_key_id: String,
+    pub new_pubkey_b64: String,
+    #[serde(default)]
+    pub new_operator_role: Option<OperatorRole>,
+    #[serde(default)]
+    pub new_artifact_scope: Option<ArtifactSignerScope>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RevokeKeyRequest {
+    pub key_id: String,
+    pub reason: String,
 }
 
 fn default_replica_id() -> String {
@@ -249,7 +333,10 @@ pub struct DaemonState {
     pub ed25519_privkey: String,
     pub cpu_cores: u32,
     pub ram_mb: u64,
+    pub dev_allow_unsigned_artifacts: bool,
+    pub allowed_registries: Vec<String>,
     pub cluster: ClusterBootstrapFile,
+    pub security: Arc<DurableSecurityStore>,
     pub voter: Arc<VoterNode>,
     pub guard: Arc<FencedResourceGuard>,
     pub authority: Arc<NodeCapacityAuthority>,
@@ -305,24 +392,31 @@ impl DaemonState {
         if guard.is_some() {
             return Ok(());
         }
-        // Collect signed GenesisAgreementReceipts from all peers over live HTTP API!
+        // Collect signed GenesisAgreementReceipts from all peers over node-authenticated `/mesh/v1/capabilities`!
         let mut receipts = Vec::new();
         for entry in self.cluster.nodes.values() {
             if entry.node_id == self.node_id {
                 receipts.push(self.voter.genesis_agreement_receipt(&self.group_id).await?);
             } else {
                 let url = format!("http://{}", entry.api_addr);
-                let (st_code, val) =
-                    client::daemon_api_json("GET", &url, "/api/v1/node/capabilities", None)
-                        .await
-                        .with_context(|| {
-                            format!("Failed querying peer '{}' capabilities", entry.node_id)
-                        })?;
+                let (st_code, val) = client::daemon_api_json_signed(
+                    "GET",
+                    &url,
+                    "/mesh/v1/capabilities",
+                    None,
+                    &self.node_id,
+                    &self.ed25519_privkey,
+                )
+                .await
+                .with_context(|| {
+                    format!("Failed querying peer '{}' capabilities", entry.node_id)
+                })?;
                 if st_code != 200 {
                     anyhow::bail!(
-                        "Peer '{}' capabilities returned HTTP {}",
+                        "Peer '{}' capabilities returned HTTP {}: {}",
                         entry.node_id,
-                        st_code
+                        st_code,
+                        val
                     );
                 }
                 let cap: NodeCapabilitiesResponse = serde_json::from_value(val)?;
@@ -342,7 +436,7 @@ impl DaemonState {
         Ok(())
     }
 
-    /// Poll all peers' `/api/v1/node/capabilities` over HTTP and merge verified signed
+    /// Poll all peers' node-authenticated `/mesh/v1/capabilities` and merge verified signed
     /// advertisements into our local `ResourceMeshCrdt`.
     pub async fn refresh_mesh_crdt(&self) -> Result<Vec<NodeCapabilitiesResponse>> {
         self.ensure_coordinator_ready().await?;
@@ -376,8 +470,15 @@ impl DaemonState {
                 });
             } else {
                 let url = format!("http://{}", entry.api_addr);
-                if let Ok((200, val)) =
-                    client::daemon_api_json("GET", &url, "/api/v1/node/capabilities", None).await
+                if let Ok((200, val)) = client::daemon_api_json_signed(
+                    "GET",
+                    &url,
+                    "/mesh/v1/capabilities",
+                    None,
+                    &self.node_id,
+                    &self.ed25519_privkey,
+                )
+                .await
                 {
                     if let Ok(cap_resp) = serde_json::from_value::<NodeCapabilitiesResponse>(val) {
                         let _ = crdt.merge_advertisement(
@@ -393,16 +494,37 @@ impl DaemonState {
         Ok(all_caps)
     }
 
-    /// Publish raw artifact bytes into this node's local `ArtifactManager` / `CasStore`.
+    /// Build live fail-closed `ArtifactTrustPolicy` from the durable key registry.
+    pub async fn live_artifact_policy(&self) -> Result<crate::artifact::ArtifactTrustPolicy> {
+        self.security
+            .build_artifact_trust_policy(
+                self.allowed_registries.clone(),
+                !self.dev_allow_unsigned_artifacts,
+                self.dev_allow_unsigned_artifacts,
+            )
+            .await
+    }
+
+    /// Publish raw artifact bytes into this node's local `ArtifactManager` / `CasStore`,
+    /// enforcing live scoped provenance trust (fail closed unless `--dev-allow-unsigned-artifacts`).
     pub async fn publish_local_artifact(
         &self,
         backend: BackendKind,
         reference: Option<String>,
         raw_bytes: Bytes,
+        provenance: Option<ArtifactSignatureEnvelope>,
     ) -> Result<(String, DualDigest, String)> {
+        let policy = self.live_artifact_policy().await?;
+        let mgr = self.artifacts.with_policy(policy.clone());
+
         match backend {
             BackendKind::Wasm => {
                 let dual = DualDigest::compute_bytes(&raw_bytes);
+                policy.verify_provenance_scoped(
+                    &dual,
+                    Some(NEXUS_WASM_ARTIFACT_TYPE),
+                    provenance.as_ref(),
+                )?;
                 let cid = self
                     .cas
                     .put_verified_blob(REGISTRY_BUCKET, "blobs/", raw_bytes)
@@ -410,9 +532,37 @@ impl DaemonState {
                 Ok((cid, dual, "application/wasm".to_string()))
             }
             BackendKind::Container => {
-                let rec = self
-                    .artifacts
-                    .publish_artifact(
+                // Verify provenance envelope against the manifest digest after assembly via
+                // explicit provenance check if supplied, OR let `publish_artifact` check policy.
+                let rec = if let Some(prov) = provenance {
+                    // Publish into a temporary manager that checks the supplied envelope explicitly:
+                    let rec = mgr
+                        .with_policy(crate::artifact::ArtifactTrustPolicy {
+                            require_signature: false,
+                            ..policy.clone()
+                        })
+                        .publish_artifact(
+                            reference,
+                            Some(NEXUS_CONTAINER_ARTIFACT_TYPE.into()),
+                            OCI_IMAGE_CONFIG_MEDIA_TYPE.into(),
+                            Bytes::from_static(br#"{"architecture":"amd64","os":"linux"}"#),
+                            vec![PublishLayerInput {
+                                media_type: OCI_IMAGE_LAYER_TAR.into(),
+                                data: raw_bytes,
+                                annotations: BTreeMap::new(),
+                            }],
+                            BTreeMap::new(),
+                            None,
+                        )
+                        .await?;
+                    policy.verify_provenance_scoped(
+                        &rec.manifest_digest,
+                        Some(NEXUS_CONTAINER_ARTIFACT_TYPE),
+                        Some(&prov),
+                    )?;
+                    rec
+                } else {
+                    mgr.publish_artifact(
                         reference,
                         Some(NEXUS_CONTAINER_ARTIFACT_TYPE.into()),
                         OCI_IMAGE_CONFIG_MEDIA_TYPE.into(),
@@ -425,7 +575,8 @@ impl DaemonState {
                         BTreeMap::new(),
                         None,
                     )
-                    .await?;
+                    .await?
+                };
                 Ok((
                     rec.manifest_digest.blake3.clone(),
                     rec.manifest_digest,
@@ -433,9 +584,34 @@ impl DaemonState {
                 ))
             }
             BackendKind::Vm => {
-                let rec = self
-                    .artifacts
-                    .publish_artifact(
+                let rec = if let Some(prov) = provenance {
+                    let rec = mgr
+                        .with_policy(crate::artifact::ArtifactTrustPolicy {
+                            require_signature: false,
+                            ..policy.clone()
+                        })
+                        .publish_artifact(
+                            reference,
+                            Some(NEXUS_VM_DISK_ARTIFACT_TYPE.into()),
+                            OCI_EMPTY_CONFIG_MEDIA_TYPE.into(),
+                            Bytes::from_static(b"{}"),
+                            vec![PublishLayerInput {
+                                media_type: NEXUS_VM_DISK_QCOW2_MEDIA_TYPE.into(),
+                                data: raw_bytes,
+                                annotations: BTreeMap::new(),
+                            }],
+                            BTreeMap::new(),
+                            None,
+                        )
+                        .await?;
+                    policy.verify_provenance_scoped(
+                        &rec.manifest_digest,
+                        Some(NEXUS_VM_DISK_ARTIFACT_TYPE),
+                        Some(&prov),
+                    )?;
+                    rec
+                } else {
+                    mgr.publish_artifact(
                         reference,
                         Some(NEXUS_VM_DISK_ARTIFACT_TYPE.into()),
                         OCI_EMPTY_CONFIG_MEDIA_TYPE.into(),
@@ -448,7 +624,8 @@ impl DaemonState {
                         BTreeMap::new(),
                         None,
                     )
-                    .await?;
+                    .await?
+                };
                 Ok((
                     rec.manifest_digest.blake3.clone(),
                     rec.manifest_digest,
@@ -464,17 +641,153 @@ fn parse_backend_kind(raw: &str) -> Result<BackendKind> {
         "wasm" => Ok(BackendKind::Wasm),
         "container" | "oci" => Ok(BackendKind::Container),
         "vm" | "kvm" | "qemu" => Ok(BackendKind::Vm),
-        other => anyhow::bail!("Unsupported backend '{}': expected wasm, container, or vm", other),
+        other => anyhow::bail!(
+            "Unsupported backend '{}': expected wasm, container, or vm",
+            other
+        ),
     }
 }
 
 // =============================================================================
-// 3. Versioned HTTP+JSON Management API Handlers (`/api/v1/...`)
+// 3. Request Signature Extraction & Authentication Helpers
 // =============================================================================
 
+fn extract_sig_headers(req: &Request) -> std::result::Result<ApiSignatureHeaders, ApiAuthError> {
+    let hdr = |name: &str| -> std::result::Result<String, ApiAuthError> {
+        req.headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                ApiAuthError::Unauthorized(format!("Missing required auth header '{}'", name))
+            })
+    };
+    let key_id = hdr(HEADER_NEXUS_KEY_ID)?;
+    let ts_raw = hdr(HEADER_NEXUS_TIMESTAMP)?;
+    let timestamp_ms = ts_raw.parse::<u64>().map_err(|_| {
+        ApiAuthError::Unauthorized(format!("Invalid '{}' header value", HEADER_NEXUS_TIMESTAMP))
+    })?;
+    let nonce = hdr(HEADER_NEXUS_NONCE)?;
+    let signature = hdr(HEADER_NEXUS_SIGNATURE)?;
+    Ok(ApiSignatureHeaders {
+        key_id,
+        timestamp_ms,
+        nonce,
+        signature,
+    })
+}
+
+fn render_auth_error(res: &mut Response, err: ApiAuthError) {
+    let status = StatusCode::from_u16(err.http_status_code()).unwrap_or(StatusCode::UNAUTHORIZED);
+    res.status_code(status);
+    res.render(Json(serde_json::json!({
+        "error": err.message(),
+        "status": err.http_status_code()
+    })));
+}
+
+async fn authenticate_operator(
+    req: &mut Request,
+    st: &Arc<DaemonState>,
+    required_role: OperatorRole,
+    require_fresh_quorum: bool,
+    res: &mut Response,
+) -> Option<(VerifiedOperatorPrincipal, Vec<u8>)> {
+    let headers = match extract_sig_headers(req) {
+        Ok(h) => h,
+        Err(e) => {
+            render_auth_error(res, e);
+            return None;
+        }
+    };
+    let method = req.method().as_str().to_string();
+    let path = req.uri().path().to_string();
+    let query = req.uri().query().unwrap_or("").to_string();
+    let body_bytes = match req.payload_with_max_size(MAX_API_BODY_BYTES).await {
+        Ok(b) => b.to_vec(),
+        Err(e) => {
+            res.status_code(StatusCode::BAD_REQUEST);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+            return None;
+        }
+    };
+
+    match st
+        .security
+        .verify_api_request(
+            &headers,
+            &method,
+            &path,
+            &query,
+            &body_bytes,
+            required_role,
+            require_fresh_quorum,
+        )
+        .await
+    {
+        Ok(principal) => Some((principal, body_bytes)),
+        Err(err) => {
+            render_auth_error(res, err);
+            None
+        }
+    }
+}
+
+async fn authenticate_node_peer(
+    req: &mut Request,
+    st: &Arc<DaemonState>,
+    res: &mut Response,
+) -> Option<(String, Vec<u8>)> {
+    let headers = match extract_sig_headers(req) {
+        Ok(h) => h,
+        Err(e) => {
+            render_auth_error(res, e);
+            return None;
+        }
+    };
+    let method = req.method().as_str().to_string();
+    let path = req.uri().path().to_string();
+    let query = req.uri().query().unwrap_or("").to_string();
+    let body_bytes = match req.payload_with_max_size(MAX_API_BODY_BYTES).await {
+        Ok(b) => b.to_vec(),
+        Err(e) => {
+            res.status_code(StatusCode::BAD_REQUEST);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+            return None;
+        }
+    };
+    match st
+        .security
+        .verify_node_http_request(&headers, &method, &path, &query, &body_bytes)
+        .await
+    {
+        Ok(node_key_id) => Some((node_key_id, body_bytes)),
+        Err(err) => {
+            render_auth_error(res, err);
+            None
+        }
+    }
+}
+
+// =============================================================================
+// 4. Versioned HTTP+JSON Management API Handlers (`/api/v1/...` & `/mesh/v1/...`)
+// =============================================================================
+
+/// Minimal unauthenticated liveness probe exposing zero cluster/node details.
 #[handler]
-async fn api_health(depot: &mut Depot, res: &mut Response) {
-    let st = depot.get_typed::<Arc<DaemonState>>().unwrap();
+async fn api_healthz(res: &mut Response) {
+    res.render(Json(serde_json::json!({ "ok": true })));
+}
+
+#[handler]
+async fn api_health(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    let Some((principal, _)) =
+        authenticate_operator(req, &st, OperatorRole::ReadOnly, false, res).await
+    else {
+        return;
+    };
     res.render(Json(serde_json::json!({
         "ok": true,
         "api_version": "nexus.io/v1",
@@ -482,13 +795,13 @@ async fn api_health(depot: &mut Depot, res: &mut Response) {
         "group_id": st.group_id,
         "mesh_addr": st.mesh_addr,
         "api_addr": st.api_addr,
+        "authenticated_as": principal.key_id,
+        "role": principal.role,
         "backends": st.capabilities.execution_backends.iter().map(|d| d.backend).collect::<Vec<_>>()
     })));
 }
 
-#[handler]
-async fn api_node_capabilities(depot: &mut Depot, res: &mut Response) {
-    let st = depot.get_typed::<Arc<DaemonState>>().unwrap();
+async fn render_node_capabilities(st: &Arc<DaemonState>, res: &mut Response) {
     match (
         st.authority.reserved_capacity_now().await,
         st.signed_advertisement().await,
@@ -518,8 +831,35 @@ async fn api_node_capabilities(depot: &mut Depot, res: &mut Response) {
 }
 
 #[handler]
-async fn api_mesh_status(depot: &mut Depot, res: &mut Response) {
-    let st = depot.get_typed::<Arc<DaemonState>>().unwrap();
+async fn api_node_capabilities(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    if authenticate_operator(req, &st, OperatorRole::ReadOnly, false, res)
+        .await
+        .is_none()
+    {
+        return;
+    }
+    render_node_capabilities(&st, res).await;
+}
+
+#[handler]
+async fn mesh_node_capabilities(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    if authenticate_node_peer(req, &st, res).await.is_none() {
+        return;
+    }
+    render_node_capabilities(&st, res).await;
+}
+
+#[handler]
+async fn api_mesh_status(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    if authenticate_operator(req, &st, OperatorRole::ReadOnly, false, res)
+        .await
+        .is_none()
+    {
+        return;
+    }
     match st.refresh_mesh_crdt().await {
         Ok(nodes) => {
             let (term, epoch) = {
@@ -549,9 +889,207 @@ async fn api_mesh_status(depot: &mut Depot, res: &mut Response) {
 }
 
 #[handler]
-async fn api_publish_artifact(req: &mut Request, depot: &mut Depot, res: &mut Response) {
-    let st = depot.get_typed::<Arc<DaemonState>>().unwrap();
-    let payload: PublishArtifactRequest = match req.parse_json_with_max_size(64 * 1024 * 1024).await {
+async fn api_list_keys(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    if authenticate_operator(req, &st, OperatorRole::ReadOnly, false, res)
+        .await
+        .is_none()
+    {
+        return;
+    }
+    match st.security.list_keys().await {
+        Ok(keys) => res.render(Json(serde_json::json!({ "ok": true, "keys": keys }))),
+        Err(e) => {
+            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+        }
+    }
+}
+
+#[handler]
+async fn api_enroll_key(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    let Some((_principal, raw_body)) =
+        authenticate_operator(req, &st, OperatorRole::ClusterAdmin, true, res).await
+    else {
+        return;
+    };
+    let payload: EnrollKeyRequest = match serde_json::from_slice(&raw_body) {
+        Ok(p) => p,
+        Err(e) => {
+            res.status_code(StatusCode::BAD_REQUEST);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+            return;
+        }
+    };
+    let entry = match payload.principal_kind {
+        PrincipalKind::Node => {
+            KeyRegistryEntry::new_node(payload.key_id, payload.org_id, payload.pubkey_b64)
+        }
+        PrincipalKind::Operator => {
+            let Some(role) = payload.operator_role else {
+                res.status_code(StatusCode::BAD_REQUEST);
+                res.render(Json(serde_json::json!({
+                    "error": "Operator enrollment requires operator_role"
+                })));
+                return;
+            };
+            KeyRegistryEntry::new_operator(payload.key_id, payload.org_id, payload.pubkey_b64, role)
+        }
+        PrincipalKind::ArtifactSigner => {
+            let Some(scope) = payload.artifact_scope else {
+                res.status_code(StatusCode::BAD_REQUEST);
+                res.render(Json(serde_json::json!({
+                    "error": "ArtifactSigner enrollment requires explicit artifact_scope"
+                })));
+                return;
+            };
+            KeyRegistryEntry::new_artifact_signer(
+                payload.key_id,
+                payload.org_id,
+                payload.pubkey_b64,
+                scope,
+            )
+        }
+    };
+    match st.security.upsert_key(entry.clone()).await {
+        Ok(()) => res.render(Json(serde_json::json!({ "ok": true, "entry": entry }))),
+        Err(e) => {
+            res.status_code(StatusCode::BAD_REQUEST);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+        }
+    }
+}
+
+#[handler]
+async fn api_rotate_key(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    let Some((principal, raw_body)) =
+        authenticate_operator(req, &st, OperatorRole::ClusterAdmin, true, res).await
+    else {
+        return;
+    };
+    let payload: RotateKeyRequest = match serde_json::from_slice(&raw_body) {
+        Ok(p) => p,
+        Err(e) => {
+            res.status_code(StatusCode::BAD_REQUEST);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+            return;
+        }
+    };
+    let existing = match st.security.get_key(&payload.old_key_id).await {
+        Ok(Some(e)) => e,
+        Ok(None) => {
+            res.status_code(StatusCode::NOT_FOUND);
+            res.render(Json(serde_json::json!({
+                "error": format!("Unknown key_id '{}'", payload.old_key_id)
+            })));
+            return;
+        }
+        Err(e) => {
+            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+            return;
+        }
+    };
+    let new_entry = match existing.principal_kind {
+        PrincipalKind::Node => KeyRegistryEntry::new_node(
+            payload.new_key_id,
+            existing.org_id,
+            payload.new_pubkey_b64,
+        ),
+        PrincipalKind::Operator => KeyRegistryEntry::new_operator(
+            payload.new_key_id,
+            existing.org_id,
+            payload.new_pubkey_b64,
+            payload
+                .new_operator_role
+                .or(existing.operator_role)
+                .unwrap_or(OperatorRole::ReadOnly),
+        ),
+        PrincipalKind::ArtifactSigner => KeyRegistryEntry::new_artifact_signer(
+            payload.new_key_id,
+            existing.org_id,
+            payload.new_pubkey_b64,
+            payload
+                .new_artifact_scope
+                .or(existing.artifact_scope)
+                .unwrap_or_default(),
+        ),
+    };
+    let committed_idx = st
+        .security
+        .read_freshness()
+        .await
+        .map(|f| f.last_committed_index.saturating_add(1))
+        .unwrap_or(1);
+    match st
+        .security
+        .begin_key_rotation(
+            &payload.old_key_id,
+            new_entry,
+            &principal.key_id,
+            committed_idx,
+        )
+        .await
+    {
+        Ok((old_entry, new_entry)) => res.render(Json(serde_json::json!({
+            "ok": true,
+            "old_entry": old_entry,
+            "new_entry": new_entry
+        }))),
+        Err(e) => {
+            res.status_code(StatusCode::BAD_REQUEST);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+        }
+    }
+}
+
+#[handler]
+async fn api_revoke_key(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    let Some((principal, raw_body)) =
+        authenticate_operator(req, &st, OperatorRole::ClusterAdmin, true, res).await
+    else {
+        return;
+    };
+    let payload: RevokeKeyRequest = match serde_json::from_slice(&raw_body) {
+        Ok(p) => p,
+        Err(e) => {
+            res.status_code(StatusCode::BAD_REQUEST);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+            return;
+        }
+    };
+    let committed_idx = st
+        .security
+        .read_freshness()
+        .await
+        .map(|f| f.last_committed_index.saturating_add(1))
+        .unwrap_or(1);
+    match st
+        .security
+        .revoke_key(
+            &payload.key_id,
+            &principal.key_id,
+            committed_idx,
+            &payload.reason,
+        )
+        .await
+    {
+        Ok(entry) => res.render(Json(serde_json::json!({
+            "ok": true,
+            "entry": entry
+        }))),
+        Err(e) => {
+            res.status_code(StatusCode::BAD_REQUEST);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+        }
+    }
+}
+
+async fn handle_publish_artifact_body(st: &Arc<DaemonState>, raw_body: &[u8], res: &mut Response) {
+    let payload: PublishArtifactRequest = match serde_json::from_slice(raw_body) {
         Ok(p) => p,
         Err(e) => {
             res.status_code(StatusCode::BAD_REQUEST);
@@ -571,12 +1109,14 @@ async fn api_publish_artifact(req: &mut Request, depot: &mut Depot, res: &mut Re
         Ok(b) => Bytes::from(b),
         Err(e) => {
             res.status_code(StatusCode::BAD_REQUEST);
-            res.render(Json(serde_json::json!({ "error": format!("Invalid base64: {}", e) })));
+            res.render(Json(
+                serde_json::json!({ "error": format!("Invalid base64: {}", e) }),
+            ));
             return;
         }
     };
     match st
-        .publish_local_artifact(backend, payload.reference, raw)
+        .publish_local_artifact(backend, payload.reference, raw, payload.provenance)
         .await
     {
         Ok((artifact_cid, dual, media_type)) => {
@@ -590,16 +1130,41 @@ async fn api_publish_artifact(req: &mut Request, depot: &mut Depot, res: &mut Re
             })));
         }
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+            res.status_code(StatusCode::FORBIDDEN);
             res.render(Json(serde_json::json!({ "error": e.to_string() })));
         }
     }
 }
 
 #[handler]
+async fn api_publish_artifact(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    let Some((_, raw_body)) =
+        authenticate_operator(req, &st, OperatorRole::Deployer, true, res).await
+    else {
+        return;
+    };
+    handle_publish_artifact_body(&st, &raw_body, res).await;
+}
+
+#[handler]
+async fn mesh_replicate_artifact(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    let Some((_, raw_body)) = authenticate_node_peer(req, &st, res).await else {
+        return;
+    };
+    handle_publish_artifact_body(&st, &raw_body, res).await;
+}
+
+#[handler]
 async fn api_deploy_cell(req: &mut Request, depot: &mut Depot, res: &mut Response) {
-    let st = depot.get_typed::<Arc<DaemonState>>().unwrap();
-    let payload: DeployCellRequest = match req.parse_json_with_max_size(64 * 1024 * 1024).await {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    let Some((_, raw_body)) =
+        authenticate_operator(req, &st, OperatorRole::Deployer, true, res).await
+    else {
+        return;
+    };
+    let payload: DeployCellRequest = match serde_json::from_slice(&raw_body) {
         Ok(p) => p,
         Err(e) => {
             res.status_code(StatusCode::BAD_REQUEST);
@@ -607,7 +1172,7 @@ async fn api_deploy_cell(req: &mut Request, depot: &mut Depot, res: &mut Respons
             return;
         }
     };
-    match deploy_cell_orchestrated(st, payload).await {
+    match deploy_cell_orchestrated(&st, payload).await {
         Ok(val) => res.render(Json(val)),
         Err(e) => {
             res.status_code(StatusCode::BAD_REQUEST);
@@ -637,7 +1202,8 @@ async fn deploy_cell_orchestrated(
     let mut candidates: Vec<&NodeCapabilitiesResponse> = live_nodes
         .iter()
         .filter(|n| {
-            n.capabilities.supports_backend(backend, min_enforcement.as_ref())
+            n.capabilities
+                .supports_backend(backend, min_enforcement.as_ref())
                 && n.capabilities.slot_capacity_for(backend) >= 1
                 && n.signed_advertisement.available_cpu_cores >= req.cpu_cores
                 && n.signed_advertisement.available_ram_mb >= req.ram_mb
@@ -662,17 +1228,20 @@ async fn deploy_cell_orchestrated(
     let target_node_id = target.node_id.clone();
     let target_adv = target.signed_advertisement.clone();
 
-    // 3. Replicate verified artifact to target node's local CAS over HTTP!
+    // 3. Replicate verified artifact to target node's local CAS over node-authenticated `/mesh/v1/artifacts/replicate`!
     let target_api_url = format!("http://{}", target.api_addr);
-    let (pub_status, pub_resp) = client::daemon_api_json(
+    let (pub_status, pub_resp) = client::daemon_api_json_signed(
         "POST",
         &target_api_url,
-        "/api/v1/artifacts/publish",
+        "/mesh/v1/artifacts/replicate",
         Some(&serde_json::json!({
             "backend": backend.canonical_tag(),
             "reference": req.artifact_reference,
-            "data_b64": req.artifact_b64
+            "data_b64": req.artifact_b64,
+            "provenance": req.artifact_provenance
         })),
+        &st.node_id,
+        &st.ed25519_privkey,
     )
     .await?;
     if pub_status != 200 {
@@ -813,7 +1382,11 @@ async fn deploy_cell_orchestrated(
         &st.group_id,
         epoch,
         &st.node_id,
-        format!("op-launch-{}-{}", workload_id, uuid::Uuid::new_v4().simple()),
+        format!(
+            "op-launch-{}-{}",
+            workload_id,
+            uuid::Uuid::new_v4().simple()
+        ),
         WorkloadRpc::Launch {
             spec: exec_spec,
             lease: lease.clone(),
@@ -863,7 +1436,13 @@ async fn deploy_cell_orchestrated(
 
 #[handler]
 async fn api_inspect_cell(req: &mut Request, depot: &mut Depot, res: &mut Response) {
-    let st = depot.get_typed::<Arc<DaemonState>>().unwrap();
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    if authenticate_operator(req, &st, OperatorRole::ReadOnly, false, res)
+        .await
+        .is_none()
+    {
+        return;
+    }
     let cell_id = req.param::<String>("cell_id").unwrap_or_default();
     let replica_id = req
         .param::<String>("replica_id")
@@ -933,7 +1512,13 @@ async fn api_inspect_cell(req: &mut Request, depot: &mut Depot, res: &mut Respon
 
 #[handler]
 async fn api_terminate_cell(req: &mut Request, depot: &mut Depot, res: &mut Response) {
-    let st = depot.get_typed::<Arc<DaemonState>>().unwrap();
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    if authenticate_operator(req, &st, OperatorRole::Deployer, true, res)
+        .await
+        .is_none()
+    {
+        return;
+    }
     let cell_id = req.param::<String>("cell_id").unwrap_or_default();
     let replica_id = req
         .param::<String>("replica_id")
@@ -959,7 +1544,6 @@ async fn api_terminate_cell(req: &mut Request, depot: &mut Depot, res: &mut Resp
         .map(|g| g.membership_epoch)
         .unwrap_or(1);
 
-    // 1. Remote WorkloadRpc::Terminate -> receives supervisor-confirmed HostExecutionStopAttestation!
     let term_req = match SignedWorkloadRequest::sign(
         &st.group_id,
         epoch,
@@ -1001,7 +1585,6 @@ async fn api_terminate_cell(req: &mut Request, depot: &mut Depot, res: &mut Resp
         }
     };
 
-    // 2. Remote CapacityRpc::Release with verified HostExecutionStopAttestation!
     let rel_req = match SignedCapacityRequest::sign(
         &st.group_id,
         epoch,
@@ -1056,22 +1639,73 @@ async fn api_terminate_cell(req: &mut Request, depot: &mut Depot, res: &mut Resp
 }
 
 // =============================================================================
-// 4. Daemon Boot & Execution Loop (`nexus node start`)
+// 5. Daemon Boot, Router Builder & Graceful Shutdown Handle (`nexus node start`)
 // =============================================================================
 
-/// Start a full `NexusNodeDaemon` process:
-/// - Loads signed cluster bootstrap + node Ed25519 identity
-/// - Initializes durable `Database`, `CasStore`, `ArtifactManager`
-/// - Probes and registers ONLY requested + host-operational real execution backends
-/// - Enrolls `VoterNode`, `FencedResourceGuard`, and `NodeCapacityAuthority`
-/// - Serves framed fabric RPCs (`mesh_addr`) AND versioned management HTTP+JSON API (`api_addr`)
-pub async fn run_node_daemon(cfg: NodeDaemonConfig) -> Result<()> {
+pub struct SpawnedDaemonHandle {
+    pub state: Arc<DaemonState>,
+    pub api_url: String,
+    server_handle: ServerHandle,
+    http_task: tokio::task::JoinHandle<()>,
+    mesh_task: tokio::task::JoinHandle<()>,
+}
+
+impl SpawnedDaemonHandle {
+    pub async fn shutdown(self) {
+        self.server_handle.stop_graceful(Some(Duration::from_millis(200)));
+        let _ = tokio::time::timeout(Duration::from_secs(2), self.http_task).await;
+        self.mesh_task.abort();
+    }
+}
+
+pub fn build_daemon_router(state: Arc<DaemonState>) -> Router {
+    struct StateInjector(Arc<DaemonState>);
+    #[salvo::async_trait]
+    impl Handler for StateInjector {
+        async fn handle(
+            &self,
+            req: &mut Request,
+            depot: &mut Depot,
+            res: &mut Response,
+            ctrl: &mut FlowCtrl,
+        ) {
+            depot.insert_typed(self.0.clone());
+            ctrl.call_next(req, depot, res).await;
+        }
+    }
+
+    Router::new()
+        .hoop(StateInjector(state))
+        .push(Router::with_path("/healthz").get(api_healthz))
+        .push(Router::with_path("/api/v1/health").get(api_health))
+        .push(Router::with_path("/api/v1/node/capabilities").get(api_node_capabilities))
+        .push(Router::with_path("/api/v1/mesh/status").get(api_mesh_status))
+        .push(Router::with_path("/api/v1/keys").get(api_list_keys))
+        .push(Router::with_path("/api/v1/keys/enroll").post(api_enroll_key))
+        .push(Router::with_path("/api/v1/keys/rotate").post(api_rotate_key))
+        .push(Router::with_path("/api/v1/keys/revoke").post(api_revoke_key))
+        .push(Router::with_path("/api/v1/artifacts/publish").post(api_publish_artifact))
+        .push(Router::with_path("/api/v1/cells/deploy").post(api_deploy_cell))
+        .push(
+            Router::with_path("/api/v1/cells/{cell_id}/{replica_id}")
+                .get(api_inspect_cell)
+                .delete(api_terminate_cell),
+        )
+        .push(Router::with_path("/mesh/v1/capabilities").get(mesh_node_capabilities))
+        .push(Router::with_path("/mesh/v1/artifacts/replicate").post(mesh_replicate_artifact))
+}
+
+/// Boot and spawn a live `NexusNodeDaemon` (reused by both `run_node_daemon` CLI and integration tests).
+pub async fn spawn_node_daemon(cfg: NodeDaemonConfig) -> Result<SpawnedDaemonHandle> {
     let cluster_raw = std::fs::read(&cfg.cluster_file).with_context(|| {
         format!(
             "Failed reading cluster bootstrap file '{}'",
             cfg.cluster_file.display()
         )
     })?;
+    // Fail closed if any private key material appears in cluster.json!
+    assert_no_private_key_fields(&cluster_raw)?;
+
     let cluster: ClusterBootstrapFile = serde_json::from_slice(&cluster_raw)
         .context("Failed parsing cluster bootstrap JSON")?;
     let node_entry = cluster
@@ -1087,21 +1721,114 @@ pub async fn run_node_daemon(cfg: NodeDaemonConfig) -> Result<()> {
         .clone();
 
     std::fs::create_dir_all(&cfg.data_dir)?;
+
+    // Load THIS node's private key exclusively from `<data_dir>/identity.json`!
+    let local_id_path = cfg.data_dir.join("identity.json");
+    let local_id_raw = std::fs::read(&local_id_path).with_context(|| {
+        format!(
+            "Missing per-node secret identity '{}'. Run `nexus node init --id {} --data-dir {} ...` first",
+            local_id_path.display(),
+            cfg.node_id,
+            cfg.data_dir.display()
+        )
+    })?;
+    let local_id: NodeLocalIdentity = serde_json::from_slice(&local_id_raw)
+        .context("Failed parsing local node identity.json")?;
+    if local_id.principal_kind != PrincipalKind::Node {
+        anyhow::bail!(
+            "Local identity '{}' has wrong principal_kind {:?}; expected Node",
+            local_id_path.display(),
+            local_id.principal_kind
+        );
+    }
+    if local_id.node_id != cfg.node_id {
+        anyhow::bail!(
+            "Local identity node_id '{}' does not match --id '{}'",
+            local_id.node_id,
+            cfg.node_id
+        );
+    }
+    if local_id.ed25519_pubkey != node_entry.ed25519_pubkey {
+        anyhow::bail!(
+            "Local identity pubkey for '{}' does not match cluster.json public descriptor",
+            cfg.node_id
+        );
+    }
+
+    // Open persistent on-disk `redb` (`<data_dir>/state.db`) for durable key registry & replay nonces!
+    let redb = open_security_redb(&cfg.data_dir.join("state.db"))?;
+    let security = Arc::new(DurableSecurityStore::new(redb)?);
+
+    // Seed initial public keys from cluster.json ONLY if absent (never overwrite committed rotations/revocations!).
+    for n in cluster.nodes.values() {
+        if security.get_key(&n.node_id).await?.is_none() {
+            security
+                .upsert_key(KeyRegistryEntry::new_node(
+                    n.node_id.clone(),
+                    cluster.org_id.clone(),
+                    n.ed25519_pubkey.clone(),
+                ))
+                .await?;
+        }
+    }
+    for op in cluster.operators.values() {
+        if security.get_key(&op.key_id).await?.is_none() {
+            security
+                .upsert_key(KeyRegistryEntry::new_operator(
+                    op.key_id.clone(),
+                    op.org_id.clone(),
+                    op.ed25519_pubkey.clone(),
+                    op.role,
+                ))
+                .await?;
+        }
+    }
+    // Ensure bootstrap signing operator is always enrolled if missing from `operators` map.
+    if security.get_key(&cluster.operator_id).await?.is_none() {
+        security
+            .upsert_key(KeyRegistryEntry::new_operator(
+                cluster.operator_id.clone(),
+                cluster.org_id.clone(),
+                cluster.operator_pubkey.clone(),
+                OperatorRole::ClusterAdmin,
+            ))
+            .await?;
+    }
+    for sp in cluster.artifact_signers.values() {
+        if security.get_key(&sp.key_id).await?.is_none() {
+            security
+                .upsert_key(KeyRegistryEntry::new_artifact_signer(
+                    sp.key_id.clone(),
+                    sp.org_id.clone(),
+                    sp.ed25519_pubkey.clone(),
+                    sp.scope.clone(),
+                ))
+                .await?;
+        }
+    }
+
+    let allowed_registries = if cfg.allowed_registries.is_empty() {
+        vec!["ghcr.io".to_string()]
+    } else {
+        cfg.allowed_registries.clone()
+    };
+    let initial_artifact_policy = security
+        .build_artifact_trust_policy(
+            allowed_registries.clone(),
+            !cfg.dev_allow_unsigned_artifacts,
+            cfg.dev_allow_unsigned_artifacts,
+        )
+        .await?;
+
     let cas_dir = cfg.data_dir.join("cas");
     let db = Arc::new(Database::open_mem());
     let blob_bridge = Arc::new(BlobBridge::new_in(db.clone(), &cas_dir).await?);
     let cas = Arc::new(CasStore::new(blob_bridge));
-    let artifacts = Arc::new(ArtifactManager::new(
-        (*cas).clone(),
-        ArtifactTrustPolicy {
-            allow_any_registry_dev: true,
-            require_signature: false,
-            ..Default::default()
-        },
-    ));
+    let artifacts = Arc::new(ArtifactManager::new((*cas).clone(), initial_artifact_policy));
 
-    // Register ONLY explicitly enabled + compiled + real host-probed execution backends!
+    #[allow(unused_mut)]
     let mut exec_mgr = ExecutionManager::new();
+    #[allow(unused_mut)]
     let mut slot_caps = BTreeMap::new();
 
     if cfg.enable_wasm {
@@ -1149,13 +1876,12 @@ pub async fn run_node_daemon(cfg: NodeDaemonConfig) -> Result<()> {
     let has_any_backend = !capabilities.execution_backends.is_empty();
     let execution = Arc::new(exec_mgr);
 
-    // Enroll VoterNode + FencedResourceGuard + NodeCapacityAuthority with signed genesis!
     let mut ops = HashMap::new();
     ops.insert(cluster.operator_id.clone(), cluster.operator_pubkey.clone());
     let voter = Arc::new(
         VoterNode::new(
             node_entry.node_id.clone(),
-            node_entry.ed25519_privkey.clone(),
+            local_id.ed25519_privkey.clone(),
             db.clone(),
         )
         .with_authorized_operators(ops),
@@ -1199,7 +1925,6 @@ pub async fn run_node_daemon(cfg: NodeDaemonConfig) -> Result<()> {
         ConsensusTransportConfig::default(),
     ));
 
-    // Start framed fabric listener on `mesh_addr`!
     let mesh_listener = TcpListener::bind(&node_entry.mesh_addr)
         .await
         .with_context(|| format!("Failed binding mesh listener on {}", node_entry.mesh_addr))?;
@@ -1212,7 +1937,7 @@ pub async fn run_node_daemon(cfg: NodeDaemonConfig) -> Result<()> {
         None
     };
     let c_clone = Some(cas.clone());
-    tokio::spawn(async move {
+    let mesh_task = tokio::spawn(async move {
         serve_framed_fabric_node_listener(
             mesh_listener,
             v_clone,
@@ -1233,11 +1958,14 @@ pub async fn run_node_daemon(cfg: NodeDaemonConfig) -> Result<()> {
         region: cfg.region,
         mesh_addr: node_entry.mesh_addr.clone(),
         api_addr: node_entry.api_addr.clone(),
-        ed25519_pubkey: node_entry.ed25519_pubkey.clone(),
-        ed25519_privkey: node_entry.ed25519_privkey.clone(),
+        ed25519_pubkey: local_id.ed25519_pubkey.clone(),
+        ed25519_privkey: local_id.ed25519_privkey.clone(),
         cpu_cores: cfg.cpu_cores,
         ram_mb: cfg.ram_mb,
+        dev_allow_unsigned_artifacts: cfg.dev_allow_unsigned_artifacts,
+        allowed_registries,
         cluster,
+        security,
         voter,
         guard,
         authority,
@@ -1252,49 +1980,45 @@ pub async fn run_node_daemon(cfg: NodeDaemonConfig) -> Result<()> {
         deployments: Mutex::new(HashMap::new()),
     });
 
-    let state_clone = state.clone();
-    struct StateInjector(Arc<DaemonState>);
-    #[salvo::async_trait]
-    impl Handler for StateInjector {
-        async fn handle(
-            &self,
-            req: &mut Request,
-            depot: &mut Depot,
-            res: &mut Response,
-            ctrl: &mut FlowCtrl,
-        ) {
-            depot.insert_typed(self.0.clone());
-            ctrl.call_next(req, depot, res).await;
-        }
-    }
+    let router = build_daemon_router(state.clone());
+    let acceptor = salvo::conn::TcpListener::new(state.api_addr.clone())
+        .bind()
+        .await;
+    let server = Server::new(acceptor);
+    let server_handle = server.handle();
+    let http_task = tokio::spawn(async move {
+        server.serve(router).await;
+    });
 
-    let router = Router::new()
-        .hoop(StateInjector(state_clone))
-        .push(Router::with_path("/api/v1/health").get(api_health))
-        .push(Router::with_path("/api/v1/node/capabilities").get(api_node_capabilities))
-        .push(Router::with_path("/api/v1/mesh/status").get(api_mesh_status))
-        .push(Router::with_path("/api/v1/artifacts/publish").post(api_publish_artifact))
-        .push(Router::with_path("/api/v1/cells/deploy").post(api_deploy_cell))
-        .push(
-            Router::with_path("/api/v1/cells/{cell_id}/{replica_id}")
-                .get(api_inspect_cell)
-                .delete(api_terminate_cell),
-        );
+    let api_url = format!("http://{}", state.api_addr);
+    Ok(SpawnedDaemonHandle {
+        state,
+        api_url,
+        server_handle,
+        http_task,
+        mesh_task,
+    })
+}
 
+/// Start a full `NexusNodeDaemon` process and run until terminated.
+pub async fn run_node_daemon(cfg: NodeDaemonConfig) -> Result<()> {
+    let handle = spawn_node_daemon(cfg).await?;
     println!(
-        "Nexus-IO Daemon '{}' READY | group={} | mesh={} | api=http://{} | backends={:?}",
-        state.node_id,
-        state.group_id,
-        state.mesh_addr,
-        state.api_addr,
-        capabilities
+        "Nexus-IO Daemon '{}' READY | group={} | mesh={} | api={} | require_signed_artifacts={} | backends={:?}",
+        handle.state.node_id,
+        handle.state.group_id,
+        handle.state.mesh_addr,
+        handle.api_url,
+        !handle.state.dev_allow_unsigned_artifacts,
+        handle
+            .state
+            .capabilities
             .execution_backends
             .iter()
             .map(|b| format!("{:?}({})", b.backend, b.runtime_name))
             .collect::<Vec<_>>()
     );
-
-    let acceptor = salvo::conn::TcpListener::new(state.api_addr.clone()).bind().await;
-    Server::new(acceptor).serve(router).await;
+    let _ = handle.http_task.await;
+    handle.mesh_task.abort();
     Ok(())
 }

@@ -122,6 +122,7 @@ async fn ws0_authenticated_peer_transport_and_nexus_reservation_fencing_invarian
                 node_id_str: format!("node-{}", id),
                 addr: nodes[idx].listener_addr.clone(),
                 ed25519_pubkey: pk.clone(),
+                iroh_endpoint_id: None,
             },
         );
     }
@@ -312,6 +313,7 @@ async fn ws0_snapshot_compaction_and_install_snapshot_to_non_voting_learner() {
                 node_id_str: format!("node-{}", id),
                 addr: nodes[idx].listener_addr.clone(),
                 ed25519_pubkey: pk.clone(),
+                iroh_endpoint_id: None,
             },
         );
     }
@@ -383,6 +385,7 @@ async fn ws0_snapshot_compaction_and_install_snapshot_to_non_voting_learner() {
         node_id_str: "node-4".into(),
         addr: node4.listener_addr.clone(),
         ed25519_pubkey: keys[3].2.clone(),
+        iroh_endpoint_id: None,
     };
     let add_resp = leader.raft.add_learner(4, node4_info, true).await.unwrap();
 
@@ -651,6 +654,7 @@ async fn ws0_real_os_process_kill_and_restart_recovery_with_redb() {
                 node_id_str: format!("proc-node-{}", id),
                 addr: raft_addrs[idx].clone(),
                 ed25519_pubkey: pk.clone(),
+                iroh_endpoint_id: None,
             },
         );
     }

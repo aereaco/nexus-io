@@ -1,4 +1,5 @@
-//! Thin HTTP/1.1 JSON client for the Nexus-IO Daemon Management API (`/api/v1/...`).
+//! Thin HTTP/1.1 JSON client for the Nexus-IO Daemon Management API (`/api/v1/...`)
+//! and signed peer-node internal endpoints (`/mesh/v1/...`).
 //!
 //! Zero orchestration logic lives in the CLI: all node lifecycle, scheduling, consensus,
 //! artifact distribution, and execution management happen inside `NexusNodeDaemon`.
@@ -8,13 +9,59 @@ use anyhow::{anyhow, Context, Result};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-/// Send an HTTP/1.1 JSON request to a running `NexusNodeDaemon` management API endpoint
-/// (e.g. `http://127.0.0.1:8101/api/v1/mesh/status`) and return `(status_code, parsed_json)`.
+use crate::security::{
+    sign_api_request, ApiSignatureHeaders, HEADER_NEXUS_KEY_ID, HEADER_NEXUS_NONCE,
+    HEADER_NEXUS_SIGNATURE, HEADER_NEXUS_TIMESTAMP,
+};
+
+/// Send an unauthenticated HTTP/1.1 JSON request (used for `/healthz` or negative auth tests).
 pub async fn daemon_api_json(
     method: &str,
     base_url: &str,
-    path: &str,
+    path_and_query: &str,
     body: Option<&serde_json::Value>,
+) -> Result<(u16, serde_json::Value)> {
+    let body_bytes = match body {
+        Some(v) => serde_json::to_vec(v)?,
+        None => Vec::new(),
+    };
+    daemon_api_raw_with_headers(method, base_url, path_and_query, &body_bytes, None).await
+}
+
+/// Send an Ed25519-signed HTTP/1.1 JSON request authenticated with a principal's keypair
+/// (`Operator` key for `/api/v1/*`, or `Node` key for `/mesh/v1/*`).
+pub async fn daemon_api_json_signed(
+    method: &str,
+    base_url: &str,
+    path_and_query: &str,
+    body: Option<&serde_json::Value>,
+    key_id: &str,
+    privkey_b64: &str,
+) -> Result<(u16, serde_json::Value)> {
+    let body_bytes = match body {
+        Some(v) => serde_json::to_vec(v)?,
+        None => Vec::new(),
+    };
+    let (canonical_path, canonical_query) = split_path_query(path_and_query);
+    let headers = sign_api_request(
+        key_id,
+        privkey_b64,
+        method,
+        canonical_path,
+        canonical_query,
+        &body_bytes,
+    )?;
+    daemon_api_raw_with_headers(method, base_url, path_and_query, &body_bytes, Some(&headers)).await
+}
+
+/// Send an HTTP/1.1 request with exact raw body bytes and optional pre-computed signature headers.
+/// Useful for both normal signed requests and adversarial replay/tamper verification tests.
+pub async fn daemon_api_raw_with_headers(
+    method: &str,
+    base_url: &str,
+    path_and_query: &str,
+    body_bytes: &[u8],
+    auth_headers: Option<&ApiSignatureHeaders>,
 ) -> Result<(u16, serde_json::Value)> {
     let trimmed = base_url
         .trim()
@@ -26,15 +73,23 @@ pub async fn daemon_api_json(
         None => (trimmed, 80),
     };
 
-    let body_bytes = match body {
-        Some(v) => serde_json::to_vec(v)?,
-        None => Vec::new(),
-    };
-
     let mut req = format!(
         "{} {} HTTP/1.1\r\nHost: {}:{}\r\nAccept: application/json\r\nConnection: close\r\n",
-        method, path, host, port
+        method, path_and_query, host, port
     );
+    if let Some(h) = auth_headers {
+        req.push_str(&format!(
+            "{}: {}\r\n{}: {}\r\n{}: {}\r\n{}: {}\r\n",
+            HEADER_NEXUS_KEY_ID,
+            h.key_id,
+            HEADER_NEXUS_TIMESTAMP,
+            h.timestamp_ms,
+            HEADER_NEXUS_NONCE,
+            h.nonce,
+            HEADER_NEXUS_SIGNATURE,
+            h.signature
+        ));
+    }
     if !body_bytes.is_empty() {
         req.push_str(&format!(
             "Content-Type: application/json\r\nContent-Length: {}\r\n",
@@ -48,7 +103,7 @@ pub async fn daemon_api_json(
         .with_context(|| format!("Failed connecting to Nexus daemon API at {}:{}", host, port))?;
     stream.write_all(req.as_bytes()).await?;
     if !body_bytes.is_empty() {
-        stream.write_all(&body_bytes).await?;
+        stream.write_all(body_bytes).await?;
     }
     stream.flush().await?;
 
@@ -81,6 +136,13 @@ pub async fn daemon_api_json(
         })
     };
     Ok((status_code, json))
+}
+
+pub fn split_path_query(path_and_query: &str) -> (&str, &str) {
+    match path_and_query.split_once('?') {
+        Some((p, q)) => (p, q),
+        None => (path_and_query, ""),
+    }
 }
 
 fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>> {

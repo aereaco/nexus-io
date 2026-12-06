@@ -6,10 +6,14 @@ fn print_cli_help() {
     println!("  nexus <COMMAND> [OPTIONS]");
     println!();
     println!("COMMANDS:");
-    println!("  cluster init        Generate signed multi-node cluster bootstrap file");
-    println!("  node start          Start a Nexus-IO fabric node daemon (mesh RPC + /api/v1)");
+    println!("  node init           Generate per-node local secret identity + public descriptor");
+    println!("  operator init       Generate per-operator secret keypair + public descriptor");
+    println!("  signer init         Generate scoped artifact-signer secret keypair + public descriptor");
+    println!("  cluster init        Generate public-only signed cluster.json from public descriptors");
+    println!("  node start          Start a Nexus-IO fabric node daemon (mesh RPC + signed /api/v1)");
     println!("  node capabilities   Query a daemon's live signed capabilities via /api/v1");
     println!("  mesh status         Query live mesh quorum, nodes, and active cells via /api/v1");
+    println!("  keys list|revoke    List or revoke enrolled principals via /api/v1/keys");
     println!("  deploy              Deploy a Cell (wasm|container|vm) via daemon /api/v1");
     println!("  cell inspect        Inspect a live Cell across the mesh via /api/v1");
     println!("  cell terminate      Terminate a Cell and reclaim capacity via /api/v1");
@@ -52,6 +56,20 @@ fn parse_flag_value(args: &[String], short: &str, long: &str) -> Option<String> 
         i += 1;
     }
     None
+}
+
+#[cfg(not(feature = "ops-shell"))]
+fn load_cli_operator_key(
+    args: &[String],
+) -> Result<nexus_io::security::OperatorLocalIdentity, Box<dyn std::error::Error>> {
+    let path = parse_flag_value(args, "-k", "--operator-key")
+        .or_else(|| std::env::var("NEXUS_OPERATOR_KEY").ok())
+        .ok_or_else(|| {
+            "Missing --operator-key <op.key.json> (or NEXUS_OPERATOR_KEY env var) required for signed /api/v1 requests"
+        })?;
+    let raw = std::fs::read(&path)?;
+    let op: nexus_io::security::OperatorLocalIdentity = serde_json::from_slice(&raw)?;
+    Ok(op)
 }
 
 #[cfg(not(feature = "ops-shell"))]
@@ -251,9 +269,91 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
             return Ok(());
         }
+        "operator" => {
+            if args.get(2).map(|s| s.as_str()) != Some("init") {
+                eprintln!("Usage: nexus operator init --id <key-id> --role <read_only|deployer|cluster_admin> --out <op.key.json> [--pub-out <op.pub.json>] [--org <org>]");
+                std::process::exit(2);
+            }
+            let key_id = parse_flag_value(&args[3..], "", "--id").unwrap_or_else(|| {
+                eprintln!("Missing required --id <key-id>");
+                std::process::exit(2);
+            });
+            let role_raw = parse_flag_value(&args[3..], "", "--role")
+                .unwrap_or_else(|| "deployer".to_string());
+            let role = nexus_io::security::OperatorRole::parse(&role_raw)?;
+            let org = parse_flag_value(&args[3..], "", "--org")
+                .unwrap_or_else(|| "org-nexus".to_string());
+            let key_out = parse_flag_value(&args[3..], "-o", "--out").unwrap_or_else(|| {
+                eprintln!("Missing required --out <op.key.json>");
+                std::process::exit(2);
+            });
+            let pub_out = parse_flag_value(&args[3..], "", "--pub-out");
+            let (_, pub_desc) = nexus_io::security::init_operator_identity(
+                std::path::Path::new(&key_out),
+                pub_out.as_deref().map(std::path::Path::new),
+                &key_id,
+                &org,
+                role,
+            )?;
+            println!(
+                "Initialized operator '{}' (role={:?}) -> secret={} pub={}",
+                pub_desc.key_id,
+                pub_desc.role,
+                key_out,
+                pub_out.as_deref().unwrap_or("(none)")
+            );
+            return Ok(());
+        }
+        "signer" => {
+            if args.get(2).map(|s| s.as_str()) != Some("init") {
+                eprintln!("Usage: nexus signer init --id <key-id> --orgs <org1,...> --types <type1,...> --out <signer.key.json> [--pub-out <signer.pub.json>] [--org <org>]");
+                std::process::exit(2);
+            }
+            let key_id = parse_flag_value(&args[3..], "", "--id").unwrap_or_else(|| {
+                eprintln!("Missing required --id <key-id>");
+                std::process::exit(2);
+            });
+            let org = parse_flag_value(&args[3..], "", "--org")
+                .unwrap_or_else(|| "org-nexus".to_string());
+            let allowed_orgs = parse_flag_value(&args[3..], "", "--orgs")
+                .unwrap_or_else(|| org.clone())
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let allowed_artifact_types = parse_flag_value(&args[3..], "", "--types")
+                .unwrap_or_default()
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let key_out = parse_flag_value(&args[3..], "-o", "--out").unwrap_or_else(|| {
+                eprintln!("Missing required --out <signer.key.json>");
+                std::process::exit(2);
+            });
+            let pub_out = parse_flag_value(&args[3..], "", "--pub-out");
+            let scope = nexus_io::security::ArtifactSignerScope {
+                allowed_orgs,
+                allowed_artifact_types,
+            };
+            let (_, pub_desc) = nexus_io::security::init_artifact_signer_identity(
+                std::path::Path::new(&key_out),
+                pub_out.as_deref().map(std::path::Path::new),
+                &key_id,
+                &org,
+                scope,
+            )?;
+            println!(
+                "Initialized artifact signer '{}' -> secret={} pub={}",
+                pub_desc.key_id,
+                key_out,
+                pub_out.as_deref().unwrap_or("(none)")
+            );
+            return Ok(());
+        }
         "cluster" => {
             if args.get(2).map(|s| s.as_str()) != Some("init") {
-                eprintln!("Usage: nexus cluster init --out <file> --group <id> [--org <org>] --nodes <id=mesh@api,...>");
+                eprintln!("Usage: nexus cluster init --out <cluster.json> --group <id> [--org <org>] --admin-key <admin.key.json> --node-pubs <a.pub.json,...> [--operator-pubs <op.pub.json,...>] [--signer-pubs <s.pub.json,...>]");
                 std::process::exit(2);
             }
             let out = parse_flag_value(&args[3..], "-o", "--out")
@@ -262,32 +362,53 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap_or_else(|| "pool:nexus-default".to_string());
             let org = parse_flag_value(&args[3..], "", "--org")
                 .unwrap_or_else(|| "org-nexus".to_string());
-            let nodes_raw = parse_flag_value(&args[3..], "-n", "--nodes").unwrap_or_else(|| {
-                eprintln!("Missing required --nodes <id=mesh_addr@api_addr,...>");
+            let admin_key_path = parse_flag_value(&args[3..], "", "--admin-key").unwrap_or_else(|| {
+                eprintln!("Missing required --admin-key <admin.key.json>");
                 std::process::exit(2);
             });
-            let mut specs = Vec::new();
-            for item in nodes_raw.split(',') {
-                let (nid, addrs) = item.split_once('=').unwrap_or_else(|| {
-                    eprintln!("Invalid node spec '{}': expected id=mesh_addr@api_addr", item);
-                    std::process::exit(2);
-                });
-                let (mesh_addr, api_addr) = addrs.split_once('@').unwrap_or_else(|| {
-                    eprintln!("Invalid node spec '{}': expected id=mesh_addr@api_addr", item);
-                    std::process::exit(2);
-                });
-                specs.push((nid.trim().to_string(), mesh_addr.trim().to_string(), api_addr.trim().to_string()));
+            let admin: nexus_io::security::OperatorLocalIdentity =
+                serde_json::from_slice(&std::fs::read(&admin_key_path)?)?;
+            let node_pubs_raw = parse_flag_value(&args[3..], "", "--node-pubs").unwrap_or_else(|| {
+                eprintln!("Missing required --node-pubs <a.pub.json,b.pub.json,...>");
+                std::process::exit(2);
+            });
+            let mut node_pubs = Vec::new();
+            for p in node_pubs_raw.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                let desc: nexus_io::security::NodePublicDescriptor =
+                    serde_json::from_slice(&std::fs::read(p)?)?;
+                node_pubs.push(desc);
             }
-            let cfg = nexus_io::daemon::init_cluster_bootstrap(
+            let mut operator_pubs = Vec::new();
+            if let Some(op_raw) = parse_flag_value(&args[3..], "", "--operator-pubs") {
+                for p in op_raw.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                    let desc: nexus_io::security::OperatorPublicDescriptor =
+                        serde_json::from_slice(&std::fs::read(p)?)?;
+                    operator_pubs.push(desc);
+                }
+            }
+            let mut signer_pubs = Vec::new();
+            if let Some(sp_raw) = parse_flag_value(&args[3..], "", "--signer-pubs") {
+                for p in sp_raw.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                    let desc: nexus_io::security::ArtifactSignerPublicDescriptor =
+                        serde_json::from_slice(&std::fs::read(p)?)?;
+                    signer_pubs.push(desc);
+                }
+            }
+            let cfg = nexus_io::daemon::init_cluster_bootstrap_from_public(
                 std::path::Path::new(&out),
                 &group,
                 &org,
-                &specs,
+                &admin,
+                &node_pubs,
+                &operator_pubs,
+                &signer_pubs,
             )?;
             println!(
-                "Initialized signed cluster '{}' ({} nodes) -> {}",
+                "Initialized public-only signed cluster '{}' ({} nodes, {} operators, {} signers) -> {}",
                 cfg.group_id,
                 cfg.nodes.len(),
+                cfg.operators.len(),
+                cfg.artifact_signers.len(),
                 out
             );
             return Ok(());
@@ -295,6 +416,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "node" => {
             let sub = args.get(2).map(|s| s.as_str()).unwrap_or("");
             match sub {
+                "init" => {
+                    let node_id = parse_flag_value(&args[3..], "", "--id").unwrap_or_else(|| {
+                        eprintln!("Missing required --id <node-id>");
+                        std::process::exit(2);
+                    });
+                    let data_dir = parse_flag_value(&args[3..], "-d", "--data-dir")
+                        .unwrap_or_else(|| format!("./data-{}", node_id));
+                    let org = parse_flag_value(&args[3..], "", "--org")
+                        .unwrap_or_else(|| "org-nexus".to_string());
+                    let mesh_addr = parse_flag_value(&args[3..], "", "--mesh-addr").unwrap_or_else(|| {
+                        eprintln!("Missing required --mesh-addr <ip:port>");
+                        std::process::exit(2);
+                    });
+                    let api_addr = parse_flag_value(&args[3..], "", "--api-addr").unwrap_or_else(|| {
+                        eprintln!("Missing required --api-addr <ip:port>");
+                        std::process::exit(2);
+                    });
+                    let pub_out = parse_flag_value(&args[3..], "", "--pub-out");
+                    let (_, pub_desc) = nexus_io::security::init_node_identity(
+                        std::path::Path::new(&data_dir),
+                        &node_id,
+                        &org,
+                        &mesh_addr,
+                        &api_addr,
+                        pub_out.as_deref().map(std::path::Path::new),
+                    )?;
+                    println!(
+                        "Initialized node '{}' -> secret={}/identity.json pub={}",
+                        pub_desc.node_id,
+                        data_dir,
+                        pub_out.as_deref().unwrap_or("(none)")
+                    );
+                    return Ok(());
+                }
                 "start" => {
                     let node_id = parse_flag_value(&args[3..], "", "--id").unwrap_or_else(|| {
                         eprintln!("Missing required --id <node-id>");
@@ -317,6 +472,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let enable_wasm = args[3..].iter().any(|a| a == "--wasm");
                     let enable_container = args[3..].iter().any(|a| a == "--container");
                     let enable_vm = args[3..].iter().any(|a| a == "--vm");
+                    let dev_allow_unsigned_artifacts = args[3..]
+                        .iter()
+                        .any(|a| a == "--dev-allow-unsigned-artifacts");
                     let cfg = nexus_io::daemon::NodeDaemonConfig {
                         node_id,
                         cluster_file: std::path::PathBuf::from(cluster_file),
@@ -330,6 +488,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         container_slots: 4,
                         enable_vm,
                         vm_slots: 2,
+                        dev_allow_unsigned_artifacts,
+                        allowed_registries: vec!["ghcr.io".to_string()],
                     };
                     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
                     rt.block_on(nexus_io::daemon::run_node_daemon(cfg))?;
@@ -338,12 +498,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "capabilities" => {
                     let api = parse_flag_value(&args[3..], "", "--api")
                         .unwrap_or_else(|| "http://127.0.0.1:8101".to_string());
+                    let op = load_cli_operator_key(&args[3..])?;
                     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
-                    let (status, json) = rt.block_on(nexus_io::daemon::client::daemon_api_json(
+                    let (status, json) = rt.block_on(nexus_io::daemon::client::daemon_api_json_signed(
                         "GET",
                         &api,
                         "/api/v1/node/capabilities",
                         None,
+                        &op.key_id,
+                        &op.ed25519_privkey,
                     ))?;
                     println!("{}", serde_json::to_string_pretty(&json)?);
                     if status != 200 {
@@ -352,25 +515,71 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     return Ok(());
                 }
                 _ => {
-                    eprintln!("Usage: nexus node <start|capabilities> [OPTIONS]");
+                    eprintln!("Usage: nexus node <init|start|capabilities> [OPTIONS]");
                     std::process::exit(2);
                 }
             }
         }
         "mesh" => {
             if args.get(2).map(|s| s.as_str()) != Some("status") {
-                eprintln!("Usage: nexus mesh status --api <url>");
+                eprintln!("Usage: nexus mesh status --api <url> --operator-key <op.key.json>");
                 std::process::exit(2);
             }
             let api = parse_flag_value(&args[3..], "", "--api")
                 .unwrap_or_else(|| "http://127.0.0.1:8101".to_string());
+            let op = load_cli_operator_key(&args[3..])?;
             let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
-            let (status, json) = rt.block_on(nexus_io::daemon::client::daemon_api_json(
+            let (status, json) = rt.block_on(nexus_io::daemon::client::daemon_api_json_signed(
                 "GET",
                 &api,
                 "/api/v1/mesh/status",
                 None,
+                &op.key_id,
+                &op.ed25519_privkey,
             ))?;
+            println!("{}", serde_json::to_string_pretty(&json)?);
+            if status != 200 {
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+        "keys" => {
+            let sub = args.get(2).map(|s| s.as_str()).unwrap_or("");
+            let api = parse_flag_value(&args[3..], "", "--api")
+                .unwrap_or_else(|| "http://127.0.0.1:8101".to_string());
+            let op = load_cli_operator_key(&args[3..])?;
+            let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+            let (status, json) = match sub {
+                "list" => rt.block_on(nexus_io::daemon::client::daemon_api_json_signed(
+                    "GET",
+                    &api,
+                    "/api/v1/keys",
+                    None,
+                    &op.key_id,
+                    &op.ed25519_privkey,
+                ))?,
+                "revoke" => {
+                    let key_id = parse_flag_value(&args[3..], "", "--key-id").unwrap_or_else(|| {
+                        eprintln!("Missing required --key-id <id>");
+                        std::process::exit(2);
+                    });
+                    let reason = parse_flag_value(&args[3..], "", "--reason")
+                        .unwrap_or_else(|| "operator-revoked".to_string());
+                    let body = serde_json::json!({ "key_id": key_id, "reason": reason });
+                    rt.block_on(nexus_io::daemon::client::daemon_api_json_signed(
+                        "POST",
+                        &api,
+                        "/api/v1/keys/revoke",
+                        Some(&body),
+                        &op.key_id,
+                        &op.ed25519_privkey,
+                    ))?
+                }
+                _ => {
+                    eprintln!("Usage: nexus keys <list|revoke> --api <url> --operator-key <op.key.json>");
+                    std::process::exit(2);
+                }
+            };
             println!("{}", serde_json::to_string_pretty(&json)?);
             if status != 200 {
                 std::process::exit(1);
@@ -381,6 +590,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
             let api = parse_flag_value(&args[2..], "", "--api")
                 .unwrap_or_else(|| "http://127.0.0.1:8101".to_string());
+            let op = load_cli_operator_key(&args[2..])?;
             let cell_id = parse_flag_value(&args[2..], "", "--cell-id").unwrap_or_else(|| {
                 eprintln!("Missing required --cell-id <id>");
                 std::process::exit(2);
@@ -419,11 +629,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "args": cell_args
             });
             let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
-            let (status, json) = rt.block_on(nexus_io::daemon::client::daemon_api_json(
+            let (status, json) = rt.block_on(nexus_io::daemon::client::daemon_api_json_signed(
                 "POST",
                 &api,
                 "/api/v1/cells/deploy",
                 Some(&payload),
+                &op.key_id,
+                &op.ed25519_privkey,
             ))?;
             println!("{}", serde_json::to_string_pretty(&json)?);
             if status != 200 {
@@ -435,6 +647,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let sub = args.get(2).map(|s| s.as_str()).unwrap_or("");
             let api = parse_flag_value(&args[3..], "", "--api")
                 .unwrap_or_else(|| "http://127.0.0.1:8101".to_string());
+            let op = load_cli_operator_key(&args[3..])?;
             let cell_id = parse_flag_value(&args[3..], "", "--cell-id").unwrap_or_else(|| {
                 eprintln!("Missing required --cell-id <id>");
                 std::process::exit(2);
@@ -446,13 +659,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "inspect" => "GET",
                 "terminate" => "DELETE",
                 _ => {
-                    eprintln!("Usage: nexus cell <inspect|terminate> --api <url> --cell-id <id> [--replica-id r0]");
+                    eprintln!("Usage: nexus cell <inspect|terminate> --api <url> --operator-key <op.key.json> --cell-id <id> [--replica-id r0]");
                     std::process::exit(2);
                 }
             };
             let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
-            let (status, json) = rt.block_on(nexus_io::daemon::client::daemon_api_json(
-                method, &api, &path, None,
+            let (status, json) = rt.block_on(nexus_io::daemon::client::daemon_api_json_signed(
+                method,
+                &api,
+                &path,
+                None,
+                &op.key_id,
+                &op.ed25519_privkey,
             ))?;
             println!("{}", serde_json::to_string_pretty(&json)?);
             if status != 200 {

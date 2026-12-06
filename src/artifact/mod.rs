@@ -441,6 +441,16 @@ impl ArtifactSignatureEnvelope {
     }
 }
 
+/// Scoped artifact provenance signer bound to explicit `(allowed_orgs, allowed_artifact_types)`
+/// and revocation status (Workstream A).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopedArtifactSigner {
+    pub pubkey_b64: String,
+    pub scope: crate::security::ArtifactSignerScope,
+    #[serde(default)]
+    pub revoked: bool,
+}
+
 /// Registry and provenance trust policy enforced by `ArtifactManager`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArtifactTrustPolicy {
@@ -449,10 +459,14 @@ pub struct ArtifactTrustPolicy {
     /// Development-only override permitting arbitrary HTTPS/loopback registries. Defaults to `false`.
     pub allow_any_registry_dev: bool,
     /// When `true`, every ingested/published artifact must carry a valid `ArtifactSignatureEnvelope`
-    /// signed by a key in `trusted_signer_pubkeys`.
+    /// signed by a trusted (and in-scope, non-revoked) signer key.
     pub require_signature: bool,
-    /// Trusted IAM signer keys (`key_id -> Ed25519 pubkey hex`).
+    /// Trusted IAM signer keys (`key_id -> Ed25519 pubkey`).
     pub trusted_signer_pubkeys: BTreeMap<String, String>,
+    /// Workstream A scoped & revocable artifact signers (`key_id -> ScopedArtifactSigner`).
+    /// When non-empty, every provenance verification enforces revocation AND `(org_id, artifact_type)` scope!
+    #[serde(default)]
+    pub scoped_signers: BTreeMap<String, ScopedArtifactSigner>,
     pub max_manifest_bytes: u64,
     pub max_blob_bytes: u64,
 }
@@ -464,6 +478,7 @@ impl Default for ArtifactTrustPolicy {
             allow_any_registry_dev: false,
             require_signature: false,
             trusted_signer_pubkeys: BTreeMap::new(),
+            scoped_signers: BTreeMap::new(),
             max_manifest_bytes: DEFAULT_MAX_MANIFEST_BYTES,
             max_blob_bytes: DEFAULT_MAX_BLOB_BYTES,
         }
@@ -495,8 +510,44 @@ impl ArtifactTrustPolicy {
         manifest_digest: &DualDigest,
         provenance: Option<&ArtifactSignatureEnvelope>,
     ) -> Result<()> {
+        self.verify_provenance_scoped(manifest_digest, None, provenance)
+    }
+
+    pub fn verify_provenance_scoped(
+        &self,
+        manifest_digest: &DualDigest,
+        artifact_type: Option<&str>,
+        provenance: Option<&ArtifactSignatureEnvelope>,
+    ) -> Result<()> {
         match provenance {
-            Some(env) => env.verify_against(manifest_digest, &self.trusted_signer_pubkeys),
+            Some(env) => {
+                if !self.scoped_signers.is_empty() {
+                    let signer = self.scoped_signers.get(&env.key_id).ok_or_else(|| {
+                        anyhow!(
+                            "Artifact signer key_id '{}' is not enrolled in scoped signer policy",
+                            env.key_id
+                        )
+                    })?;
+                    if signer.revoked {
+                        anyhow::bail!(
+                            "Artifact signer key_id '{}' is REVOKED and cannot verify artifacts",
+                            env.key_id
+                        );
+                    }
+                    if !signer.scope.allows(&env.org_id, artifact_type) {
+                        anyhow::bail!(
+                            "Artifact signer '{}' is NOT authorized for org '{}' and artifact_type '{:?}'",
+                            env.key_id,
+                            env.org_id,
+                            artifact_type
+                        );
+                    }
+                    let mut single = BTreeMap::new();
+                    single.insert(env.key_id.clone(), signer.pubkey_b64.clone());
+                    return env.verify_against(manifest_digest, &single);
+                }
+                env.verify_against(manifest_digest, &self.trusted_signer_pubkeys)
+            }
             None if self.require_signature => {
                 anyhow::bail!(
                     "Artifact '{}' rejected: ArtifactTrustPolicy requires a verified IAM signature",
@@ -610,6 +661,13 @@ impl ArtifactManager {
 
     pub fn policy(&self) -> &ArtifactTrustPolicy {
         &self.policy
+    }
+
+    pub fn with_policy(&self, policy: ArtifactTrustPolicy) -> Self {
+        Self {
+            cas: self.cas.clone(),
+            policy,
+        }
     }
 
     /// Stream-ingest a blob from any `AsyncRead`, computing BOTH SHA-256 and BLAKE3 in a single
@@ -845,8 +903,11 @@ impl ArtifactManager {
         } else {
             None
         };
-        self.policy
-            .verify_provenance(&manifest_rep.digest, provenance.as_ref())?;
+        self.policy.verify_provenance_scoped(
+            &manifest_rep.digest,
+            artifact_type.as_deref(),
+            provenance.as_ref(),
+        )?;
 
         // 5. Persist durable ArtifactRecord & update catalog.
         let kind = ArtifactKind::classify(&manifest);
@@ -903,14 +964,17 @@ impl ArtifactManager {
             )
             .await?;
 
-        self.policy
-            .verify_provenance(&manifest_rep.digest, provenance.as_ref())?;
-
         let manifest_raw = self
             .get_verified_blob_bytes(&manifest_rep.digest.cas_digest())
             .await?;
         let manifest: OciImageManifest = serde_json::from_slice(&manifest_raw)
             .context("Failed parsing OCI image manifest JSON")?;
+
+        self.policy.verify_provenance_scoped(
+            &manifest_rep.digest,
+            manifest.artifact_type.as_deref(),
+            provenance.as_ref(),
+        )?;
 
         // Ingest config blob.
         let cfg_expected = ArtifactDigest::parse(&manifest.config.digest)?;

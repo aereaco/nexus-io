@@ -15,34 +15,41 @@ cleanup() {
 trap cleanup EXIT
 
 echo "=== 1. Preparing real WASM, OCI busybox tar, and QEMU qcow2 artifacts ==="
-# Minimal valid WASM binary exporting run() -> 42
 printf '\x00\x61\x73\x6d\x01\x00\x00\x00\x01\x05\x01\x60\x00\x01\x7f\x03\x02\x01\x00\x07\x07\x01\x03\x72\x75\x6e\x00\x00\x0a\x06\x01\x04\x00\x41\x2a\x0b' > "$DEMO_DIR/demo.wasm"
 
-# Real static busybox OCI tar layer
 mkdir -p "$DEMO_DIR/bb-src/bin" "$DEMO_DIR/bb-src/proc" "$DEMO_DIR/bb-src/dev"
 cp /bin/busybox "$DEMO_DIR/bb-src/bin/busybox"
 ln -sf busybox "$DEMO_DIR/bb-src/bin/sh"
 ln -sf busybox "$DEMO_DIR/bb-src/bin/sleep"
 tar -cf "$DEMO_DIR/busybox.tar" -C "$DEMO_DIR/bb-src" .
 
-# Real 16M qcow2 disk image
 qemu-img create -q -f qcow2 "$DEMO_DIR/disk.qcow2" 16M
 
-echo "=== 2. Initializing signed 4-node cluster bootstrap ==="
+echo "=== 2. Initializing separated per-node & operator identities + public-only cluster.json ==="
+"$NEXUS_BIN" operator init --id op-admin --role cluster_admin --org org-aerea --out "$DEMO_DIR/admin.key.json" --pub-out "$DEMO_DIR/admin.pub.json"
+"$NEXUS_BIN" node init --id node-1 --org org-aerea --data-dir "$DEMO_DIR/d1" --mesh-addr 127.0.0.1:7101 --api-addr 127.0.0.1:8101 --pub-out "$DEMO_DIR/n1.pub.json"
+"$NEXUS_BIN" node init --id node-2 --org org-aerea --data-dir "$DEMO_DIR/d2" --mesh-addr 127.0.0.1:7102 --api-addr 127.0.0.1:8102 --pub-out "$DEMO_DIR/n2.pub.json"
+"$NEXUS_BIN" node init --id node-3 --org org-aerea --data-dir "$DEMO_DIR/d3" --mesh-addr 127.0.0.1:7103 --api-addr 127.0.0.1:8103 --pub-out "$DEMO_DIR/n3.pub.json"
+"$NEXUS_BIN" node init --id node-4 --org org-aerea --data-dir "$DEMO_DIR/d4" --mesh-addr 127.0.0.1:7104 --api-addr 127.0.0.1:8104 --pub-out "$DEMO_DIR/n4.pub.json"
+
 "$NEXUS_BIN" cluster init \
   --out "$DEMO_DIR/cluster.json" \
   --group "pool:live-4proc" \
   --org "org-aerea" \
-  --nodes "node-1=127.0.0.1:7101@127.0.0.1:8101,node-2=127.0.0.1:7102@127.0.0.1:8102,node-3=127.0.0.1:7103@127.0.0.1:8103,node-4=127.0.0.1:7104@127.0.0.1:8104"
+  --admin-key "$DEMO_DIR/admin.key.json" \
+  --node-pubs "$DEMO_DIR/n1.pub.json,$DEMO_DIR/n2.pub.json,$DEMO_DIR/n3.pub.json,$DEMO_DIR/n4.pub.json" \
+  --operator-pubs "$DEMO_DIR/admin.pub.json"
+
+export NEXUS_OPERATOR_KEY="$DEMO_DIR/admin.key.json"
 
 echo "=== 3. Starting 4 independent OS Nexus daemon processes ==="
-"$NEXUS_BIN" node start --id node-1 --cluster "$DEMO_DIR/cluster.json" --data-dir "$DEMO_DIR/d1" --cpu 32 --ram-mb 65536 > "$DEMO_DIR/n1.log" 2>&1 &
+"$NEXUS_BIN" node start --id node-1 --cluster "$DEMO_DIR/cluster.json" --data-dir "$DEMO_DIR/d1" --cpu 32 --ram-mb 65536 --dev-allow-unsigned-artifacts > "$DEMO_DIR/n1.log" 2>&1 &
 PIDS+=($!)
-"$NEXUS_BIN" node start --id node-2 --cluster "$DEMO_DIR/cluster.json" --data-dir "$DEMO_DIR/d2" --cpu 8 --ram-mb 16384 --wasm > "$DEMO_DIR/n2.log" 2>&1 &
+"$NEXUS_BIN" node start --id node-2 --cluster "$DEMO_DIR/cluster.json" --data-dir "$DEMO_DIR/d2" --cpu 8 --ram-mb 16384 --wasm --dev-allow-unsigned-artifacts > "$DEMO_DIR/n2.log" 2>&1 &
 PIDS+=($!)
-"$NEXUS_BIN" node start --id node-3 --cluster "$DEMO_DIR/cluster.json" --data-dir "$DEMO_DIR/d3" --cpu 8 --ram-mb 16384 --container > "$DEMO_DIR/n3.log" 2>&1 &
+"$NEXUS_BIN" node start --id node-3 --cluster "$DEMO_DIR/cluster.json" --data-dir "$DEMO_DIR/d3" --cpu 8 --ram-mb 16384 --container --dev-allow-unsigned-artifacts > "$DEMO_DIR/n3.log" 2>&1 &
 PIDS+=($!)
-"$NEXUS_BIN" node start --id node-4 --cluster "$DEMO_DIR/cluster.json" --data-dir "$DEMO_DIR/d4" --cpu 16 --ram-mb 32768 --vm > "$DEMO_DIR/n4.log" 2>&1 &
+"$NEXUS_BIN" node start --id node-4 --cluster "$DEMO_DIR/cluster.json" --data-dir "$DEMO_DIR/d4" --cpu 16 --ram-mb 32768 --vm --dev-allow-unsigned-artifacts > "$DEMO_DIR/n4.log" 2>&1 &
 PIDS+=($!)
 
 for port in 8101 8102 8103 8104; do
@@ -57,7 +64,7 @@ done
 echo "--- Daemon startup logs ---"
 cat "$DEMO_DIR/n1.log" "$DEMO_DIR/n2.log" "$DEMO_DIR/n3.log" "$DEMO_DIR/n4.log" | grep "READY" || true
 
-echo "=== 4. Querying live mesh status via thin CLI (node-1 /api/v1/mesh/status) ==="
+echo "=== 4. Querying live mesh status via signed thin CLI (node-1 /api/v1/mesh/status) ==="
 "$NEXUS_BIN" mesh status --api http://127.0.0.1:8101 | grep -E '"node_count"|"term"|"runtime_name"|"backend"' | head -n 20
 
 echo "=== 5. Deploying WASM Cell -> routes to node-2 (Wasmtime 51) ==="
@@ -79,4 +86,4 @@ echo "=== 9. Terminating all 3 live Cells & reclaiming capacity via HostExecutio
 "$NEXUS_BIN" cell terminate --api http://127.0.0.1:8101 --cell-id demo-crun
 "$NEXUS_BIN" cell terminate --api http://127.0.0.1:8101 --cell-id demo-kvm
 
-echo "=== ALL 4 INDEPENDENT OS PROCESSES VERIFIED END-TO-END ==="
+echo "=== ALL 4 INDEPENDENT OS PROCESSES VERIFIED END-TO-END (SIGNED WORKSTREAM A) ==="
