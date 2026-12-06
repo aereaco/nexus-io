@@ -26,6 +26,8 @@ core = [
     "db-auth",
     "db-cbor",
     "dep:sha2",
+    "dep:rustls",
+    "dep:tokio-rustls",
 ]
 
 # Full headless platform: every domain bundle enabled (compose with `gui-all` for native WebView).

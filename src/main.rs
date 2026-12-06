@@ -475,22 +475,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let dev_allow_unsigned_artifacts = args[3..]
                         .iter()
                         .any(|a| a == "--dev-allow-unsigned-artifacts");
-                    let cfg = nexus_io::daemon::NodeDaemonConfig {
+                    let tls_cert_pem = parse_flag_value(&args[3..], "", "--tls-cert")
+                        .map(|p| std::fs::read(&p))
+                        .transpose()?;
+                    let tls_key_pem = parse_flag_value(&args[3..], "", "--tls-key")
+                        .map(|p| std::fs::read(&p))
+                        .transpose()?;
+                    let tls_ca_pem = parse_flag_value(&args[3..], "", "--tls-ca")
+                        .map(|p| std::fs::read(&p))
+                        .transpose()?;
+                    let mut cfg = nexus_io::daemon::NodeDaemonConfig::minimal(
                         node_id,
-                        cluster_file: std::path::PathBuf::from(cluster_file),
-                        data_dir: std::path::PathBuf::from(data_dir),
-                        region,
-                        cpu_cores,
-                        ram_mb,
-                        enable_wasm,
-                        wasm_slots: 4,
-                        enable_container,
-                        container_slots: 4,
-                        enable_vm,
-                        vm_slots: 2,
-                        dev_allow_unsigned_artifacts,
-                        allowed_registries: vec!["ghcr.io".to_string()],
-                    };
+                        std::path::PathBuf::from(cluster_file),
+                        std::path::PathBuf::from(data_dir),
+                    );
+                    cfg.region = region;
+                    cfg.cpu_cores = cpu_cores;
+                    cfg.ram_mb = ram_mb;
+                    cfg.enable_wasm = enable_wasm;
+                    cfg.wasm_slots = 4;
+                    cfg.enable_container = enable_container;
+                    cfg.container_slots = 4;
+                    cfg.enable_vm = enable_vm;
+                    cfg.vm_slots = 2;
+                    cfg.dev_allow_unsigned_artifacts = dev_allow_unsigned_artifacts;
+                    cfg.tls_cert_pem = tls_cert_pem;
+                    cfg.tls_key_pem = tls_key_pem;
+                    cfg.tls_ca_pem = tls_ca_pem;
                     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
                     rt.block_on(nexus_io::daemon::run_node_daemon(cfg))?;
                     return Ok(());

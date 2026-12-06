@@ -552,6 +552,33 @@ pub async fn dispatch_wire_request_full(
     req: WireRequest,
     authenticated_peer_node_id: Option<&str>,
 ) -> WireResponse {
+    dispatch_wire_request_with_security(
+        voter,
+        guard,
+        authority,
+        execution,
+        cas,
+        None,
+        req,
+        authenticated_peer_node_id,
+    )
+    .await
+}
+
+/// Full fabric wire dispatcher enforcing the committed replicated `DurableSecurityStore` on
+/// `CapacityRpc` and `WorkloadRpc` (rejecting revoked nodes immediately and supporting rotated
+/// node identities!).
+#[allow(clippy::too_many_arguments)]
+pub async fn dispatch_wire_request_with_security(
+    voter: &VoterNode,
+    guard: &FencedResourceGuard,
+    authority: Option<&NodeCapacityAuthority>,
+    execution: Option<&ExecutionManager>,
+    cas: Option<&CasStore>,
+    security: Option<&crate::security::DurableSecurityStore>,
+    req: WireRequest,
+    authenticated_peer_node_id: Option<&str>,
+) -> WireResponse {
     // When the transport authenticated a remote peer identity (e.g., Iroh QUIC EndpointId -> node_id),
     // verify that peer is an authorized member of the target group/epoch before dispatching Consensus RPCs!
     if let (Some(peer_nid), WireRequest::Consensus(ref crec)) = (authenticated_peer_node_id, &req) {
@@ -785,6 +812,7 @@ pub async fn dispatch_wire_request_full(
             dispatch_capacity_request_authenticated(
                 voter,
                 authority,
+                security,
                 signed_req,
                 authenticated_peer_node_id,
             )
@@ -796,6 +824,7 @@ pub async fn dispatch_wire_request_full(
                 guard,
                 execution,
                 cas,
+                security,
                 signed_req,
                 authenticated_peer_node_id,
             )
@@ -804,11 +833,13 @@ pub async fn dispatch_wire_request_full(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_workload_request_authenticated(
     voter: &VoterNode,
     guard: &FencedResourceGuard,
     execution: Option<&ExecutionManager>,
     cas: Option<&CasStore>,
+    security: Option<&crate::security::DurableSecurityStore>,
     signed_req: SignedWorkloadRequest,
     authenticated_peer_node_id: Option<&str>,
 ) -> WireResponse {
@@ -827,34 +858,63 @@ async fn dispatch_workload_request_authenticated(
             };
         }
     }
-    let epoch_cfg = match voter
-        .active_epoch_config(&signed_req.group_id, signed_req.membership_epoch)
-        .await
-    {
-        Ok(cfg) => cfg,
-        Err(e) => {
-            if let Some(reason) = e.downcast_ref::<VoterRejectReason>() {
-                return WireResponse::Rejected {
-                    reason: reason.clone(),
+    if let Some(sec) = security {
+        let payload = match SignedWorkloadRequest::canonical_payload(
+            &signed_req.group_id,
+            signed_req.membership_epoch,
+            &signed_req.coordinator_node_id,
+            &signed_req.operation_id,
+            &signed_req.rpc,
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                return WireResponse::Err {
+                    message: e.to_string(),
                 };
             }
+        };
+        if let Err(err) = sec
+            .verify_committed_node_rpc_signer(
+                &signed_req.coordinator_node_id,
+                &payload,
+                &signed_req.signature_b64,
+            )
+            .await
+        {
+            return WireResponse::Err {
+                message: format!("Workload RPC rejected by committed security registry: {}", err),
+            };
+        }
+    } else {
+        let epoch_cfg = match voter
+            .active_epoch_config(&signed_req.group_id, signed_req.membership_epoch)
+            .await
+        {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                if let Some(reason) = e.downcast_ref::<VoterRejectReason>() {
+                    return WireResponse::Rejected {
+                        reason: reason.clone(),
+                    };
+                }
+                return WireResponse::Err {
+                    message: e.to_string(),
+                };
+            }
+        };
+        let Some(member) = epoch_cfg.members.get(&signed_req.coordinator_node_id) else {
+            return WireResponse::Err {
+                message: format!(
+                    "Coordinator '{}' is not an authorized member of group '{}' at active epoch {}",
+                    signed_req.coordinator_node_id, signed_req.group_id, signed_req.membership_epoch
+                ),
+            };
+        };
+        if let Err(e) = signed_req.verify(&member.ed25519_pubkey) {
             return WireResponse::Err {
                 message: e.to_string(),
             };
         }
-    };
-    let Some(member) = epoch_cfg.members.get(&signed_req.coordinator_node_id) else {
-        return WireResponse::Err {
-            message: format!(
-                "Coordinator '{}' is not an authorized member of group '{}' at active epoch {}",
-                signed_req.coordinator_node_id, signed_req.group_id, signed_req.membership_epoch
-            ),
-        };
-    };
-    if let Err(e) = signed_req.verify(&member.ed25519_pubkey) {
-        return WireResponse::Err {
-            message: e.to_string(),
-        };
     }
 
     match signed_req.rpc {
@@ -983,6 +1043,7 @@ async fn dispatch_workload_request_authenticated(
 async fn dispatch_capacity_request_authenticated(
     voter: &VoterNode,
     authority: Option<&NodeCapacityAuthority>,
+    security: Option<&crate::security::DurableSecurityStore>,
     signed_req: SignedCapacityRequest,
     authenticated_peer_node_id: Option<&str>,
 ) -> WireResponse {
@@ -1021,18 +1082,47 @@ async fn dispatch_capacity_request_authenticated(
             };
         }
     };
-    let Some(member) = epoch_cfg.members.get(&signed_req.coordinator_node_id) else {
-        return WireResponse::Err {
-            message: format!(
-                "Coordinator '{}' is not an authorized member of group '{}' at active epoch {}",
-                signed_req.coordinator_node_id, signed_req.group_id, signed_req.membership_epoch
-            ),
+    if let Some(sec) = security {
+        let payload = match SignedCapacityRequest::canonical_payload(
+            &signed_req.group_id,
+            signed_req.membership_epoch,
+            &signed_req.coordinator_node_id,
+            &signed_req.operation_id,
+            &signed_req.rpc,
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                return WireResponse::Err {
+                    message: e.to_string(),
+                };
+            }
         };
-    };
-    if let Err(e) = signed_req.verify(&member.ed25519_pubkey) {
-        return WireResponse::Err {
-            message: e.to_string(),
+        if let Err(err) = sec
+            .verify_committed_node_rpc_signer(
+                &signed_req.coordinator_node_id,
+                &payload,
+                &signed_req.signature_b64,
+            )
+            .await
+        {
+            return WireResponse::Err {
+                message: format!("Capacity RPC rejected by committed security registry: {}", err),
+            };
+        }
+    } else {
+        let Some(member) = epoch_cfg.members.get(&signed_req.coordinator_node_id) else {
+            return WireResponse::Err {
+                message: format!(
+                    "Coordinator '{}' is not an authorized member of group '{}' at active epoch {}",
+                    signed_req.coordinator_node_id, signed_req.group_id, signed_req.membership_epoch
+                ),
+            };
         };
+        if let Err(e) = signed_req.verify(&member.ed25519_pubkey) {
+            return WireResponse::Err {
+                message: e.to_string(),
+            };
+        }
     }
 
     let payload_digest = match signed_req.payload_digest() {
@@ -1209,6 +1299,25 @@ pub async fn serve_framed_fabric_node_listener(
     cas: Option<Arc<CasStore>>,
     limits: ServerTransportLimits,
 ) {
+    serve_framed_fabric_node_listener_with_security(
+        listener, voter, guard, authority, execution, cas, None, limits,
+    )
+    .await;
+}
+
+/// Serve all 5 bounded fabric RPC boundaries with committed `DurableSecurityStore` enforcement
+/// (rejecting revoked nodes on `TryHold`, `BindLease`, `Launch`, etc.).
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_framed_fabric_node_listener_with_security(
+    listener: TcpListener,
+    voter: Arc<VoterNode>,
+    guard: Arc<FencedResourceGuard>,
+    authority: Option<Arc<NodeCapacityAuthority>>,
+    execution: Option<Arc<ExecutionManager>>,
+    cas: Option<Arc<CasStore>>,
+    security: Option<Arc<crate::security::DurableSecurityStore>>,
+    limits: ServerTransportLimits,
+) {
     let conn_sem = Arc::new(Semaphore::new(limits.max_concurrent_connections.max(1)));
     let max_frame_bytes = limits.max_frame_bytes.min(MAX_RPC_FRAME_BYTES);
     loop {
@@ -1225,6 +1334,7 @@ pub async fn serve_framed_fabric_node_listener(
         let a = authority.clone();
         let e_mgr = execution.clone();
         let c_store = cas.clone();
+        let sec_store = security.clone();
         let read_timeout = limits.read_timeout;
         let write_timeout = limits.write_timeout;
         tokio::spawn(async move {
@@ -1236,12 +1346,13 @@ pub async fn serve_framed_fabric_node_listener(
             .await;
             match read_res {
                 Ok(Ok(env)) => {
-                    let body = dispatch_wire_request_full(
+                    let body = dispatch_wire_request_with_security(
                         &v,
                         &g,
                         a.as_deref(),
                         e_mgr.as_deref(),
                         c_store.as_deref(),
+                        sec_store.as_deref(),
                         env.body,
                         None,
                     )

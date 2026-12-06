@@ -86,11 +86,13 @@ struct BlobNode {
     node_id: String,
 }
 
+#[cfg(feature = "storage-p2p")]
 static BLOB_NODE: Lazy<Arc<RwLock<Option<Arc<BlobNode>>>>> =
     Lazy::new(|| Arc::new(RwLock::new(None)));
 
 /// Initialize or get the global blob store in `data_dir`, optionally mounting the Nexus consensus
 /// protocol (`CONSENSUS_ALPN`) onto the SAME shared `iroh::protocol::Router` and `iroh::Endpoint`.
+#[cfg(feature = "storage-p2p")]
 async fn init_blob_node_with_consensus(
     data_dir: &std::path::Path,
     #[cfg(feature = "storage-p2p")] consensus_proto: Option<
@@ -166,6 +168,7 @@ async fn init_blob_node_with_consensus(
 }
 
 /// Initialize or get the global blob store in `data_dir`.
+#[cfg(feature = "storage-p2p")]
 async fn init_blob_node(data_dir: &std::path::Path) -> Result<Arc<BlobNode>> {
     #[cfg(feature = "storage-p2p")]
     {
@@ -262,8 +265,20 @@ impl BlobBridge {
         Ok(bridge)
     }
 
-    /// Initialize `BlobBridge` inside an explicit writable `data_dir` (required on Android/iOS sandboxes).
+    /// Initialize `BlobBridge` inside an explicit writable `data_dir` (isolated per node/data_dir!).
     pub async fn new_in(db: Arc<Database>, data_dir: impl AsRef<std::path::Path>) -> Result<Self> {
+        #[cfg(not(feature = "storage-p2p"))]
+        let node = {
+            let blob_path = data_dir.as_ref().join("nexus-blobs");
+            tokio::fs::create_dir_all(&blob_path).await?;
+            let path_str = blob_path.to_string_lossy().to_string();
+            let node_id = format!("local-{}", blake3::hash(path_str.as_bytes()).to_hex());
+            Arc::new(BlobNode {
+                local_dir: blob_path,
+                node_id,
+            })
+        };
+        #[cfg(feature = "storage-p2p")]
         let node = init_blob_node(data_dir.as_ref()).await?;
 
         // Ensure storage metadata tables exist in `pinned` `nexus::system` and register this node in `sys::node`.

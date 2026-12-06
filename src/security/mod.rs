@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as Sha2Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -175,6 +176,12 @@ pub struct KeyRegistryEntry {
     pub operator_role: Option<OperatorRole>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact_scope: Option<ArtifactSignerScope>,
+    /// For `PrincipalKind::Node`: bound OpenRaft numeric node ID (enables replicated transport key rotation).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raft_node_id: Option<u64>,
+    /// For `PrincipalKind::Node`: bound Iroh/QUIC EndpointId string (enables replicated mutual-identity rotation).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iroh_endpoint_id: Option<String>,
     pub status: KeyLifecycleStatus,
     pub created_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -201,12 +208,24 @@ impl KeyRegistryEntry {
             pubkey_fingerprint: fp,
             operator_role: None,
             artifact_scope: None,
+            raft_node_id: None,
+            iroh_endpoint_id: None,
             status: KeyLifecycleStatus::Active,
             created_at_ms: now_ms(),
             revoked_at_index: None,
             revoked_reason: None,
             rotation_audit: vec![],
         }
+    }
+
+    pub fn with_node_transport(
+        mut self,
+        raft_node_id: Option<u64>,
+        iroh_endpoint_id: Option<String>,
+    ) -> Self {
+        self.raft_node_id = raft_node_id;
+        self.iroh_endpoint_id = iroh_endpoint_id;
+        self
     }
 
     pub fn new_operator(
@@ -225,6 +244,8 @@ impl KeyRegistryEntry {
             pubkey_fingerprint: fp,
             operator_role: Some(role),
             artifact_scope: None,
+            raft_node_id: None,
+            iroh_endpoint_id: None,
             status: KeyLifecycleStatus::Active,
             created_at_ms: now_ms(),
             revoked_at_index: None,
@@ -249,6 +270,8 @@ impl KeyRegistryEntry {
             pubkey_fingerprint: fp,
             operator_role: None,
             artifact_scope: Some(scope),
+            raft_node_id: None,
+            iroh_endpoint_id: None,
             status: KeyLifecycleStatus::Active,
             created_at_ms: now_ms(),
             revoked_at_index: None,
@@ -334,7 +357,10 @@ pub struct ArtifactSignerPublicDescriptor {
     pub ed25519_pubkey: String,
 }
 
-/// Write a secret JSON file with restrictive `0600` permissions on Unix.
+/// Write a secret JSON file with restrictive owner-only permissions:
+/// - Unix: mode `0600`
+/// - Windows: strips inherited ACLs (`/inheritance:r`) and grants Full Control EXCLUSIVELY
+///   to the current user's SID via `icacls` (zero `Users` / `Everyone` / `Authenticated Users` ACEs).
 pub fn write_secret_json_file<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -356,10 +382,100 @@ pub fn write_secret_json_file<T: Serialize>(path: &Path, value: &T) -> Result<()
         f.write_all(&bytes)?;
         f.sync_all()?;
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
         std::fs::write(path, &bytes)
             .with_context(|| format!("Failed writing secret file '{}'", path.display()))?;
+        enforce_windows_owner_only_acl(path)?;
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        std::fs::write(path, &bytes)
+            .with_context(|| format!("Failed writing secret file '{}'", path.display()))?;
+    }
+    Ok(())
+}
+
+/// Resolve the current Windows user's SID (`S-1-5-...`) for owner-only ACL enforcement.
+#[cfg(windows)]
+pub fn current_windows_user_sid() -> Result<String> {
+    let out = std::process::Command::new("whoami")
+        .args(["/user", "/fo", "csv", "/nh"])
+        .output()
+        .context("Failed executing `whoami /user` to resolve current Windows SID")?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "`whoami /user` failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let line = String::from_utf8_lossy(&out.stdout);
+    // Format: `"DOMAIN\User","S-1-5-21-..."`
+    let sid = line
+        .trim()
+        .rsplit(',')
+        .next()
+        .map(|s| s.trim().trim_matches('"').to_string())
+        .filter(|s| s.starts_with("S-1-"))
+        .ok_or_else(|| anyhow!("Could not parse Windows user SID from `whoami`: '{}'", line))?;
+    Ok(sid)
+}
+
+/// Apply owner-only restrictive NTFS ACL on Windows: disable inheritance and remove all
+/// inherited/group ACEs, granting Full Control ONLY to the current user SID.
+#[cfg(windows)]
+pub fn enforce_windows_owner_only_acl(path: &Path) -> Result<()> {
+    let sid = current_windows_user_sid()?;
+    let grant_arg = format!("*{}:(F)", sid);
+    let out = std::process::Command::new("icacls")
+        .arg(path)
+        .args(["/inheritance:r", "/grant:r", &grant_arg])
+        .output()
+        .with_context(|| format!("Failed running `icacls` on '{}'", path.display()))?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "`icacls` failed on '{}': stdout={} stderr={}",
+            path.display(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    Ok(())
+}
+
+/// Verify empirically that a secret file on Windows has NO `Everyone`, `BUILTIN\Users`, or
+/// `NT AUTHORITY\Authenticated Users` ACEs and contains an explicit ACE for the current user.
+#[cfg(windows)]
+pub fn verify_windows_owner_only_acl(path: &Path) -> Result<()> {
+    let out = std::process::Command::new("icacls")
+        .arg(path)
+        .output()
+        .with_context(|| format!("Failed running `icacls` inspection on '{}'", path.display()))?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "`icacls` inspection failed on '{}': {}",
+            path.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let lower = text.to_ascii_lowercase();
+    for forbidden in ["everyone:", "builtin\\users:", "authenticated users:", "(i)"] {
+        if lower.contains(forbidden) {
+            anyhow::bail!(
+                "Secret file '{}' has overly permissive/inherited Windows ACL ('{}'):\n{}",
+                path.display(),
+                forbidden,
+                text
+            );
+        }
+    }
+    if !text.contains(":(F)") {
+        anyhow::bail!(
+            "Secret file '{}' missing explicit owner Full Control ACE:\n{}",
+            path.display(),
+            text
+        );
     }
     Ok(())
 }
@@ -728,11 +844,50 @@ pub fn open_security_redb(path: &Path) -> Result<Arc<RedbDatabase>> {
     Ok(Arc::new(db))
 }
 
+/// Atomically replace `SYS_KEY_REGISTRY` and update `last_committed_index` inside the caller's
+/// `redb::WriteTransaction` (invoked exclusively by `RedbRaftStateMachine::apply` and
+/// `install_snapshot` so replicated security state commits in the EXACT SAME transaction as
+/// `last_applied` and `app_state`!).
+pub fn sync_replicated_key_registry_in_txn(
+    wt: &redb::WriteTransaction,
+    registry: &BTreeMap<String, KeyRegistryEntry>,
+    last_applied_index: u64,
+) -> Result<()> {
+    {
+        let mut kt = wt.open_table(SYS_KEY_REGISTRY)?;
+        let existing_keys: Vec<String> = kt
+            .iter()?
+            .filter_map(|item| item.ok().map(|(k, _)| k.value().to_string()))
+            .collect();
+        for ek in existing_keys {
+            if !registry.contains_key(&ek) {
+                let _ = kt.remove(ek.as_str())?;
+            }
+        }
+        for (kid, entry) in registry {
+            let bytes = serde_json::to_vec(entry)?;
+            kt.insert(kid.as_str(), bytes.as_slice())?;
+        }
+    }
+    {
+        let mut meta = wt.open_table(SYS_SECURITY_META)?;
+        let mut fresh: SecurityFreshnessState = match meta.get(META_FRESHNESS_KEY)? {
+            Some(g) => serde_json::from_slice(g.value())?,
+            None => SecurityFreshnessState::default(),
+        };
+        fresh.last_committed_index = last_applied_index;
+        let bytes = serde_json::to_vec(&fresh)?;
+        meta.insert(META_FRESHNESS_KEY, bytes.as_slice())?;
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct DurableSecurityStore {
     db: Arc<RedbDatabase>,
     clock_skew_ms: u64,
     replay_retention_ms: u64,
+    nonce_writes_since_prune: Arc<AtomicU64>,
 }
 
 impl DurableSecurityStore {
@@ -742,6 +897,7 @@ impl DurableSecurityStore {
             db,
             clock_skew_ms: DEFAULT_API_CLOCK_SKEW_MS,
             replay_retention_ms: DEFAULT_REPLAY_RETENTION_MS,
+            nonce_writes_since_prune: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -755,6 +911,7 @@ impl DurableSecurityStore {
             db,
             clock_skew_ms,
             replay_retention_ms: replay_retention_ms.max(clock_skew_ms.saturating_mul(2)),
+            nonce_writes_since_prune: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -1104,6 +1261,11 @@ impl DurableSecurityStore {
         let db = self.db.clone();
         let headers_cloned = headers.clone();
         let retention_ms = self.replay_retention_ms;
+        let should_prune = self
+            .nonce_writes_since_prune
+            .fetch_add(1, Ordering::Relaxed)
+            % 256
+            == 255;
 
         tokio::task::spawn_blocking(
             move || -> std::result::Result<VerifiedOperatorPrincipal, ApiAuthError> {
@@ -1201,24 +1363,28 @@ impl DurableSecurityStore {
                         )));
                     }
 
-                    // Prune expired nonces opportunistically (bounded to 64 per request).
-                    let mut expired_keys: Vec<String> = Vec::new();
-                    {
-                        let iter = nonce_table
-                            .iter()
-                            .map_err(|e| ApiAuthError::Internal(e.to_string()))?;
-                        for item in iter {
-                            let (k, exp) = item.map_err(|e| ApiAuthError::Internal(e.to_string()))?;
-                            if exp.value() <= current_ms {
-                                expired_keys.push(k.value().to_string());
-                                if expired_keys.len() >= 64 {
-                                    break;
+                    // Prune expired nonces periodically (every 256 writes) to avoid scanning the
+                    // replay table on every authenticated GET/POST request.
+                    if should_prune {
+                        let mut expired_keys: Vec<String> = Vec::new();
+                        {
+                            let iter = nonce_table
+                                .iter()
+                                .map_err(|e| ApiAuthError::Internal(e.to_string()))?;
+                            for item in iter {
+                                let (k, exp) =
+                                    item.map_err(|e| ApiAuthError::Internal(e.to_string()))?;
+                                if exp.value() <= current_ms {
+                                    expired_keys.push(k.value().to_string());
+                                    if expired_keys.len() >= 128 {
+                                        break;
+                                    }
                                 }
                             }
                         }
-                    }
-                    for ek in expired_keys {
-                        let _ = nonce_table.remove(ek.as_str());
+                        for ek in expired_keys {
+                            let _ = nonce_table.remove(ek.as_str());
+                        }
                     }
 
                     let expires_at = current_ms.saturating_add(retention_ms);
@@ -1361,6 +1527,95 @@ impl DurableSecurityStore {
             wt.commit()
                 .map_err(|e| ApiAuthError::Internal(e.to_string()))?;
             Ok(node_key_id)
+        })
+        .await
+        .map_err(|e| ApiAuthError::Internal(format!("spawn_blocking join error: {}", e)))?
+    }
+
+    /// Verify a framed fabric RPC (`CapacityRpc` / `WorkloadRpc`) strictly against the committed
+    /// `SYS_KEY_REGISTRY`:
+    /// - Rejects any unknown or non-`Node` principal.
+    /// - Rejects any `Revoked` node immediately (even if it was in bootstrap `cluster.json`!).
+    /// - Supports planned node-key rotation by checking the node's usable (`Active` or `Rotating`)
+    ///   key(s) matching `node_id` or rotated-from `node_id`.
+    pub async fn verify_committed_node_rpc_signer(
+        &self,
+        claimed_node_id: &str,
+        payload: &[u8],
+        signature_b64: &str,
+    ) -> std::result::Result<KeyRegistryEntry, ApiAuthError> {
+        let db = self.db.clone();
+        let nid = claimed_node_id.to_string();
+        let payload_vec = payload.to_vec();
+        let sig = signature_b64.to_string();
+        tokio::task::spawn_blocking(move || -> std::result::Result<KeyRegistryEntry, ApiAuthError> {
+            let rt = db
+                .begin_read()
+                .map_err(|e| ApiAuthError::Internal(e.to_string()))?;
+            let kt = rt
+                .open_table(SYS_KEY_REGISTRY)
+                .map_err(|e| ApiAuthError::Internal(e.to_string()))?;
+
+            // Collect candidate entries: exact key_id match OR rotated Node keys bound to the
+            // same raft_node_id / base node_id prefix.
+            let mut exact_entry: Option<KeyRegistryEntry> = None;
+            let mut all_node_entries: Vec<KeyRegistryEntry> = Vec::new();
+            for item in kt.iter().map_err(|e| ApiAuthError::Internal(e.to_string()))? {
+                let (_, v) = item.map_err(|e| ApiAuthError::Internal(e.to_string()))?;
+                let e: KeyRegistryEntry = serde_json::from_slice(v.value())
+                    .map_err(|err| ApiAuthError::Internal(err.to_string()))?;
+                if e.key_id == nid {
+                    exact_entry = Some(e.clone());
+                }
+                if e.principal_kind == PrincipalKind::Node {
+                    all_node_entries.push(e);
+                }
+            }
+
+            let Some(primary) = exact_entry else {
+                return Err(ApiAuthError::Unauthorized(format!(
+                    "Node '{}' is not enrolled in committed key registry",
+                    nid
+                )));
+            };
+            if primary.principal_kind != PrincipalKind::Node {
+                return Err(ApiAuthError::Unauthorized(format!(
+                    "Principal '{}' is {:?}, not PrincipalKind::Node",
+                    nid, primary.principal_kind
+                )));
+            }
+
+            // Build candidate usable keys for this node (primary if usable + any usable replacement
+            // key sharing the same `raft_node_id`).
+            let mut candidates: Vec<KeyRegistryEntry> = Vec::new();
+            if primary.is_usable() {
+                candidates.push(primary.clone());
+            }
+            if let Some(rnid) = primary.raft_node_id {
+                for e in all_node_entries {
+                    if e.key_id != primary.key_id && e.raft_node_id == Some(rnid) && e.is_usable() {
+                        candidates.push(e);
+                    }
+                }
+            }
+
+            if candidates.is_empty() {
+                return Err(ApiAuthError::Unauthorized(format!(
+                    "Node '{}' is REVOKED in committed key registry (reason: {})",
+                    nid,
+                    primary.revoked_reason.as_deref().unwrap_or("revoked")
+                )));
+            }
+
+            for cand in candidates {
+                if ed25519_verify(&cand.pubkey_b64, &payload_vec, &sig) {
+                    return Ok(cand);
+                }
+            }
+            Err(ApiAuthError::Unauthorized(format!(
+                "Invalid or revoked Ed25519 signature for node '{}'",
+                nid
+            )))
         })
         .await
         .map_err(|e| ApiAuthError::Internal(format!("spawn_blocking join error: {}", e)))?

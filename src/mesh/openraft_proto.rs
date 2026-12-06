@@ -37,10 +37,16 @@ use std::fmt;
 use std::io::Cursor;
 use std::ops::RangeBounds;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+
+use crate::security::{
+    now_ms as security_now_ms, sync_replicated_key_registry_in_txn, KeyAuditEvent,
+    KeyLifecycleStatus, KeyRegistryEntry, PrincipalKind,
+};
 
 const RAFT_META: TableDefinition<&str, &[u8]> = TableDefinition::new("openraft_meta");
 const RAFT_LOG: TableDefinition<u64, &[u8]> = TableDefinition::new("openraft_log");
@@ -111,6 +117,23 @@ pub struct DurableDispatchIntent {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DurableDeploymentState {
+    pub cell_id: String,
+    pub replica_id: String,
+    pub workload_id: String,
+    pub target_node_id: String,
+    pub backend_tag: String,
+    pub resource_key: String,
+    pub artifact_cid: String,
+    pub fencing_epoch: u64,
+    pub lease_id: String,
+    pub cpu_cores: u32,
+    pub ram_mb: u64,
+    pub desired_running: bool,
+    pub recorded_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum NexusRaftCommand {
     /// Atomic Nexus scheduling & reservation commitment (creates reservation + fencing epoch +
@@ -144,6 +167,32 @@ pub enum NexusRaftCommand {
         key_id: String,
         reason: String,
     },
+    /// Replicated principal key enrollment (Node, Operator, or scoped ArtifactSigner).
+    EnrollKey {
+        entry: KeyRegistryEntry,
+    },
+    /// Replicated planned key rotation: marks `old_key_id` as `Rotating` (overlap) and enrolls
+    /// `new_entry` as `Active` (preserving `raft_node_id` / `iroh_endpoint_id` transport bindings).
+    BeginKeyRotation {
+        old_key_id: String,
+        new_entry: KeyRegistryEntry,
+        actor_key_id: String,
+    },
+    /// Replicated principal key revocation with explicit actor audit trail.
+    RevokePrincipalKey {
+        key_id: String,
+        actor_key_id: String,
+        reason: String,
+    },
+    /// Replicated durable deployment ownership record (Workstream B4).
+    UpsertDeployment {
+        record: DurableDeploymentState,
+    },
+    /// Replicated removal of a terminated deployment record (Workstream B4).
+    RemoveDeployment {
+        cell_id: String,
+        replica_id: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,6 +216,25 @@ pub enum NexusRaftResponse {
         key_id: String,
         revoked_at_index: u64,
     },
+    KeyEnrolled {
+        key_id: String,
+        committed_index: u64,
+    },
+    KeyRotated {
+        old_key_id: String,
+        new_key_id: String,
+        committed_index: u64,
+    },
+    DeploymentRecorded {
+        cell_id: String,
+        replica_id: String,
+        committed_index: u64,
+    },
+    DeploymentRemoved {
+        cell_id: String,
+        replica_id: String,
+        removed: bool,
+    },
     Rejected {
         reason: String,
     },
@@ -180,6 +248,12 @@ pub struct NexusAppliedState {
     pub dispatch_intents: BTreeMap<String, DurableDispatchIntent>,
     pub idempotency_results: BTreeMap<String, NexusRaftResponse>,
     pub revoked_keys: BTreeMap<String, (u64, String)>, // key_id -> (committed_index, reason)
+    /// Single authoritative replicated key registry (Nodes, Operators, scoped ArtifactSigners).
+    #[serde(default)]
+    pub key_registry: BTreeMap<String, KeyRegistryEntry>,
+    /// Single authoritative replicated desired deployment map (`"{cell_id}:{replica_id}"`).
+    #[serde(default)]
+    pub deployments: BTreeMap<String, DurableDeploymentState>,
 }
 
 impl NexusAppliedState {
@@ -380,9 +454,171 @@ impl NexusAppliedState {
                 self.revoked_keys
                     .entry(key_id.clone())
                     .or_insert_with(|| (log_index, reason.clone()));
+                if let Some(entry) = self.key_registry.get_mut(key_id) {
+                    entry.status = KeyLifecycleStatus::Revoked;
+                    entry.revoked_at_index = Some(log_index);
+                    entry.revoked_reason = Some(reason.clone());
+                    entry.rotation_audit.push(KeyAuditEvent {
+                        timestamp_ms: security_now_ms(),
+                        committed_index: log_index,
+                        actor_key_id: "raft-admin".to_string(),
+                        action: "revoked".to_string(),
+                        detail: reason.clone(),
+                    });
+                }
                 NexusRaftResponse::KeyRevoked {
                     key_id: key_id.clone(),
                     revoked_at_index: log_index,
+                }
+            }
+            NexusRaftCommand::EnrollKey { entry } => {
+                // Never resurrect a previously revoked key_id!
+                if let Some(existing) = self.key_registry.get(&entry.key_id) {
+                    if existing.status == KeyLifecycleStatus::Revoked {
+                        return NexusRaftResponse::Rejected {
+                            reason: format!(
+                                "Cannot re-enroll revoked key_id '{}'",
+                                entry.key_id
+                            ),
+                        };
+                    }
+                    if existing.pubkey_b64 == entry.pubkey_b64
+                        && existing.principal_kind == entry.principal_kind
+                    {
+                        return NexusRaftResponse::KeyEnrolled {
+                            key_id: entry.key_id.clone(),
+                            committed_index: log_index,
+                        };
+                    }
+                }
+                self.key_registry.insert(entry.key_id.clone(), entry.clone());
+                NexusRaftResponse::KeyEnrolled {
+                    key_id: entry.key_id.clone(),
+                    committed_index: log_index,
+                }
+            }
+            NexusRaftCommand::BeginKeyRotation {
+                old_key_id,
+                new_entry,
+                actor_key_id,
+            } => {
+                let Some(old_existing) = self.key_registry.get(old_key_id).cloned() else {
+                    return NexusRaftResponse::Rejected {
+                        reason: format!("Cannot rotate unknown key_id '{}'", old_key_id),
+                    };
+                };
+                if old_existing.status == KeyLifecycleStatus::Revoked {
+                    return NexusRaftResponse::Rejected {
+                        reason: format!("Cannot rotate already-revoked key_id '{}'", old_key_id),
+                    };
+                }
+                if old_existing.principal_kind != new_entry.principal_kind {
+                    return NexusRaftResponse::Rejected {
+                        reason: format!(
+                            "Key rotation principal_kind mismatch: old={:?}, new={:?}",
+                            old_existing.principal_kind, new_entry.principal_kind
+                        ),
+                    };
+                }
+                if old_existing.org_id != new_entry.org_id {
+                    return NexusRaftResponse::Rejected {
+                        reason: format!(
+                            "Key rotation org_id mismatch: old='{}', new='{}'",
+                            old_existing.org_id, new_entry.org_id
+                        ),
+                    };
+                }
+                if let Some(conflict) = self.key_registry.get(&new_entry.key_id) {
+                    if conflict.pubkey_b64 != new_entry.pubkey_b64 {
+                        return NexusRaftResponse::Rejected {
+                            reason: format!(
+                                "Replacement key_id '{}' already exists in key registry",
+                                new_entry.key_id
+                            ),
+                        };
+                    }
+                }
+                let ts = security_now_ms();
+                let mut old_updated = old_existing;
+                old_updated.status = KeyLifecycleStatus::Rotating;
+                old_updated.rotation_audit.push(KeyAuditEvent {
+                    timestamp_ms: ts,
+                    committed_index: log_index,
+                    actor_key_id: actor_key_id.clone(),
+                    action: "begin_rotation".to_string(),
+                    detail: format!("Superseded by '{}'", new_entry.key_id),
+                });
+
+                let mut new_saved = new_entry.clone();
+                if new_saved.principal_kind == PrincipalKind::Node && new_saved.raft_node_id.is_none()
+                {
+                    new_saved.raft_node_id = old_updated.raft_node_id;
+                }
+                new_saved.status = KeyLifecycleStatus::Active;
+                new_saved.rotation_audit.push(KeyAuditEvent {
+                    timestamp_ms: ts,
+                    committed_index: log_index,
+                    actor_key_id: actor_key_id.clone(),
+                    action: "rotated_in".to_string(),
+                    detail: format!("Rotates '{}'", old_key_id),
+                });
+
+                self.key_registry.insert(old_key_id.clone(), old_updated);
+                self.key_registry
+                    .insert(new_saved.key_id.clone(), new_saved);
+                NexusRaftResponse::KeyRotated {
+                    old_key_id: old_key_id.clone(),
+                    new_key_id: new_entry.key_id.clone(),
+                    committed_index: log_index,
+                }
+            }
+            NexusRaftCommand::RevokePrincipalKey {
+                key_id,
+                actor_key_id,
+                reason,
+            } => {
+                let Some(entry) = self.key_registry.get_mut(key_id) else {
+                    return NexusRaftResponse::Rejected {
+                        reason: format!("Cannot revoke unknown key_id '{}'", key_id),
+                    };
+                };
+                entry.status = KeyLifecycleStatus::Revoked;
+                entry.revoked_at_index = Some(log_index);
+                entry.revoked_reason = Some(reason.clone());
+                entry.rotation_audit.push(KeyAuditEvent {
+                    timestamp_ms: security_now_ms(),
+                    committed_index: log_index,
+                    actor_key_id: actor_key_id.clone(),
+                    action: "revoked".to_string(),
+                    detail: reason.clone(),
+                });
+                self.revoked_keys
+                    .entry(key_id.clone())
+                    .or_insert_with(|| (log_index, reason.clone()));
+                NexusRaftResponse::KeyRevoked {
+                    key_id: key_id.clone(),
+                    revoked_at_index: log_index,
+                }
+            }
+            NexusRaftCommand::UpsertDeployment { record } => {
+                let k = format!("{}:{}", record.cell_id, record.replica_id);
+                self.deployments.insert(k, record.clone());
+                NexusRaftResponse::DeploymentRecorded {
+                    cell_id: record.cell_id.clone(),
+                    replica_id: record.replica_id.clone(),
+                    committed_index: log_index,
+                }
+            }
+            NexusRaftCommand::RemoveDeployment {
+                cell_id,
+                replica_id,
+            } => {
+                let k = format!("{}:{}", cell_id, replica_id);
+                let removed = self.deployments.remove(&k).is_some();
+                NexusRaftResponse::DeploymentRemoved {
+                    cell_id: cell_id.clone(),
+                    replica_id: replica_id.clone(),
+                    removed,
                 }
             }
         }
@@ -405,15 +641,8 @@ pub type NexusRaft = Raft<NexusRaftTypeConfig>;
 // 2. Shared `redb` Database Initializer
 // =============================================================================
 
-pub fn open_raft_redb(path: &Path) -> Result<Arc<RedbDatabase>> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-    let db = RedbDatabase::create(path)
-        .with_context(|| format!("Failed opening redb database at '{}'", path.display()))?;
-    // Ensure all 4 tables exist on boot.
+/// Ensure the 4 OpenRaft tables exist on an already-opened `redb::Database`.
+pub fn ensure_raft_tables(db: &RedbDatabase) -> Result<()> {
     let wt = db.begin_write()?;
     {
         let _ = wt.open_table(RAFT_META)?;
@@ -422,6 +651,18 @@ pub fn open_raft_redb(path: &Path) -> Result<Arc<RedbDatabase>> {
         let _ = wt.open_table(SM_STATE)?;
     }
     wt.commit()?;
+    Ok(())
+}
+
+pub fn open_raft_redb(path: &Path) -> Result<Arc<RedbDatabase>> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let db = RedbDatabase::create(path)
+        .with_context(|| format!("Failed opening redb database at '{}'", path.display()))?;
+    ensure_raft_tables(&db)?;
     Ok(Arc::new(db))
 }
 
@@ -698,15 +939,203 @@ impl VerifiedSnapshotBlob {
     }
 }
 
+/// Authoritative consensus freshness tracker.
+///
+/// Tracks **two distinct follower signals** separately (Constraint #2):
+/// 1. `last_leader_contact_ms`: updated ONLY when a verified, signed `AppendEntries` from an
+///    enrolled peer is accepted by OpenRaft (`raft.append_entries` succeeds without conflict/higher-vote).
+/// 2. `last_observed_leader_commit`: highest `leader_commit.index` carried by that verified
+///    `AppendEntries`, compared against `metrics.last_applied` before allowing sensitive operations.
+///
+/// On a multi-voter Leader, freshness uses OpenRaft 0.9.26's native `metrics.millis_since_quorum_ack`.
+#[derive(Debug, Default)]
+pub struct ConsensusFreshnessTracker {
+    last_leader_contact_ms: AtomicU64,
+    last_observed_leader_commit: AtomicU64,
+}
+
+impl ConsensusFreshnessTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record_leader_append(&self, now_ms: u64, leader_commit_index: u64) {
+        self.last_leader_contact_ms.store(now_ms, Ordering::Release);
+        let mut cur = self.last_observed_leader_commit.load(Ordering::Acquire);
+        while leader_commit_index > cur {
+            match self.last_observed_leader_commit.compare_exchange_weak(
+                cur,
+                leader_commit_index,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    pub fn last_leader_contact_ms(&self) -> u64 {
+        self.last_leader_contact_ms.load(Ordering::Acquire)
+    }
+
+    pub fn last_observed_leader_commit(&self) -> u64 {
+        self.last_observed_leader_commit.load(Ordering::Acquire)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuorumFreshnessStatus {
+    FreshLeader {
+        applied_index: u64,
+        millis_since_quorum_ack: u64,
+    },
+    FreshFollower {
+        leader_id: u64,
+        applied_index: u64,
+        contact_age_ms: u64,
+    },
+}
+
+/// Evaluate real consensus freshness for sensitive/mutating operations:
+/// - **Multi-voter Leader:** requires OpenRaft 0.9.26's native `metrics.millis_since_quorum_ack`
+///   to be `Some(ms) && ms <= max_stale_ms`.
+/// - **Single-voter Leader:** confirms linearizable leadership via `raft.ensure_linearizable()`.
+/// - **Follower / Learner:** requires `current_leader.is_some()`, recent verified leader contact
+///   (`now_ms - last_leader_contact_ms <= max_stale_ms`), AND `last_applied >= last_observed_leader_commit`.
+/// - **Candidate / Shutdown / Uninitialized:** fails closed.
+pub async fn check_quorum_freshness(
+    raft: &NexusRaft,
+    tracker: &ConsensusFreshnessTracker,
+    max_stale_ms: u64,
+) -> std::result::Result<QuorumFreshnessStatus, String> {
+    let m = raft.metrics().borrow().clone();
+    let applied_index = m.last_applied.map(|l| l.index).unwrap_or(0);
+    let voter_count = m.membership_config.membership().voter_ids().count();
+
+    match m.state {
+        openraft::ServerState::Leader => {
+            if voter_count <= 1 {
+                tokio::time::timeout(Duration::from_secs(2), raft.ensure_linearizable())
+                    .await
+                    .map_err(|_| "Single-voter linearizable read-index timed out".to_string())?
+                    .map_err(|e| format!("Leader linearizable check failed: {}", e))?;
+                return Ok(QuorumFreshnessStatus::FreshLeader {
+                    applied_index,
+                    millis_since_quorum_ack: 0,
+                });
+            }
+            match m.millis_since_quorum_ack {
+                Some(ms) if ms <= max_stale_ms => Ok(QuorumFreshnessStatus::FreshLeader {
+                    applied_index,
+                    millis_since_quorum_ack: ms,
+                }),
+                Some(ms) => Err(format!(
+                    "Leader quorum ACK stale ({}ms > {}ms max) — failing closed",
+                    ms, max_stale_ms
+                )),
+                None => Err(
+                    "Leader has not yet received a confirmed quorum AppendEntries ACK — failing closed"
+                        .to_string(),
+                ),
+            }
+        }
+        openraft::ServerState::Follower | openraft::ServerState::Learner => {
+            let Some(leader_id) = m.current_leader else {
+                return Err(
+                    "Node has no known Raft leader — failing closed for sensitive operation"
+                        .to_string(),
+                );
+            };
+            let last_contact = tracker.last_leader_contact_ms();
+            if last_contact == 0 {
+                return Err(
+                    "Follower has not observed a verified leader AppendEntries heartbeat — failing closed"
+                        .to_string(),
+                );
+            }
+            let age_ms = security_now_ms().saturating_sub(last_contact);
+            if age_ms > max_stale_ms {
+                return Err(format!(
+                    "Follower leader contact stale ({}ms > {}ms max) — partitioned, failing closed",
+                    age_ms, max_stale_ms
+                ));
+            }
+            let obs_commit = tracker.last_observed_leader_commit();
+            let mut effective_applied = applied_index;
+            if effective_applied < obs_commit {
+                // Allow a brief in-flight local `redb` apply to complete before failing closed.
+                if let Ok(m_after) = raft
+                    .wait(Some(Duration::from_millis(400)))
+                    .applied_index_at_least(Some(obs_commit), "follower_freshness_catchup")
+                    .await
+                {
+                    effective_applied = m_after.last_applied.map(|l| l.index).unwrap_or(0);
+                }
+            }
+            if effective_applied < obs_commit {
+                return Err(format!(
+                    "Follower applied index {} lags observed leader commit {} — failing closed",
+                    effective_applied, obs_commit
+                ));
+            }
+            Ok(QuorumFreshnessStatus::FreshFollower {
+                leader_id,
+                applied_index: effective_applied,
+                contact_age_ms: age_ms,
+            })
+        }
+        other => Err(format!(
+            "Node in Raft {:?} state without quorum authority — failing closed",
+            other
+        )),
+    }
+}
+
 #[derive(Clone)]
 pub struct RedbRaftStateMachine {
     db: Arc<RedbDatabase>,
     peer_pubkeys: Arc<RwLock<BTreeMap<u64, String>>>,
+    /// All usable (`Active` + `Rotating`) Ed25519 pubkeys per Raft node (supports zero-downtime key rotation).
+    peer_all_pubkeys: Arc<RwLock<BTreeMap<u64, Vec<String>>>>,
+    #[cfg(feature = "storage-p2p")]
+    peer_iroh_ids: Option<Arc<RwLock<BTreeMap<iroh::EndpointId, u64>>>>,
 }
 
 impl RedbRaftStateMachine {
     pub fn new(db: Arc<RedbDatabase>, peer_pubkeys: Arc<RwLock<BTreeMap<u64, String>>>) -> Self {
-        Self { db, peer_pubkeys }
+        let initial_all: BTreeMap<u64, Vec<String>> = peer_pubkeys
+            .read()
+            .map(|g| g.iter().map(|(k, v)| (*k, vec![v.clone()])).collect())
+            .unwrap_or_default();
+        Self {
+            db,
+            peer_pubkeys,
+            peer_all_pubkeys: Arc::new(RwLock::new(initial_all)),
+            #[cfg(feature = "storage-p2p")]
+            peer_iroh_ids: None,
+        }
+    }
+
+    pub fn with_peer_all_pubkeys(
+        mut self,
+        peer_all_pubkeys: Arc<RwLock<BTreeMap<u64, Vec<String>>>>,
+    ) -> Self {
+        self.peer_all_pubkeys = peer_all_pubkeys;
+        self
+    }
+
+    #[cfg(feature = "storage-p2p")]
+    pub fn with_peer_iroh_ids(
+        mut self,
+        peer_iroh_ids: Arc<RwLock<BTreeMap<iroh::EndpointId, u64>>>,
+    ) -> Self {
+        self.peer_iroh_ids = Some(peer_iroh_ids);
+        self
+    }
+
+    pub fn peer_all_pubkeys(&self) -> Arc<RwLock<BTreeMap<u64, Vec<String>>>> {
+        self.peer_all_pubkeys.clone()
     }
 
     pub fn read_applied_state(&self) -> Result<(Option<LogId<u64>>, NexusAppliedState)> {
@@ -724,7 +1153,8 @@ impl RedbRaftStateMachine {
         Ok((last_applied, app_state))
     }
 
-    /// Rebuild authorized peer pubkeys strictly from committed membership MINUS revoked node keys.
+    /// Rebuild authorized peer pubkeys (AND Iroh EndpointIds when `storage-p2p` is active)
+    /// strictly from committed membership + committed `key_registry` MINUS revoked keys.
     /// MUST ONLY be called AFTER durable `redb::WriteTransaction::commit()` succeeds!
     fn rebuild_peer_pubkeys_post_commit(
         &self,
@@ -733,7 +1163,6 @@ impl RedbRaftStateMachine {
     ) {
         let mut nodes_iter = membership.nodes().peekable();
         if nodes_iter.peek().is_none() {
-            // Before initial membership is committed, retain bootstrap peer keys (minus revocations).
             if let Ok(mut guard) = self.peer_pubkeys.write() {
                 guard.retain(|nid, _| {
                     !app_state.revoked_keys.contains_key(&format!("node-{}", nid))
@@ -741,16 +1170,75 @@ impl RedbRaftStateMachine {
             }
             return;
         }
-        let mut rebuilt = BTreeMap::new();
+        let mut rebuilt_primary: BTreeMap<u64, String> = BTreeMap::new();
+        let mut rebuilt_all: BTreeMap<u64, Vec<String>> = BTreeMap::new();
+        #[cfg(feature = "storage-p2p")]
+        let mut rebuilt_iroh: BTreeMap<iroh::EndpointId, u64> = BTreeMap::new();
+
         for (nid, node) in nodes_iter {
-            let revoked = app_state.revoked_keys.contains_key(&node.node_id_str)
+            let mut usable_pks: Vec<String> = Vec::new();
+            let base_revoked = app_state.revoked_keys.contains_key(&node.node_id_str)
                 || app_state.revoked_keys.contains_key(&format!("node-{}", nid));
-            if !revoked && !node.ed25519_pubkey.is_empty() {
-                rebuilt.insert(*nid, node.ed25519_pubkey.clone());
+
+            // 1. Collect all usable (`Active` or `Rotating`) keys bound to this Raft node in `key_registry`.
+            let mut registry_has_node_entries = false;
+            for entry in app_state.key_registry.values() {
+                if entry.principal_kind != PrincipalKind::Node {
+                    continue;
+                }
+                let matches_node =
+                    entry.raft_node_id == Some(*nid) || entry.key_id == node.node_id_str;
+                if !matches_node {
+                    continue;
+                }
+                registry_has_node_entries = true;
+                if entry.is_usable() && !app_state.revoked_keys.contains_key(&entry.key_id) {
+                    if !usable_pks.contains(&entry.pubkey_b64) {
+                        // Prefer Active over Rotating as first (primary) entry.
+                        if entry.status == KeyLifecycleStatus::Active {
+                            usable_pks.insert(0, entry.pubkey_b64.clone());
+                        } else {
+                            usable_pks.push(entry.pubkey_b64.clone());
+                        }
+                    }
+                    #[cfg(feature = "storage-p2p")]
+                    if let Some(ref eid_str) = entry.iroh_endpoint_id {
+                        if let Ok(eid) = eid_str.parse::<iroh::EndpointId>() {
+                            rebuilt_iroh.insert(eid, *nid);
+                        }
+                    }
+                }
+            }
+
+            // 2. If `key_registry` has no entries for this node (e.g. minimal Workstream 0 proto tests),
+            //    fall back to membership's `NexusRaftNode` pubkey + Iroh EndpointId unless revoked.
+            if !registry_has_node_entries && !base_revoked && !node.ed25519_pubkey.is_empty() {
+                usable_pks.push(node.ed25519_pubkey.clone());
+                #[cfg(feature = "storage-p2p")]
+                if let Some(ref eid_str) = node.iroh_endpoint_id {
+                    if let Ok(eid) = eid_str.parse::<iroh::EndpointId>() {
+                        rebuilt_iroh.insert(eid, *nid);
+                    }
+                }
+            }
+
+            if let Some(primary) = usable_pks.first() {
+                rebuilt_primary.insert(*nid, primary.clone());
+                rebuilt_all.insert(*nid, usable_pks);
             }
         }
+
         if let Ok(mut guard) = self.peer_pubkeys.write() {
-            *guard = rebuilt;
+            *guard = rebuilt_primary;
+        }
+        if let Ok(mut guard) = self.peer_all_pubkeys.write() {
+            *guard = rebuilt_all;
+        }
+        #[cfg(feature = "storage-p2p")]
+        if let Some(ref iroh_map) = self.peer_iroh_ids {
+            if let Ok(mut guard) = iroh_map.write() {
+                *guard = rebuilt_iroh;
+            }
         }
     }
 
@@ -877,7 +1365,13 @@ impl RaftStateMachine<NexusRaftTypeConfig> for RedbRaftStateMachine {
                     });
                 }
                 EntryPayload::Normal(cmd) => {
-                    if matches!(cmd, NexusRaftCommand::RevokeKey { .. }) {
+                    if matches!(
+                        cmd,
+                        NexusRaftCommand::RevokeKey { .. }
+                            | NexusRaftCommand::EnrollKey { .. }
+                            | NexusRaftCommand::BeginKeyRotation { .. }
+                            | NexusRaftCommand::RevokePrincipalKey { .. }
+                    ) {
                         auth_state_changed = true;
                     }
                     let resp = app_state.apply_command(entry.log_id.index, &cmd);
@@ -894,10 +1388,17 @@ impl RaftStateMachine<NexusRaftTypeConfig> for RedbRaftStateMachine {
             }
         }
 
-        // ATOMIC commit of application state + last_applied + last_membership in ONE redb write txn!
+        // ATOMIC commit of application state + last_applied + last_membership + replicated
+        // `SYS_KEY_REGISTRY` view in ONE single `redb::WriteTransaction`!
         let la_bytes = serde_json::to_vec(&last_applied).map_err(storage_write_err)?;
         let lm_bytes = serde_json::to_vec(&last_membership).map_err(storage_write_err)?;
         let st_bytes = serde_json::to_vec(&app_state).map_err(storage_write_err)?;
+        let applied_idx = last_applied.map(|l| l.index).unwrap_or(0);
+        let key_reg_snapshot = if !app_state.key_registry.is_empty() {
+            Some(app_state.key_registry.clone())
+        } else {
+            None
+        };
         let db = self.db.clone();
         tokio::task::spawn_blocking(move || -> std::result::Result<(), StorageError<u64>> {
             let wt = db.begin_write().map_err(storage_write_err)?;
@@ -909,6 +1410,10 @@ impl RaftStateMachine<NexusRaftTypeConfig> for RedbRaftStateMachine {
                     .map_err(storage_write_err)?;
                 let mut st = wt.open_table(SM_STATE).map_err(storage_write_err)?;
                 st.insert("app_state", st_bytes.as_slice())
+                    .map_err(storage_write_err)?;
+            }
+            if let Some(ref reg) = key_reg_snapshot {
+                sync_replicated_key_registry_in_txn(&wt, reg, applied_idx)
                     .map_err(storage_write_err)?;
             }
             wt.commit().map_err(storage_write_err)?;
@@ -947,6 +1452,12 @@ impl RaftStateMachine<NexusRaftTypeConfig> for RedbRaftStateMachine {
         let lm_bytes = serde_json::to_vec(&meta.last_membership).map_err(storage_write_err)?;
         let st_bytes = serde_json::to_vec(&verified.state).map_err(storage_write_err)?;
         let sm_bytes = serde_json::to_vec(meta).map_err(storage_write_err)?;
+        let applied_idx = meta.last_log_id.map(|l| l.index).unwrap_or(0);
+        let key_reg_snapshot = if !verified.state.key_registry.is_empty() {
+            Some(verified.state.key_registry.clone())
+        } else {
+            None
+        };
 
         // ATOMIC install: crash before commit leaves prior state intact!
         let db = self.db.clone();
@@ -964,6 +1475,10 @@ impl RaftStateMachine<NexusRaftTypeConfig> for RedbRaftStateMachine {
                     .map_err(storage_write_err)?;
                 let mut st = wt.open_table(SM_STATE).map_err(storage_write_err)?;
                 st.insert("app_state", st_bytes.as_slice())
+                    .map_err(storage_write_err)?;
+            }
+            if let Some(ref reg) = key_reg_snapshot {
+                sync_replicated_key_registry_in_txn(&wt, reg, applied_idx)
                     .map_err(storage_write_err)?;
             }
             wt.commit().map_err(storage_write_err)?;
@@ -1119,6 +1634,30 @@ impl SignedRaftResponseEnvelope {
         }
         Ok(serde_json::from_slice(&self.resp_bytes)?)
     }
+    pub fn verify_and_decode_any(
+        &self,
+        expected_responder_id: u64,
+        candidate_pubkeys: &[String],
+    ) -> Result<RaftWireResponse> {
+        if self.responder_node_id != expected_responder_id {
+            anyhow::bail!(
+                "Raft response responder mismatch: expected node {}, got {}",
+                expected_responder_id,
+                self.responder_node_id
+            );
+        }
+        let payload = Self::canonical_payload(self.responder_node_id, &self.resp_bytes);
+        if candidate_pubkeys
+            .iter()
+            .any(|pk| ed25519_verify(pk, &payload, &self.signature_b64))
+        {
+            return Ok(serde_json::from_slice(&self.resp_bytes)?);
+        }
+        anyhow::bail!(
+            "Invalid Ed25519 signature on Raft response from node {}",
+            self.responder_node_id
+        )
+    }
 }
 
 /// Bind the authenticated sender node ID strictly to the candidate/leader identity claimed inside
@@ -1148,6 +1687,34 @@ pub async fn dispatch_signed_raft_request(
     raw_request_bytes: &[u8],
     authenticated_transport_node_id: Option<u64>,
 ) -> Result<Vec<u8>> {
+    dispatch_signed_raft_request_full(
+        local_node_id,
+        local_sk_b64,
+        raft,
+        peer_pubkeys,
+        None,
+        None,
+        raw_request_bytes,
+        authenticated_transport_node_id,
+    )
+    .await
+}
+
+/// Full authenticated Raft RPC dispatcher supporting:
+/// - Multi-key peer verification (`peer_all_pubkeys`) for zero-downtime node key rotation
+/// - Real follower freshness tracking (`ConsensusFreshnessTracker`) updated ONLY after verified
+///   `AppendEntries` is accepted by OpenRaft without conflict or higher-vote rejection!
+#[allow(clippy::too_many_arguments)]
+pub async fn dispatch_signed_raft_request_full(
+    local_node_id: u64,
+    local_sk_b64: &str,
+    raft: &NexusRaft,
+    peer_pubkeys: &Arc<RwLock<BTreeMap<u64, String>>>,
+    peer_all_pubkeys: Option<&Arc<RwLock<BTreeMap<u64, Vec<String>>>>>,
+    freshness: Option<&Arc<ConsensusFreshnessTracker>>,
+    raw_request_bytes: &[u8],
+    authenticated_transport_node_id: Option<u64>,
+) -> Result<Vec<u8>> {
     let resp = match serde_json::from_slice::<SignedRaftEnvelope>(raw_request_bytes) {
         Err(e) => RaftWireResponse::AuthRejected {
             reason: format!("Malformed SignedRaftEnvelope: {}", e),
@@ -1165,36 +1732,71 @@ pub async fn dispatch_signed_raft_request(
                     return Ok(serde_json::to_vec(&signed)?);
                 }
             }
-            let enrolled_pk = peer_pubkeys
-                .read()
-                .ok()
-                .and_then(|g| g.get(&env.sender_node_id).cloned());
-            match enrolled_pk {
-                None => RaftWireResponse::AuthRejected {
+            let mut candidate_pks: Vec<String> = Vec::new();
+            if let Some(all_map) = peer_all_pubkeys {
+                if let Ok(g) = all_map.read() {
+                    if let Some(list) = g.get(&env.sender_node_id) {
+                        candidate_pks.extend(list.iter().cloned());
+                    }
+                }
+            }
+            if candidate_pks.is_empty() {
+                if let Ok(g) = peer_pubkeys.read() {
+                    if let Some(pk) = g.get(&env.sender_node_id) {
+                        candidate_pks.push(pk.clone());
+                    }
+                }
+            }
+            if candidate_pks.is_empty() {
+                RaftWireResponse::AuthRejected {
                     reason: format!(
                         "Sender node {} is not an authorized Raft peer (unenrolled, removed, or revoked)",
                         env.sender_node_id
                     ),
-                },
-                Some(pk) => match env.verify_and_decode(&pk) {
-                    Err(e) => RaftWireResponse::AuthRejected {
-                        reason: e.to_string(),
+                }
+            } else {
+                let decoded = candidate_pks
+                    .iter()
+                    .find_map(|pk| env.verify_and_decode(pk).ok());
+                match decoded {
+                    None => RaftWireResponse::AuthRejected {
+                        reason: format!(
+                            "Invalid Ed25519 signature on Raft RPC from node {}",
+                            env.sender_node_id
+                        ),
                     },
-                    Ok(rpc) => match verify_rpc_sender_consistency(env.sender_node_id, &rpc) {
+                    Some(rpc) => match verify_rpc_sender_consistency(env.sender_node_id, &rpc) {
                         Err(e) => RaftWireResponse::AuthRejected {
                             reason: e.to_string(),
                         },
                         Ok(()) => match rpc {
                             RaftWireRpc::Vote(v) => RaftWireResponse::Vote(raft.vote(v).await),
                             RaftWireRpc::AppendEntries(ae) => {
-                                RaftWireResponse::AppendEntries(raft.append_entries(ae).await)
+                                let observed_commit =
+                                    ae.leader_commit.map(|l| l.index).unwrap_or(0);
+                                let ae_res = raft.append_entries(ae).await;
+                                if let (Some(tracker), Ok(ref ok_resp)) = (freshness, &ae_res) {
+                                    // Record leader contact + observed commit index ONLY when
+                                    // OpenRaft actually accepted the leader's AppendEntries!
+                                    if matches!(
+                                        ok_resp,
+                                        AppendEntriesResponse::Success
+                                            | AppendEntriesResponse::PartialSuccess(_)
+                                    ) {
+                                        tracker.record_leader_append(
+                                            security_now_ms(),
+                                            observed_commit,
+                                        );
+                                    }
+                                }
+                                RaftWireResponse::AppendEntries(ae_res)
                             }
                             RaftWireRpc::InstallSnapshot(is) => {
                                 RaftWireResponse::InstallSnapshot(raft.install_snapshot(is).await)
                             }
                         },
                     },
-                },
+                }
             }
         }
     };
@@ -1265,13 +1867,47 @@ pub async fn serve_authenticated_raft_listener(
     raft: NexusRaft,
     peer_pubkeys: Arc<RwLock<BTreeMap<u64, String>>>,
 ) {
+    serve_authenticated_raft_listener_full(
+        listener,
+        local_node_id,
+        Arc::new(RwLock::new(local_sk_b64)),
+        raft,
+        peer_pubkeys,
+        None,
+        None,
+        None,
+    )
+    .await;
+}
+
+/// Full TCP OpenRaft listener supporting dynamic signing-key rotation, multi-key peer verification,
+/// follower freshness tracking, and optional network-partition simulation (`partitioned` atomic).
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_authenticated_raft_listener_full(
+    listener: TcpListener,
+    local_node_id: u64,
+    active_sk_b64: Arc<RwLock<String>>,
+    raft: NexusRaft,
+    peer_pubkeys: Arc<RwLock<BTreeMap<u64, String>>>,
+    peer_all_pubkeys: Option<Arc<RwLock<BTreeMap<u64, Vec<String>>>>>,
+    freshness: Option<Arc<ConsensusFreshnessTracker>>,
+    partitioned: Option<Arc<std::sync::atomic::AtomicBool>>,
+) {
     loop {
         let Ok((mut stream, _)) = listener.accept().await else {
             break;
         };
+        if let Some(ref p) = partitioned {
+            if p.load(Ordering::Acquire) {
+                drop(stream);
+                continue;
+            }
+        }
         let raft = raft.clone();
         let pubkeys = peer_pubkeys.clone();
-        let sk = local_sk_b64.clone();
+        let all_pks = peer_all_pubkeys.clone();
+        let fresh = freshness.clone();
+        let sk_lock = active_sk_b64.clone();
         tokio::spawn(async move {
             let mut hlen = [0u8; 4];
             if stream.read_exact(&mut hlen).await.is_err() {
@@ -1285,8 +1921,18 @@ pub async fn serve_authenticated_raft_listener(
             if stream.read_exact(&mut buf).await.is_err() {
                 return;
             }
-            if let Ok(rbytes) =
-                dispatch_signed_raft_request(local_node_id, &sk, &raft, &pubkeys, &buf, None).await
+            let sk = sk_lock.read().map(|g| g.clone()).unwrap_or_default();
+            if let Ok(rbytes) = dispatch_signed_raft_request_full(
+                local_node_id,
+                &sk,
+                &raft,
+                &pubkeys,
+                all_pks.as_ref(),
+                fresh.as_ref(),
+                &buf,
+                None,
+            )
+            .await
             {
                 let _ = stream
                     .write_all(&(rbytes.len() as u32).to_be_bytes())
@@ -1295,6 +1941,151 @@ pub async fn serve_authenticated_raft_listener(
                 let _ = stream.flush().await;
             }
         });
+    }
+}
+
+/// Dynamic TCP Raft network factory used by `NexusNodeDaemon` in minimal `core` builds
+/// (supports live local key rotation, multi-key response verification, and partition injection).
+#[derive(Clone)]
+pub struct DynamicTcpRaftNetworkFactory {
+    pub local_node_id: u64,
+    pub active_sk_b64: Arc<RwLock<String>>,
+    pub peer_all_pubkeys: Arc<RwLock<BTreeMap<u64, Vec<String>>>>,
+    pub partitioned: Arc<std::sync::atomic::AtomicBool>,
+}
+
+pub struct DynamicTcpRaftNetworkClient {
+    local_node_id: u64,
+    active_sk_b64: Arc<RwLock<String>>,
+    peer_all_pubkeys: Arc<RwLock<BTreeMap<u64, Vec<String>>>>,
+    partitioned: Arc<std::sync::atomic::AtomicBool>,
+    target_id: u64,
+    target_node: NexusRaftNode,
+}
+
+impl DynamicTcpRaftNetworkClient {
+    async fn send_verified(&self, rpc: RaftWireRpc) -> Result<RaftWireResponse> {
+        if self.partitioned.load(Ordering::Acquire) {
+            anyhow::bail!("Node {} Raft transport is partitioned", self.local_node_id);
+        }
+        let sk = self
+            .active_sk_b64
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let env = SignedRaftEnvelope::sign(self.local_node_id, rpc, &sk)?;
+        let signed_resp = send_signed_raft_envelope_raw(&self.target_node.addr, &env).await?;
+        let mut pks = self
+            .peer_all_pubkeys
+            .read()
+            .ok()
+            .and_then(|g| g.get(&self.target_id).cloned())
+            .unwrap_or_default();
+        if !pks.contains(&self.target_node.ed25519_pubkey) {
+            pks.push(self.target_node.ed25519_pubkey.clone());
+        }
+        signed_resp.verify_and_decode_any(self.target_id, &pks)
+    }
+}
+
+impl RaftNetworkFactory<NexusRaftTypeConfig> for DynamicTcpRaftNetworkFactory {
+    type Network = DynamicTcpRaftNetworkClient;
+
+    async fn new_client(&mut self, target: u64, node: &NexusRaftNode) -> Self::Network {
+        DynamicTcpRaftNetworkClient {
+            local_node_id: self.local_node_id,
+            active_sk_b64: self.active_sk_b64.clone(),
+            peer_all_pubkeys: self.peer_all_pubkeys.clone(),
+            partitioned: self.partitioned.clone(),
+            target_id: target,
+            target_node: node.clone(),
+        }
+    }
+}
+
+impl RaftNetwork<NexusRaftTypeConfig> for DynamicTcpRaftNetworkClient {
+    async fn append_entries(
+        &mut self,
+        rpc: AppendEntriesRequest<NexusRaftTypeConfig>,
+        _option: RPCOption,
+    ) -> std::result::Result<
+        AppendEntriesResponse<u64>,
+        RPCError<u64, NexusRaftNode, RaftError<u64>>,
+    > {
+        match self.send_verified(RaftWireRpc::AppendEntries(rpc)).await {
+            Ok(RaftWireResponse::AppendEntries(res)) => res.map_err(|err| {
+                RPCError::RemoteError(RemoteError::new_with_node(
+                    self.target_id,
+                    self.target_node.clone(),
+                    err,
+                ))
+            }),
+            Ok(RaftWireResponse::AuthRejected { reason }) => Err(RPCError::Network(
+                NetworkError::new(&std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    reason,
+                )),
+            )),
+            Ok(other) => Err(RPCError::Network(NetworkError::new(&std::io::Error::other(
+                format!("Unexpected response: {:?}", other),
+            )))),
+            Err(e) => Err(RPCError::Unreachable(unreachable_err(e))),
+        }
+    }
+
+    async fn install_snapshot(
+        &mut self,
+        rpc: InstallSnapshotRequest<NexusRaftTypeConfig>,
+        _option: RPCOption,
+    ) -> std::result::Result<
+        InstallSnapshotResponse<u64>,
+        RPCError<u64, NexusRaftNode, RaftError<u64, InstallSnapshotError>>,
+    > {
+        match self.send_verified(RaftWireRpc::InstallSnapshot(rpc)).await {
+            Ok(RaftWireResponse::InstallSnapshot(res)) => res.map_err(|err| {
+                RPCError::RemoteError(RemoteError::new_with_node(
+                    self.target_id,
+                    self.target_node.clone(),
+                    err,
+                ))
+            }),
+            Ok(RaftWireResponse::AuthRejected { reason }) => Err(RPCError::Network(
+                NetworkError::new(&std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    reason,
+                )),
+            )),
+            Ok(other) => Err(RPCError::Network(NetworkError::new(&std::io::Error::other(
+                format!("Unexpected response: {:?}", other),
+            )))),
+            Err(e) => Err(RPCError::Unreachable(unreachable_err(e))),
+        }
+    }
+
+    async fn vote(
+        &mut self,
+        rpc: VoteRequest<u64>,
+        _option: RPCOption,
+    ) -> std::result::Result<VoteResponse<u64>, RPCError<u64, NexusRaftNode, RaftError<u64>>> {
+        match self.send_verified(RaftWireRpc::Vote(rpc)).await {
+            Ok(RaftWireResponse::Vote(res)) => res.map_err(|err| {
+                RPCError::RemoteError(RemoteError::new_with_node(
+                    self.target_id,
+                    self.target_node.clone(),
+                    err,
+                ))
+            }),
+            Ok(RaftWireResponse::AuthRejected { reason }) => Err(RPCError::Network(
+                NetworkError::new(&std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    reason,
+                )),
+            )),
+            Ok(other) => Err(RPCError::Network(NetworkError::new(&std::io::Error::other(
+                format!("Unexpected response: {:?}", other),
+            )))),
+            Err(e) => Err(RPCError::Unreachable(unreachable_err(e))),
+        }
     }
 }
 
@@ -1607,16 +2398,25 @@ impl IrohRaftNetworkClient {
         .await
         .context("Iroh OpenRaft connect timeout")??;
 
-        if let Some(ref expected_iroh_id) = self.target_node.iroh_endpoint_id {
-            let actual = conn.remote_id().to_string();
-            if actual != *expected_iroh_id {
-                anyhow::bail!(
-                    "Iroh peer identity mismatch for Raft node {}: expected EndpointId '{}', got '{}'",
-                    self.target_id,
-                    expected_iroh_id,
-                    actual
-                );
-            }
+        let expected_iroh_id = self
+            .target_node
+            .iroh_endpoint_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                anyhow!(
+                    "Refusing Iroh Raft connection to node {}: missing enrolled iroh_endpoint_id (fail-closed)",
+                    self.target_id
+                )
+            })?;
+        let actual = conn.remote_id().to_string();
+        if actual != expected_iroh_id {
+            anyhow::bail!(
+                "Iroh peer identity mismatch for Raft node {}: expected EndpointId '{}', got '{}'",
+                self.target_id,
+                expected_iroh_id,
+                actual
+            );
         }
 
         let (mut send, mut recv) = conn.open_bi().await?;
@@ -1660,6 +2460,357 @@ impl RaftNetworkFactory<NexusRaftTypeConfig> for IrohRaftNetworkFactory {
 
 #[cfg(feature = "storage-p2p")]
 impl RaftNetwork<NexusRaftTypeConfig> for IrohRaftNetworkClient {
+    async fn append_entries(
+        &mut self,
+        rpc: AppendEntriesRequest<NexusRaftTypeConfig>,
+        _option: RPCOption,
+    ) -> std::result::Result<
+        AppendEntriesResponse<u64>,
+        RPCError<u64, NexusRaftNode, RaftError<u64>>,
+    > {
+        match self.send_verified(RaftWireRpc::AppendEntries(rpc)).await {
+            Ok(RaftWireResponse::AppendEntries(res)) => res.map_err(|err| {
+                RPCError::RemoteError(RemoteError::new_with_node(
+                    self.target_id,
+                    self.target_node.clone(),
+                    err,
+                ))
+            }),
+            Ok(RaftWireResponse::AuthRejected { reason }) => Err(RPCError::Network(
+                NetworkError::new(&std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    reason,
+                )),
+            )),
+            Ok(other) => Err(RPCError::Network(NetworkError::new(&std::io::Error::other(
+                format!("Unexpected response: {:?}", other),
+            )))),
+            Err(e) => Err(RPCError::Unreachable(unreachable_err(e))),
+        }
+    }
+
+    async fn install_snapshot(
+        &mut self,
+        rpc: InstallSnapshotRequest<NexusRaftTypeConfig>,
+        _option: RPCOption,
+    ) -> std::result::Result<
+        InstallSnapshotResponse<u64>,
+        RPCError<u64, NexusRaftNode, RaftError<u64, InstallSnapshotError>>,
+    > {
+        match self.send_verified(RaftWireRpc::InstallSnapshot(rpc)).await {
+            Ok(RaftWireResponse::InstallSnapshot(res)) => res.map_err(|err| {
+                RPCError::RemoteError(RemoteError::new_with_node(
+                    self.target_id,
+                    self.target_node.clone(),
+                    err,
+                ))
+            }),
+            Ok(RaftWireResponse::AuthRejected { reason }) => Err(RPCError::Network(
+                NetworkError::new(&std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    reason,
+                )),
+            )),
+            Ok(other) => Err(RPCError::Network(NetworkError::new(&std::io::Error::other(
+                format!("Unexpected response: {:?}", other),
+            )))),
+            Err(e) => Err(RPCError::Unreachable(unreachable_err(e))),
+        }
+    }
+
+    async fn vote(
+        &mut self,
+        rpc: VoteRequest<u64>,
+        _option: RPCOption,
+    ) -> std::result::Result<VoteResponse<u64>, RPCError<u64, NexusRaftNode, RaftError<u64>>> {
+        match self.send_verified(RaftWireRpc::Vote(rpc)).await {
+            Ok(RaftWireResponse::Vote(res)) => res.map_err(|err| {
+                RPCError::RemoteError(RemoteError::new_with_node(
+                    self.target_id,
+                    self.target_node.clone(),
+                    err,
+                ))
+            }),
+            Ok(RaftWireResponse::AuthRejected { reason }) => Err(RPCError::Network(
+                NetworkError::new(&std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    reason,
+                )),
+            )),
+            Ok(other) => Err(RPCError::Network(NetworkError::new(&std::io::Error::other(
+                format!("Unexpected response: {:?}", other),
+            )))),
+            Err(e) => Err(RPCError::Unreachable(unreachable_err(e))),
+        }
+    }
+}
+
+/// Production daemon Iroh/QUIC OpenRaft protocol handler with dynamic key rotation,
+/// follower freshness tracking, and partition injection support.
+#[cfg(feature = "storage-p2p")]
+#[derive(Clone)]
+pub struct IrohDaemonOpenRaftProtocol {
+    pub local_node_id: u64,
+    pub active_sk_b64: Arc<RwLock<String>>,
+    pub raft: NexusRaft,
+    pub peer_pubkeys: Arc<RwLock<BTreeMap<u64, String>>>,
+    pub peer_all_pubkeys: Arc<RwLock<BTreeMap<u64, Vec<String>>>>,
+    pub peer_iroh_ids: Arc<RwLock<BTreeMap<iroh::EndpointId, u64>>>,
+    pub freshness: Arc<ConsensusFreshnessTracker>,
+    pub partitioned: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(feature = "storage-p2p")]
+impl std::fmt::Debug for IrohDaemonOpenRaftProtocol {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IrohDaemonOpenRaftProtocol")
+            .field("local_node_id", &self.local_node_id)
+            .finish()
+    }
+}
+
+#[cfg(feature = "storage-p2p")]
+impl iroh::protocol::ProtocolHandler for IrohDaemonOpenRaftProtocol {
+    async fn accept(
+        &self,
+        connection: iroh::endpoint::Connection,
+    ) -> std::result::Result<(), iroh::protocol::AcceptError> {
+        if self.partitioned.load(Ordering::Acquire) {
+            return Err(iroh::protocol::AcceptError::from_err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "Node Iroh OpenRaft transport partitioned",
+            )));
+        }
+        let remote_id = connection.remote_id();
+        let auth_nid = self
+            .peer_iroh_ids
+            .read()
+            .ok()
+            .and_then(|g| g.get(&remote_id).copied())
+            .ok_or_else(|| {
+                iroh::protocol::AcceptError::from_err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "Unauthorized Iroh EndpointId '{}' rejected by OpenRaft protocol",
+                        remote_id
+                    ),
+                ))
+            })?;
+
+        let (mut send, mut recv) =
+            tokio::time::timeout(Duration::from_secs(3), connection.accept_bi())
+                .await
+                .map_err(|_| {
+                    iroh::protocol::AcceptError::from_err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "Iroh OpenRaft accept_bi timeout",
+                    ))
+                })??;
+
+        let mut hlen = [0u8; 4];
+        recv.read_exact(&mut hlen).await.map_err(|e| {
+            iroh::protocol::AcceptError::from_err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                e.to_string(),
+            ))
+        })?;
+        let frame_len = u32::from_be_bytes(hlen) as usize;
+        if frame_len == 0 || frame_len > MAX_RAFT_FRAME_BYTES {
+            return Err(iroh::protocol::AcceptError::from_err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Invalid Iroh OpenRaft frame length",
+            )));
+        }
+        let mut buf = vec![0u8; frame_len];
+        recv.read_exact(&mut buf).await.map_err(|e| {
+            iroh::protocol::AcceptError::from_err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                e.to_string(),
+            ))
+        })?;
+
+        let sk = self
+            .active_sk_b64
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let reply_bytes = dispatch_signed_raft_request_full(
+            self.local_node_id,
+            &sk,
+            &self.raft,
+            &self.peer_pubkeys,
+            Some(&self.peer_all_pubkeys),
+            Some(&self.freshness),
+            &buf,
+            Some(auth_nid),
+        )
+        .await
+        .map_err(|e| {
+            iroh::protocol::AcceptError::from_err(std::io::Error::other(e.to_string()))
+        })?;
+
+        send.write_all(&(reply_bytes.len() as u32).to_be_bytes())
+            .await
+            .map_err(|e| {
+                iroh::protocol::AcceptError::from_err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    e.to_string(),
+                ))
+            })?;
+        send.write_all(&reply_bytes).await.map_err(|e| {
+            iroh::protocol::AcceptError::from_err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                e.to_string(),
+            ))
+        })?;
+        let _ = send.finish();
+        let _ = tokio::time::timeout(Duration::from_secs(3), send.stopped()).await;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "storage-p2p")]
+#[derive(Clone)]
+pub struct IrohDaemonRaftNetworkFactory {
+    pub local_node_id: u64,
+    pub active_sk_b64: Arc<RwLock<String>>,
+    pub endpoint: iroh::Endpoint,
+    pub peer_addrs: Arc<RwLock<BTreeMap<u64, iroh::EndpointAddr>>>,
+    pub peer_all_pubkeys: Arc<RwLock<BTreeMap<u64, Vec<String>>>>,
+    pub peer_iroh_ids: Arc<RwLock<BTreeMap<iroh::EndpointId, u64>>>,
+    pub partitioned: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(feature = "storage-p2p")]
+pub struct IrohDaemonRaftNetworkClient {
+    local_node_id: u64,
+    active_sk_b64: Arc<RwLock<String>>,
+    endpoint: iroh::Endpoint,
+    peer_addrs: Arc<RwLock<BTreeMap<u64, iroh::EndpointAddr>>>,
+    peer_all_pubkeys: Arc<RwLock<BTreeMap<u64, Vec<String>>>>,
+    peer_iroh_ids: Arc<RwLock<BTreeMap<iroh::EndpointId, u64>>>,
+    partitioned: Arc<std::sync::atomic::AtomicBool>,
+    target_id: u64,
+    target_node: NexusRaftNode,
+}
+
+#[cfg(feature = "storage-p2p")]
+impl IrohDaemonRaftNetworkClient {
+    async fn send_verified(&self, rpc: RaftWireRpc) -> Result<RaftWireResponse> {
+        if self.partitioned.load(Ordering::Acquire) {
+            anyhow::bail!("Node {} Iroh Raft transport partitioned", self.local_node_id);
+        }
+        let sk = self
+            .active_sk_b64
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let env = SignedRaftEnvelope::sign(self.local_node_id, rpc, &sk)?;
+        let payload = serde_json::to_vec(&env)?;
+
+        // Fail closed if peer has no enrolled Iroh EndpointId!
+        let enrolled_expected_id = self
+            .target_node
+            .iroh_endpoint_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                anyhow!(
+                    "Refusing Iroh Raft RPC to node {}: missing enrolled iroh_endpoint_id (fail-closed)",
+                    self.target_id
+                )
+            })?;
+
+        let target_addr = self
+            .peer_addrs
+            .read()
+            .ok()
+            .and_then(|g| g.get(&self.target_id).cloned())
+            .ok_or_else(|| {
+                anyhow!(
+                    "No Iroh EndpointAddr registered for Raft node {}",
+                    self.target_id
+                )
+            })?;
+
+        let conn = tokio::time::timeout(
+            Duration::from_secs(3),
+            self.endpoint.connect(target_addr, OPENRAFT_ALPN),
+        )
+        .await
+        .context("Iroh OpenRaft connect timeout")??;
+
+        let remote_id = conn.remote_id();
+        let authorized_remote = remote_id.to_string() == enrolled_expected_id
+            || self
+                .peer_iroh_ids
+                .read()
+                .ok()
+                .and_then(|g| g.get(&remote_id).copied())
+                == Some(self.target_id);
+        if !authorized_remote {
+            anyhow::bail!(
+                "Iroh peer identity mismatch for Raft node {}: expected '{}', got '{}'",
+                self.target_id,
+                enrolled_expected_id,
+                remote_id
+            );
+        }
+
+        let (mut send, mut recv) = conn.open_bi().await?;
+        send.write_all(&(payload.len() as u32).to_be_bytes())
+            .await?;
+        send.write_all(&payload).await?;
+        let _ = send.finish();
+
+        let mut rlen = [0u8; 4];
+        tokio::time::timeout(Duration::from_secs(3), recv.read_exact(&mut rlen))
+            .await
+            .context("Iroh OpenRaft response header timeout")??;
+        let resp_len = u32::from_be_bytes(rlen) as usize;
+        if resp_len == 0 || resp_len > MAX_RAFT_FRAME_BYTES {
+            anyhow::bail!("Invalid Iroh OpenRaft response frame length {}", resp_len);
+        }
+        let mut rbuf = vec![0u8; resp_len];
+        tokio::time::timeout(Duration::from_secs(3), recv.read_exact(&mut rbuf))
+            .await
+            .context("Iroh OpenRaft response body timeout")??;
+
+        let signed_resp: SignedRaftResponseEnvelope = serde_json::from_slice(&rbuf)?;
+        let mut pks = self
+            .peer_all_pubkeys
+            .read()
+            .ok()
+            .and_then(|g| g.get(&self.target_id).cloned())
+            .unwrap_or_default();
+        if !pks.contains(&self.target_node.ed25519_pubkey) {
+            pks.push(self.target_node.ed25519_pubkey.clone());
+        }
+        signed_resp.verify_and_decode_any(self.target_id, &pks)
+    }
+}
+
+#[cfg(feature = "storage-p2p")]
+impl RaftNetworkFactory<NexusRaftTypeConfig> for IrohDaemonRaftNetworkFactory {
+    type Network = IrohDaemonRaftNetworkClient;
+
+    async fn new_client(&mut self, target: u64, node: &NexusRaftNode) -> Self::Network {
+        IrohDaemonRaftNetworkClient {
+            local_node_id: self.local_node_id,
+            active_sk_b64: self.active_sk_b64.clone(),
+            endpoint: self.endpoint.clone(),
+            peer_addrs: self.peer_addrs.clone(),
+            peer_all_pubkeys: self.peer_all_pubkeys.clone(),
+            peer_iroh_ids: self.peer_iroh_ids.clone(),
+            partitioned: self.partitioned.clone(),
+            target_id: target,
+            target_node: node.clone(),
+        }
+    }
+}
+
+#[cfg(feature = "storage-p2p")]
+impl RaftNetwork<NexusRaftTypeConfig> for IrohDaemonRaftNetworkClient {
     async fn append_entries(
         &mut self,
         rpc: AppendEntriesRequest<NexusRaftTypeConfig>,
@@ -1813,6 +2964,234 @@ impl OpenRaftProtoNode {
     pub async fn shutdown(self) {
         let _ = self.raft.shutdown().await;
         self.server_task.abort();
+    }
+}
+
+/// Daemon-embedded OpenRaft runtime handle mounted on the node's shared `<data_dir>/state.db`.
+/// Uses encrypted mutual-identity Iroh/QUIC when `storage-p2p` + Iroh peers are configured, and
+/// authenticated TCP in minimal `core` builds.
+pub struct OpenRaftDaemonHandle {
+    pub node_id: u64,
+    pub raft: NexusRaft,
+    pub state_machine: RedbRaftStateMachine,
+    pub peer_pubkeys: Arc<RwLock<BTreeMap<u64, String>>>,
+    pub peer_all_pubkeys: Arc<RwLock<BTreeMap<u64, Vec<String>>>>,
+    pub active_sk_b64: Arc<RwLock<String>>,
+    pub freshness: Arc<ConsensusFreshnessTracker>,
+    pub partitioned: Arc<std::sync::atomic::AtomicBool>,
+    pub raft_listen_addr: String,
+    pub using_iroh_transport: bool,
+    #[cfg(feature = "storage-p2p")]
+    pub iroh_router: tokio::sync::Mutex<Option<iroh::protocol::Router>>,
+    #[cfg(feature = "storage-p2p")]
+    pub iroh_endpoint: Option<iroh::Endpoint>,
+    server_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl OpenRaftDaemonHandle {
+    /// Start an embedded OpenRaft runtime on the daemon's shared `Arc<RedbDatabase>` using
+    /// authenticated TCP transport (minimal `core` profile or when Iroh endpoints aren't provisioned).
+    pub async fn start_tcp_on_shared_db(
+        node_id: u64,
+        listen_addr: &str,
+        db: Arc<RedbDatabase>,
+        local_sk_b64: String,
+        initial_peer_pubkeys: BTreeMap<u64, String>,
+        snapshot_threshold: u64,
+    ) -> Result<Self> {
+        ensure_raft_tables(&db)?;
+        let peer_pubkeys = Arc::new(RwLock::new(initial_peer_pubkeys.clone()));
+        let peer_all_pubkeys = Arc::new(RwLock::new(
+            initial_peer_pubkeys
+                .into_iter()
+                .map(|(k, v)| (k, vec![v]))
+                .collect(),
+        ));
+        let active_sk_b64 = Arc::new(RwLock::new(local_sk_b64));
+        let freshness = Arc::new(ConsensusFreshnessTracker::new());
+        let partitioned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let log_store = RedbRaftLogStore::new(db.clone());
+        let state_machine = RedbRaftStateMachine::new(db, peer_pubkeys.clone())
+            .with_peer_all_pubkeys(peer_all_pubkeys.clone());
+
+        let mut cfg = openraft::Config {
+            heartbeat_interval: 150,
+            election_timeout_min: 350,
+            election_timeout_max: 650,
+            snapshot_policy: openraft::SnapshotPolicy::LogsSinceLast(snapshot_threshold.max(10)),
+            max_in_snapshot_log_to_keep: 4,
+            ..Default::default()
+        };
+        cfg = cfg.validate()?;
+
+        let net = DynamicTcpRaftNetworkFactory {
+            local_node_id: node_id,
+            active_sk_b64: active_sk_b64.clone(),
+            peer_all_pubkeys: peer_all_pubkeys.clone(),
+            partitioned: partitioned.clone(),
+        };
+        let raft = NexusRaft::new(node_id, Arc::new(cfg), net, log_store, state_machine.clone())
+            .await
+            .map_err(|e| anyhow!("Failed creating daemon OpenRaft node {}: {}", node_id, e))?;
+
+        let listener = TcpListener::bind(listen_addr)
+            .await
+            .with_context(|| format!("Failed binding OpenRaft listener on {}", listen_addr))?;
+        let actual_addr = listener.local_addr()?.to_string();
+        let server_task = tokio::spawn(serve_authenticated_raft_listener_full(
+            listener,
+            node_id,
+            active_sk_b64.clone(),
+            raft.clone(),
+            peer_pubkeys.clone(),
+            Some(peer_all_pubkeys.clone()),
+            Some(freshness.clone()),
+            Some(partitioned.clone()),
+        ));
+
+        Ok(Self {
+            node_id,
+            raft,
+            state_machine,
+            peer_pubkeys,
+            peer_all_pubkeys,
+            active_sk_b64,
+            freshness,
+            partitioned,
+            raft_listen_addr: actual_addr,
+            using_iroh_transport: false,
+            #[cfg(feature = "storage-p2p")]
+            iroh_router: tokio::sync::Mutex::new(None),
+            #[cfg(feature = "storage-p2p")]
+            iroh_endpoint: None,
+            server_task: std::sync::Mutex::new(Some(server_task)),
+        })
+    }
+
+    /// Start an embedded OpenRaft runtime on the daemon's shared `Arc<RedbDatabase>` over
+    /// **production encrypted mutual-identity Iroh/QUIC** (`IrohOpenRaftProtocol` + `IrohRaftNetworkFactory`).
+    #[cfg(feature = "storage-p2p")]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_iroh_on_shared_db(
+        node_id: u64,
+        db: Arc<RedbDatabase>,
+        local_sk_b64: String,
+        endpoint: iroh::Endpoint,
+        initial_peer_pubkeys: BTreeMap<u64, String>,
+        initial_peer_addrs: BTreeMap<u64, iroh::EndpointAddr>,
+        initial_peer_iroh_ids: BTreeMap<iroh::EndpointId, u64>,
+        snapshot_threshold: u64,
+    ) -> Result<Self> {
+        ensure_raft_tables(&db)?;
+        let peer_pubkeys = Arc::new(RwLock::new(initial_peer_pubkeys.clone()));
+        let peer_all_pubkeys = Arc::new(RwLock::new(
+            initial_peer_pubkeys
+                .into_iter()
+                .map(|(k, v)| (k, vec![v]))
+                .collect(),
+        ));
+        let peer_iroh_ids = Arc::new(RwLock::new(initial_peer_iroh_ids));
+        let peer_addrs = Arc::new(RwLock::new(initial_peer_addrs));
+        let active_sk_b64 = Arc::new(RwLock::new(local_sk_b64.clone()));
+        let freshness = Arc::new(ConsensusFreshnessTracker::new());
+        let partitioned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let log_store = RedbRaftLogStore::new(db.clone());
+        let state_machine = RedbRaftStateMachine::new(db, peer_pubkeys.clone())
+            .with_peer_all_pubkeys(peer_all_pubkeys.clone())
+            .with_peer_iroh_ids(peer_iroh_ids.clone());
+
+        let mut cfg = openraft::Config {
+            heartbeat_interval: 150,
+            election_timeout_min: 350,
+            election_timeout_max: 650,
+            snapshot_policy: openraft::SnapshotPolicy::LogsSinceLast(snapshot_threshold.max(10)),
+            max_in_snapshot_log_to_keep: 4,
+            ..Default::default()
+        };
+        cfg = cfg.validate()?;
+
+        let net = IrohDaemonRaftNetworkFactory {
+            local_node_id: node_id,
+            active_sk_b64: active_sk_b64.clone(),
+            endpoint: endpoint.clone(),
+            peer_addrs,
+            peer_all_pubkeys: peer_all_pubkeys.clone(),
+            peer_iroh_ids: peer_iroh_ids.clone(),
+            partitioned: partitioned.clone(),
+        };
+        let raft = NexusRaft::new(node_id, Arc::new(cfg), net, log_store, state_machine.clone())
+            .await
+            .map_err(|e| anyhow!("Failed creating Iroh OpenRaft node {}: {}", node_id, e))?;
+
+        let proto = IrohDaemonOpenRaftProtocol {
+            local_node_id: node_id,
+            active_sk_b64: active_sk_b64.clone(),
+            raft: raft.clone(),
+            peer_pubkeys: peer_pubkeys.clone(),
+            peer_all_pubkeys: peer_all_pubkeys.clone(),
+            peer_iroh_ids,
+            freshness: freshness.clone(),
+            partitioned: partitioned.clone(),
+        };
+        let ep_id_str = format!("iroh://{}", endpoint.id());
+        let router = iroh::protocol::Router::builder(endpoint.clone())
+            .accept(OPENRAFT_ALPN, proto)
+            .spawn();
+
+        Ok(Self {
+            node_id,
+            raft,
+            state_machine,
+            peer_pubkeys,
+            peer_all_pubkeys,
+            active_sk_b64,
+            freshness,
+            partitioned,
+            raft_listen_addr: ep_id_str,
+            using_iroh_transport: true,
+            iroh_router: tokio::sync::Mutex::new(Some(router)),
+            iroh_endpoint: Some(endpoint),
+            server_task: std::sync::Mutex::new(None),
+        })
+    }
+
+    pub async fn check_freshness(
+        &self,
+        max_stale_ms: u64,
+    ) -> std::result::Result<QuorumFreshnessStatus, String> {
+        check_quorum_freshness(&self.raft, &self.freshness, max_stale_ms).await
+    }
+
+    /// Update this node's active outbound/response Ed25519 signing key after a committed key rotation.
+    pub fn set_active_signing_key(&self, new_sk_b64: String) {
+        if let Ok(mut g) = self.active_sk_b64.write() {
+            *g = new_sk_b64;
+        }
+    }
+
+    /// Shut down Raft AND release the bound TCP listener / Iroh router cleanly (works through `Arc`).
+    pub async fn shutdown_in_place(&self) {
+        let _ = self.raft.shutdown().await;
+        if let Ok(mut guard) = self.server_task.lock() {
+            if let Some(t) = guard.take() {
+                t.abort();
+            }
+        }
+        #[cfg(feature = "storage-p2p")]
+        {
+            if let Some(r) = self.iroh_router.lock().await.take() {
+                let _ = r.shutdown().await;
+            }
+            if let Some(ref ep) = self.iroh_endpoint {
+                ep.close().await;
+            }
+        }
+    }
+
+    pub async fn shutdown(self) {
+        self.shutdown_in_place().await;
     }
 }
 

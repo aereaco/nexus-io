@@ -813,26 +813,30 @@ impl ArtifactManager {
         Ok(bytes.len() as u64)
     }
 
-    /// Publish a brand-new OCI 1.1 artifact (WASM component, container image, VM disk, config, or
-    /// deployment) directly into verified CAS, with optional Ed25519 IAM provenance signature.
-    pub async fn publish_artifact(
-        &self,
-        reference: Option<String>,
+    /// Compute the exact canonical OCI 1.1 manifest bytes and `DualDigest` offline (without
+    /// writing anything to `CasStore`) so external signers can compute & sign the manifest
+    /// before uploading.
+    pub fn build_canonical_manifest_staged(
         artifact_type: Option<String>,
-        config_media_type: String,
-        config_bytes: Bytes,
-        layers: Vec<PublishLayerInput>,
-        annotations: BTreeMap<String, String>,
-        provenance_signer: Option<(&str, &str, &str, &str)>, // (key_id, org_id, pubkey_hex, privkey_hex)
-    ) -> Result<ArtifactRecord> {
-        // 1. Ingest config blob (deduplicated).
-        let cfg_report = self
-            .ingest_blob_stream(config_bytes.as_ref(), None, None)
-            .await?;
+        config_media_type: &str,
+        config_bytes: &[u8],
+        layers: &[PublishLayerInput],
+        annotations: &BTreeMap<String, String>,
+        max_blob_bytes: u64,
+        max_manifest_bytes: u64,
+    ) -> Result<(OciImageManifest, Vec<u8>, DualDigest, DualDigest, Vec<VerifiedLayerRecord>)> {
+        if config_bytes.len() as u64 > max_blob_bytes {
+            anyhow::bail!(
+                "Artifact config exceeds max_blob_bytes ({} > {})",
+                config_bytes.len(),
+                max_blob_bytes
+            );
+        }
+        let cfg_dual = DualDigest::compute_bytes(config_bytes);
         let config_desc = OciDescriptor {
-            media_type: config_media_type.clone(),
-            digest: cfg_report.digest.oci_digest().to_string(),
-            size: cfg_report.digest.size,
+            media_type: config_media_type.to_string(),
+            digest: cfg_dual.oci_digest().to_string(),
+            size: cfg_dual.size,
             urls: None,
             annotations: None,
             data: None,
@@ -840,17 +844,21 @@ impl ArtifactManager {
             platform: None,
         };
 
-        // 2. Ingest all layers (streaming + deduplicated).
         let mut layer_descs = Vec::with_capacity(layers.len());
         let mut layer_records = Vec::with_capacity(layers.len());
         for layer in layers {
-            let rep = self
-                .ingest_blob_stream(layer.data.as_ref(), None, None)
-                .await?;
+            if layer.data.len() as u64 > max_blob_bytes {
+                anyhow::bail!(
+                    "Artifact layer exceeds max_blob_bytes ({} > {})",
+                    layer.data.len(),
+                    max_blob_bytes
+                );
+            }
+            let dual = DualDigest::compute_bytes(&layer.data);
             layer_descs.push(OciDescriptor {
                 media_type: layer.media_type.clone(),
-                digest: rep.digest.oci_digest().to_string(),
-                size: rep.digest.size,
+                digest: dual.oci_digest().to_string(),
+                size: dual.size,
                 urls: None,
                 annotations: if layer.annotations.is_empty() {
                     None
@@ -862,17 +870,16 @@ impl ArtifactManager {
                 platform: None,
             });
             layer_records.push(VerifiedLayerRecord {
-                media_type: layer.media_type,
-                digest: rep.digest,
-                annotations: layer.annotations,
+                media_type: layer.media_type.clone(),
+                digest: dual,
+                annotations: layer.annotations.clone(),
             });
         }
 
-        // 3. Serialize canonical OCI 1.1 manifest and ingest it into CAS.
         let manifest = OciImageManifest {
             schema_version: 2,
             media_type: Some(OCI_IMAGE_MANIFEST_MEDIA_TYPE.to_string()),
-            artifact_type: artifact_type.clone(),
+            artifact_type,
             config: config_desc,
             layers: layer_descs,
             subject: None,
@@ -883,33 +890,117 @@ impl ArtifactManager {
             },
         };
         let manifest_bytes = serde_json::to_vec(&manifest)?;
-        let manifest_rep = self
-            .ingest_blob_stream(
-                manifest_bytes.as_slice(),
-                None,
-                Some(self.policy.max_manifest_bytes),
-            )
-            .await?;
+        if manifest_bytes.len() as u64 > max_manifest_bytes {
+            anyhow::bail!(
+                "Canonical OCI manifest exceeds max_manifest_bytes ({} > {})",
+                manifest_bytes.len(),
+                max_manifest_bytes
+            );
+        }
+        let manifest_dual = DualDigest::compute_bytes(&manifest_bytes);
+        Ok((manifest, manifest_bytes, manifest_dual, cfg_dual, layer_records))
+    }
 
-        // 4. Sign (if signer provided) and verify against ArtifactTrustPolicy.
+    /// Publish a brand-new OCI 1.1 artifact directly into verified CAS, verifying provenance
+    /// **BEFORE** writing ANY blob or catalog entry to `CasStore`!
+    #[allow(clippy::too_many_arguments)]
+    pub async fn publish_artifact(
+        &self,
+        reference: Option<String>,
+        artifact_type: Option<String>,
+        config_media_type: String,
+        config_bytes: Bytes,
+        layers: Vec<PublishLayerInput>,
+        annotations: BTreeMap<String, String>,
+        provenance_signer: Option<(&str, &str, &str, &str)>, // (key_id, org_id, pubkey_hex, privkey_hex)
+    ) -> Result<ArtifactRecord> {
+        let (_, _, manifest_dual, _, _) = Self::build_canonical_manifest_staged(
+            artifact_type.clone(),
+            &config_media_type,
+            &config_bytes,
+            &layers,
+            &annotations,
+            self.policy.max_blob_bytes,
+            self.policy.max_manifest_bytes,
+        )?;
         let provenance = if let Some((key_id, org_id, pk, sk)) = provenance_signer {
             Some(ArtifactSignatureEnvelope::sign(
                 key_id,
                 org_id,
                 pk,
                 sk,
-                &manifest_rep.digest.oci_digest(),
+                &manifest_dual.oci_digest(),
             )?)
         } else {
             None
         };
+        self.publish_artifact_with_envelope(
+            reference,
+            artifact_type,
+            config_media_type,
+            config_bytes,
+            layers,
+            annotations,
+            provenance,
+        )
+        .await
+    }
+
+    /// Publish an OCI 1.1 artifact with an externally-supplied `ArtifactSignatureEnvelope`.
+    ///
+    /// Strict verify-before-store order (Workstream B3):
+    /// 1. Validate size bounds & compute canonical manifest + all layer/config digests in staging.
+    /// 2. Verify signer identity, revocation status, `(org_id, artifact_type)` scope, and Ed25519
+    ///    signature against the canonical manifest digest.
+    /// 3. ONLY AFTER verification succeeds: ingest config, layers, manifest, and durable record
+    ///    into `CasStore` & `ArtifactCatalog`. Any failure leaves ZERO unverified blobs or catalog entries.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn publish_artifact_with_envelope(
+        &self,
+        reference: Option<String>,
+        artifact_type: Option<String>,
+        config_media_type: String,
+        config_bytes: Bytes,
+        layers: Vec<PublishLayerInput>,
+        annotations: BTreeMap<String, String>,
+        provenance: Option<ArtifactSignatureEnvelope>,
+    ) -> Result<ArtifactRecord> {
+        // 1. Bounded staging + canonical manifest assembly (ZERO writes to CasStore yet!).
+        let (manifest, manifest_bytes, manifest_dual, _cfg_dual, layer_records) =
+            Self::build_canonical_manifest_staged(
+                artifact_type.clone(),
+                &config_media_type,
+                &config_bytes,
+                &layers,
+                &annotations,
+                self.policy.max_blob_bytes,
+                self.policy.max_manifest_bytes,
+            )?;
+
+        // 2. Verify provenance BEFORE touching CasStore or ArtifactCatalog!
         self.policy.verify_provenance_scoped(
-            &manifest_rep.digest,
+            &manifest_dual,
             artifact_type.as_deref(),
             provenance.as_ref(),
         )?;
 
-        // 5. Persist durable ArtifactRecord & update catalog.
+        // 3. Verification succeeded -> commit verified config, layers, manifest, and durable record!
+        let cfg_report = self
+            .ingest_blob_stream(config_bytes.as_ref(), None, None)
+            .await?;
+        for layer in layers {
+            let _ = self
+                .ingest_blob_stream(layer.data.as_ref(), None, None)
+                .await?;
+        }
+        let manifest_rep = self
+            .ingest_blob_stream(
+                manifest_bytes.as_slice(),
+                Some(&manifest_dual.oci_digest()),
+                Some(self.policy.max_manifest_bytes),
+            )
+            .await?;
+
         let kind = ArtifactKind::classify(&manifest);
         let record = ArtifactRecord {
             reference,
@@ -953,28 +1044,44 @@ impl ArtifactManager {
         let expected_manifest_digest = ArtifactDigest::parse(&manifest_desc.digest)?;
 
         let manifest_path = oci_layout_blob_path(layout_dir, &expected_manifest_digest);
-        let manifest_file = tokio::fs::File::open(&manifest_path)
+        let manifest_meta = tokio::fs::metadata(&manifest_path)
             .await
             .with_context(|| format!("Missing manifest blob '{}'", manifest_path.display()))?;
+        if manifest_meta.len() > self.policy.max_manifest_bytes {
+            anyhow::bail!(
+                "OCI layout manifest exceeds max_manifest_bytes ({} > {})",
+                manifest_meta.len(),
+                self.policy.max_manifest_bytes
+            );
+        }
+        let manifest_raw = tokio::fs::read(&manifest_path)
+            .await
+            .with_context(|| format!("Failed reading manifest blob '{}'", manifest_path.display()))?;
+        let manifest_dual = DualDigest::compute_bytes(&manifest_raw);
+        if !manifest_dual.matches(&expected_manifest_digest) {
+            anyhow::bail!(
+                "OCI layout manifest digest mismatch: expected {}, got {}",
+                expected_manifest_digest,
+                manifest_dual.oci_digest()
+            );
+        }
+        let manifest: OciImageManifest = serde_json::from_slice(&manifest_raw)
+            .context("Failed parsing OCI image manifest JSON")?;
+
+        // Verify provenance BEFORE ingesting manifest, config, or layers into CasStore!
+        self.policy.verify_provenance_scoped(
+            &manifest_dual,
+            manifest.artifact_type.as_deref(),
+            provenance.as_ref(),
+        )?;
+
         let manifest_rep = self
             .ingest_blob_stream(
-                manifest_file,
+                manifest_raw.as_slice(),
                 Some(&expected_manifest_digest),
                 Some(self.policy.max_manifest_bytes),
             )
             .await?;
-
-        let manifest_raw = self
-            .get_verified_blob_bytes(&manifest_rep.digest.cas_digest())
-            .await?;
-        let manifest: OciImageManifest = serde_json::from_slice(&manifest_raw)
-            .context("Failed parsing OCI image manifest JSON")?;
-
-        self.policy.verify_provenance_scoped(
-            &manifest_rep.digest,
-            manifest.artifact_type.as_deref(),
-            provenance.as_ref(),
-        )?;
 
         // Ingest config blob.
         let cfg_expected = ArtifactDigest::parse(&manifest.config.digest)?;
