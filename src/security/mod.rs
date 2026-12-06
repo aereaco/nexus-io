@@ -421,11 +421,26 @@ pub fn current_windows_user_sid() -> Result<String> {
     Ok(sid)
 }
 
-/// Apply owner-only restrictive NTFS ACL on Windows: disable inheritance and remove all
-/// inherited/group ACEs, granting Full Control ONLY to the current user SID.
+/// Apply owner-only restrictive NTFS ACL on Windows: reset any pre-existing explicit ACEs,
+/// disable inheritance, and grant Full Control ONLY to the current user SID.
 #[cfg(windows)]
 pub fn enforce_windows_owner_only_acl(path: &Path) -> Result<()> {
     let sid = current_windows_user_sid()?;
+    // 1. Reset any pre-existing explicit ACEs (important when overwriting an existing secret file!).
+    let reset = std::process::Command::new("icacls")
+        .arg(path)
+        .arg("/reset")
+        .output()
+        .with_context(|| format!("Failed running `icacls /reset` on '{}'", path.display()))?;
+    if !reset.status.success() {
+        anyhow::bail!(
+            "`icacls /reset` failed on '{}': stdout={} stderr={}",
+            path.display(),
+            String::from_utf8_lossy(&reset.stdout),
+            String::from_utf8_lossy(&reset.stderr)
+        );
+    }
+    // 2. Strip all inherited ACEs and grant Full Control exclusively to the current user SID.
     let grant_arg = format!("*{}:(F)", sid);
     let out = std::process::Command::new("icacls")
         .arg(path)
@@ -443,10 +458,27 @@ pub fn enforce_windows_owner_only_acl(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Verify empirically that a secret file on Windows has NO `Everyone`, `BUILTIN\Users`, or
-/// `NT AUTHORITY\Authenticated Users` ACEs and contains an explicit ACE for the current user.
+/// Resolve the current Windows user's `DOMAIN\User` name (lowercase) for complete DACL inspection.
+#[cfg(windows)]
+fn current_windows_user_account() -> Result<String> {
+    let out = std::process::Command::new("whoami")
+        .output()
+        .context("Failed executing `whoami`")?;
+    if !out.status.success() {
+        anyhow::bail!("`whoami` failed: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .to_ascii_lowercase())
+}
+
+/// Verify empirically that a secret file on Windows has a **complete effective DACL** containing
+/// EXCLUSIVELY the current user (zero `Everyone`, `Users`, `Administrators`, `SYSTEM`, or any
+/// other explicit/inherited principal ACEs!).
 #[cfg(windows)]
 pub fn verify_windows_owner_only_acl(path: &Path) -> Result<()> {
+    let expected_user = current_windows_user_account()?;
+    let expected_sid = current_windows_user_sid()?.to_ascii_lowercase();
     let out = std::process::Command::new("icacls")
         .arg(path)
         .output()
@@ -459,20 +491,60 @@ pub fn verify_windows_owner_only_acl(path: &Path) -> Result<()> {
         );
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    let lower = text.to_ascii_lowercase();
-    for forbidden in ["everyone:", "builtin\\users:", "authenticated users:", "(i)"] {
-        if lower.contains(forbidden) {
-            anyhow::bail!(
-                "Secret file '{}' has overly permissive/inherited Windows ACL ('{}'):\n{}",
-                path.display(),
-                forbidden,
-                text
-            );
+    let path_str = path.to_string_lossy();
+    let mut ace_lines: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.to_ascii_lowercase().starts_with("successfully processed")
+        {
+            continue;
+        }
+        // First line begins with `<path> <PRINCIPAL>:<PERMS>`; subsequent lines are indented `<PRINCIPAL>:<PERMS>`.
+        let ace = if let Some(rest) = trimmed.strip_prefix(path_str.as_ref()) {
+            rest.trim()
+        } else {
+            trimmed
+        };
+        if !ace.is_empty() {
+            ace_lines.push(ace.to_string());
         }
     }
-    if !text.contains(":(F)") {
+    if ace_lines.is_empty() {
+        anyhow::bail!("No ACE entries parsed from `icacls` output:\n{}", text);
+    }
+    if ace_lines.len() != 1 {
         anyhow::bail!(
-            "Secret file '{}' missing explicit owner Full Control ACE:\n{}",
+            "Secret file '{}' DACL MUST contain exactly 1 owner ACE, found {}:\n{}",
+            path.display(),
+            ace_lines.len(),
+            text
+        );
+    }
+    let only_ace = ace_lines[0].to_ascii_lowercase();
+    if only_ace.contains("(i)") {
+        anyhow::bail!(
+            "Secret file '{}' MUST NOT contain inherited ACEs:\n{}",
+            path.display(),
+            text
+        );
+    }
+    let (principal, perms) = only_ace
+        .rsplit_once(':')
+        .ok_or_else(|| anyhow!("Malformed ACE line '{}'", ace_lines[0]))?;
+    if principal != expected_user && principal != expected_sid {
+        anyhow::bail!(
+            "Secret file '{}' grants access to unexpected principal '{}' (expected '{}' or '{}'):\n{}",
+            path.display(),
+            principal,
+            expected_user,
+            expected_sid,
+            text
+        );
+    }
+    if !perms.contains("(f)") {
+        anyhow::bail!(
+            "Secret file '{}' missing owner Full Control ACE:\n{}",
             path.display(),
             text
         );

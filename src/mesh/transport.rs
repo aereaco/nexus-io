@@ -565,6 +565,15 @@ pub async fn dispatch_wire_request_full(
     .await
 }
 
+/// Asynchronous authorization-freshness gate invoked before evaluating framed `CapacityRpc` or
+/// `WorkloadRpc` authorization against replicated security state. Returning `Err(reason)` fails
+/// closed so partitioned/stale hosts reject privileged RPCs instead of trusting stale keys.
+pub type FreshnessCheckFn = Arc<
+    dyn Fn() -> Pin<Box<dyn Future<Output = std::result::Result<(), String>> + Send>>
+        + Send
+        + Sync,
+>;
+
 /// Full fabric wire dispatcher enforcing the committed replicated `DurableSecurityStore` on
 /// `CapacityRpc` and `WorkloadRpc` (rejecting revoked nodes immediately and supporting rotated
 /// node identities!).
@@ -576,6 +585,35 @@ pub async fn dispatch_wire_request_with_security(
     execution: Option<&ExecutionManager>,
     cas: Option<&CasStore>,
     security: Option<&crate::security::DurableSecurityStore>,
+    req: WireRequest,
+    authenticated_peer_node_id: Option<&str>,
+) -> WireResponse {
+    dispatch_wire_request_with_security_and_freshness(
+        voter,
+        guard,
+        authority,
+        execution,
+        cas,
+        security,
+        None,
+        req,
+        authenticated_peer_node_id,
+    )
+    .await
+}
+
+/// Full fabric wire dispatcher enforcing BOTH authorization freshness (fail-closed on
+/// partitioned/stale hosts) AND committed replicated `DurableSecurityStore` verification on
+/// `CapacityRpc` and `WorkloadRpc`.
+#[allow(clippy::too_many_arguments)]
+pub async fn dispatch_wire_request_with_security_and_freshness(
+    voter: &VoterNode,
+    guard: &FencedResourceGuard,
+    authority: Option<&NodeCapacityAuthority>,
+    execution: Option<&ExecutionManager>,
+    cas: Option<&CasStore>,
+    security: Option<&crate::security::DurableSecurityStore>,
+    freshness: Option<&FreshnessCheckFn>,
     req: WireRequest,
     authenticated_peer_node_id: Option<&str>,
 ) -> WireResponse {
@@ -813,6 +851,7 @@ pub async fn dispatch_wire_request_with_security(
                 voter,
                 authority,
                 security,
+                freshness,
                 signed_req,
                 authenticated_peer_node_id,
             )
@@ -825,6 +864,7 @@ pub async fn dispatch_wire_request_with_security(
                 execution,
                 cas,
                 security,
+                freshness,
                 signed_req,
                 authenticated_peer_node_id,
             )
@@ -840,9 +880,20 @@ async fn dispatch_workload_request_authenticated(
     execution: Option<&ExecutionManager>,
     cas: Option<&CasStore>,
     security: Option<&crate::security::DurableSecurityStore>,
+    freshness: Option<&FreshnessCheckFn>,
     signed_req: SignedWorkloadRequest,
     authenticated_peer_node_id: Option<&str>,
 ) -> WireResponse {
+    if let Some(check) = freshness {
+        if let Err(reason) = (check)().await {
+            return WireResponse::Err {
+                message: format!(
+                    "Host authorization state stale (partitioned) — rejecting framed WorkloadRpc fail-closed: {}",
+                    reason
+                ),
+            };
+        }
+    }
     let Some(exec_mgr) = execution else {
         return WireResponse::Err {
             message: "ExecutionManager is not mounted on this fabric node".into(),
@@ -1044,9 +1095,20 @@ async fn dispatch_capacity_request_authenticated(
     voter: &VoterNode,
     authority: Option<&NodeCapacityAuthority>,
     security: Option<&crate::security::DurableSecurityStore>,
+    freshness: Option<&FreshnessCheckFn>,
     signed_req: SignedCapacityRequest,
     authenticated_peer_node_id: Option<&str>,
 ) -> WireResponse {
+    if let Some(check) = freshness {
+        if let Err(reason) = (check)().await {
+            return WireResponse::Err {
+                message: format!(
+                    "Host authorization state stale (partitioned) — rejecting framed CapacityRpc fail-closed: {}",
+                    reason
+                ),
+            };
+        }
+    }
     let Some(auth) = authority else {
         return WireResponse::Err {
             message: "NodeCapacityAuthority is not mounted on this endpoint".into(),
@@ -1318,6 +1380,26 @@ pub async fn serve_framed_fabric_node_listener_with_security(
     security: Option<Arc<crate::security::DurableSecurityStore>>,
     limits: ServerTransportLimits,
 ) {
+    serve_framed_fabric_node_listener_with_security_and_freshness(
+        listener, voter, guard, authority, execution, cas, security, None, limits,
+    )
+    .await;
+}
+
+/// Serve all 5 bounded fabric RPC boundaries enforcing BOTH authorization freshness (fail-closed
+/// on partitioned/stale hosts) AND committed `DurableSecurityStore` enforcement.
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_framed_fabric_node_listener_with_security_and_freshness(
+    listener: TcpListener,
+    voter: Arc<VoterNode>,
+    guard: Arc<FencedResourceGuard>,
+    authority: Option<Arc<NodeCapacityAuthority>>,
+    execution: Option<Arc<ExecutionManager>>,
+    cas: Option<Arc<CasStore>>,
+    security: Option<Arc<crate::security::DurableSecurityStore>>,
+    freshness: Option<FreshnessCheckFn>,
+    limits: ServerTransportLimits,
+) {
     let conn_sem = Arc::new(Semaphore::new(limits.max_concurrent_connections.max(1)));
     let max_frame_bytes = limits.max_frame_bytes.min(MAX_RPC_FRAME_BYTES);
     loop {
@@ -1335,6 +1417,7 @@ pub async fn serve_framed_fabric_node_listener_with_security(
         let e_mgr = execution.clone();
         let c_store = cas.clone();
         let sec_store = security.clone();
+        let fresh_fn = freshness.clone();
         let read_timeout = limits.read_timeout;
         let write_timeout = limits.write_timeout;
         tokio::spawn(async move {
@@ -1346,13 +1429,14 @@ pub async fn serve_framed_fabric_node_listener_with_security(
             .await;
             match read_res {
                 Ok(Ok(env)) => {
-                    let body = dispatch_wire_request_with_security(
+                    let body = dispatch_wire_request_with_security_and_freshness(
                         &v,
                         &g,
                         a.as_deref(),
                         e_mgr.as_deref(),
                         c_store.as_deref(),
                         sec_store.as_deref(),
+                        fresh_fn.as_ref(),
                         env.body,
                         None,
                     )

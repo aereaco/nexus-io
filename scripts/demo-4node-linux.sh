@@ -43,13 +43,13 @@ echo "=== 2. Initializing separated per-node & operator identities + public-only
 export NEXUS_OPERATOR_KEY="$DEMO_DIR/admin.key.json"
 
 echo "=== 3. Starting 4 independent OS Nexus daemon processes ==="
-"$NEXUS_BIN" node start --id node-1 --cluster "$DEMO_DIR/cluster.json" --data-dir "$DEMO_DIR/d1" --cpu 32 --ram-mb 65536 --dev-allow-unsigned-artifacts > "$DEMO_DIR/n1.log" 2>&1 &
+"$NEXUS_BIN" node start --id node-1 --cluster "$DEMO_DIR/cluster.json" --data-dir "$DEMO_DIR/d1" --cpu 32 --ram-mb 65536 --dev-allow-unsigned-artifacts --dev-allow-insecure-http > "$DEMO_DIR/n1.log" 2>&1 &
 PIDS+=($!)
-"$NEXUS_BIN" node start --id node-2 --cluster "$DEMO_DIR/cluster.json" --data-dir "$DEMO_DIR/d2" --cpu 8 --ram-mb 16384 --wasm --dev-allow-unsigned-artifacts > "$DEMO_DIR/n2.log" 2>&1 &
+"$NEXUS_BIN" node start --id node-2 --cluster "$DEMO_DIR/cluster.json" --data-dir "$DEMO_DIR/d2" --cpu 8 --ram-mb 16384 --wasm --dev-allow-unsigned-artifacts --dev-allow-insecure-http > "$DEMO_DIR/n2.log" 2>&1 &
 PIDS+=($!)
-"$NEXUS_BIN" node start --id node-3 --cluster "$DEMO_DIR/cluster.json" --data-dir "$DEMO_DIR/d3" --cpu 8 --ram-mb 16384 --container --dev-allow-unsigned-artifacts > "$DEMO_DIR/n3.log" 2>&1 &
+"$NEXUS_BIN" node start --id node-3 --cluster "$DEMO_DIR/cluster.json" --data-dir "$DEMO_DIR/d3" --cpu 8 --ram-mb 16384 --container --dev-allow-unsigned-artifacts --dev-allow-insecure-http > "$DEMO_DIR/n3.log" 2>&1 &
 PIDS+=($!)
-"$NEXUS_BIN" node start --id node-4 --cluster "$DEMO_DIR/cluster.json" --data-dir "$DEMO_DIR/d4" --cpu 16 --ram-mb 32768 --vm --dev-allow-unsigned-artifacts > "$DEMO_DIR/n4.log" 2>&1 &
+"$NEXUS_BIN" node start --id node-4 --cluster "$DEMO_DIR/cluster.json" --data-dir "$DEMO_DIR/d4" --cpu 16 --ram-mb 32768 --vm --dev-allow-unsigned-artifacts --dev-allow-insecure-http > "$DEMO_DIR/n4.log" 2>&1 &
 PIDS+=($!)
 
 for port in 8101 8102 8103 8104; do

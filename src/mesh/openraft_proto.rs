@@ -116,6 +116,32 @@ pub struct DurableDispatchIntent {
     pub stop_attestation_digest: Option<String>,
 }
 
+/// Complete durable execution specification persisted alongside a `DurableDispatchIntent` in
+/// OpenRaft so any newly elected leader can resume `Proposed -> Preparing -> Held -> Committed`
+/// without relying on the original leader's in-memory state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DurableIntentSpec {
+    pub cell_id: String,
+    pub replica_id: String,
+    pub workload_id: String,
+    pub target_node_id: String,
+    pub resource_key: String,
+    pub backend_tag: String,
+    pub artifact_cid: String,
+    #[serde(default)]
+    pub artifact_media_type: String,
+    pub cpu_cores: u32,
+    pub ram_mb: u64,
+    #[serde(default)]
+    pub entrypoint: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub lease_ttl_ms: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DurableDeploymentState {
     pub cell_id: String,
@@ -148,6 +174,13 @@ pub enum NexusRaftCommand {
         cpu_cores: u32,
         ram_mb: u64,
         backend_tag: String,
+    },
+    /// Atomic Nexus scheduling & reservation commitment WITH full `DurableIntentSpec` so any
+    /// newly elected OpenRaft leader can drive `Proposed -> Preparing -> Held -> Committed`
+    /// autonomously across crashes and failovers.
+    ScheduleAndReserveWorkloadWithSpec {
+        request_id: String,
+        spec: DurableIntentSpec,
     },
     /// Advance a durable dispatch intent (fenced by `expected_fencing_epoch`).
     TransitionDispatchIntent {
@@ -254,9 +287,119 @@ pub struct NexusAppliedState {
     /// Single authoritative replicated desired deployment map (`"{cell_id}:{replica_id}"`).
     #[serde(default)]
     pub deployments: BTreeMap<String, DurableDeploymentState>,
+    /// Full execution specs keyed by `intent_id` for autonomous leader dispatch reconciliation.
+    #[serde(default)]
+    pub intent_specs: BTreeMap<String, DurableIntentSpec>,
 }
 
 impl NexusAppliedState {
+    #[allow(clippy::too_many_arguments)]
+    fn apply_schedule_and_reserve(
+        &mut self,
+        request_id: &str,
+        workload_id: &str,
+        cell_id: &str,
+        replica_id: &str,
+        target_node_id: &str,
+        resource_key: &str,
+        cpu_cores: u32,
+        ram_mb: u64,
+        backend_tag: &str,
+        maybe_spec: Option<&DurableIntentSpec>,
+    ) -> NexusRaftResponse {
+        if let Some(prev) = self.idempotency_results.get(request_id) {
+            if let NexusRaftResponse::Reserved {
+                reservation_key,
+                fencing_epoch,
+                intent_id,
+                ..
+            } = prev
+            {
+                return NexusRaftResponse::Reserved {
+                    reservation_key: reservation_key.clone(),
+                    fencing_epoch: *fencing_epoch,
+                    intent_id: intent_id.clone(),
+                    deduplicated: true,
+                };
+            }
+            return prev.clone();
+        }
+
+        // Prevent double-booking an active resource_key.
+        if let Some(existing) = self.reservations.get(resource_key) {
+            if existing.state != DispatchIntentState::Released {
+                let resp = NexusRaftResponse::Rejected {
+                    reason: format!(
+                        "Resource '{}' is already owned by '{}' at epoch {}",
+                        resource_key, existing.workload_id, existing.fencing_epoch
+                    ),
+                };
+                self.idempotency_results
+                    .insert(request_id.to_string(), resp.clone());
+                return resp;
+            }
+        }
+
+        let next_epoch = self
+            .fencing_epochs
+            .get(resource_key)
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(1);
+        self.fencing_epochs
+            .insert(resource_key.to_string(), next_epoch);
+
+        let reservation_key = blake3::hash(
+            format!("{}:{}:{}", resource_key, workload_id, next_epoch).as_bytes(),
+        )
+        .to_hex()
+        .to_string();
+        let intent_id = format!("intent-{}-e{}", workload_id, next_epoch);
+
+        self.reservations.insert(
+            resource_key.to_string(),
+            DurableReservationEntry {
+                reservation_key: reservation_key.clone(),
+                workload_id: workload_id.to_string(),
+                cell_id: cell_id.to_string(),
+                replica_id: replica_id.to_string(),
+                target_node_id: target_node_id.to_string(),
+                resource_key: resource_key.to_string(),
+                cpu_cores,
+                ram_mb,
+                backend_tag: backend_tag.to_string(),
+                fencing_epoch: next_epoch,
+                state: DispatchIntentState::Proposed,
+                stop_attestation_digest: None,
+            },
+        );
+        self.dispatch_intents.insert(
+            intent_id.clone(),
+            DurableDispatchIntent {
+                intent_id: intent_id.clone(),
+                workload_id: workload_id.to_string(),
+                target_node_id: target_node_id.to_string(),
+                resource_key: resource_key.to_string(),
+                fencing_epoch: next_epoch,
+                state: DispatchIntentState::Proposed,
+                stop_attestation_digest: None,
+            },
+        );
+        if let Some(spec) = maybe_spec {
+            self.intent_specs.insert(intent_id.clone(), spec.clone());
+        }
+
+        let resp = NexusRaftResponse::Reserved {
+            reservation_key,
+            fencing_epoch: next_epoch,
+            intent_id,
+            deduplicated: false,
+        };
+        self.idempotency_results
+            .insert(request_id.to_string(), resp.clone());
+        resp
+    }
+
     pub fn apply_command(&mut self, log_index: u64, cmd: &NexusRaftCommand) -> NexusRaftResponse {
         match cmd {
             NexusRaftCommand::ScheduleAndReserveWorkload {
@@ -269,96 +412,31 @@ impl NexusAppliedState {
                 cpu_cores,
                 ram_mb,
                 backend_tag,
-            } => {
-                if let Some(prev) = self.idempotency_results.get(request_id) {
-                    if let NexusRaftResponse::Reserved {
-                        reservation_key,
-                        fencing_epoch,
-                        intent_id,
-                        ..
-                    } = prev
-                    {
-                        return NexusRaftResponse::Reserved {
-                            reservation_key: reservation_key.clone(),
-                            fencing_epoch: *fencing_epoch,
-                            intent_id: intent_id.clone(),
-                            deduplicated: true,
-                        };
-                    }
-                    return prev.clone();
-                }
-
-                // Prevent double-booking an active resource_key.
-                if let Some(existing) = self.reservations.get(resource_key) {
-                    if existing.state != DispatchIntentState::Released {
-                        let resp = NexusRaftResponse::Rejected {
-                            reason: format!(
-                                "Resource '{}' is already owned by '{}' at epoch {}",
-                                resource_key, existing.workload_id, existing.fencing_epoch
-                            ),
-                        };
-                        self.idempotency_results
-                            .insert(request_id.clone(), resp.clone());
-                        return resp;
-                    }
-                }
-
-                let next_epoch = self
-                    .fencing_epochs
-                    .get(resource_key)
-                    .copied()
-                    .unwrap_or(0)
-                    .saturating_add(1);
-                self.fencing_epochs
-                    .insert(resource_key.clone(), next_epoch);
-
-                let reservation_key = blake3::hash(
-                    format!("{}:{}:{}", resource_key, workload_id, next_epoch).as_bytes(),
-                )
-                .to_hex()
-                .to_string();
-                let intent_id = format!("intent-{}-e{}", workload_id, next_epoch);
-
-                self.reservations.insert(
-                    resource_key.clone(),
-                    DurableReservationEntry {
-                        reservation_key: reservation_key.clone(),
-                        workload_id: workload_id.clone(),
-                        cell_id: cell_id.clone(),
-                        replica_id: replica_id.clone(),
-                        target_node_id: target_node_id.clone(),
-                        resource_key: resource_key.clone(),
-                        cpu_cores: *cpu_cores,
-                        ram_mb: *ram_mb,
-                        backend_tag: backend_tag.clone(),
-                        fencing_epoch: next_epoch,
-                        state: DispatchIntentState::Proposed,
-                        stop_attestation_digest: None,
-                    },
-                );
-                self.dispatch_intents.insert(
-                    intent_id.clone(),
-                    DurableDispatchIntent {
-                        intent_id: intent_id.clone(),
-                        workload_id: workload_id.clone(),
-                        target_node_id: target_node_id.clone(),
-                        resource_key: resource_key.clone(),
-                        fencing_epoch: next_epoch,
-                        state: DispatchIntentState::Proposed,
-                        stop_attestation_digest: None,
-                    },
-                );
-
-                let resp = NexusRaftResponse::Reserved {
-                    reservation_key,
-                    fencing_epoch: next_epoch,
-                    intent_id,
-                    deduplicated: false,
-                };
-                self.idempotency_results
-                    .insert(request_id.clone(), resp.clone());
-                resp
-            }
+            } => self.apply_schedule_and_reserve(
+                request_id,
+                workload_id,
+                cell_id,
+                replica_id,
+                target_node_id,
+                resource_key,
+                *cpu_cores,
+                *ram_mb,
+                backend_tag,
+                None,
+            ),
+            NexusRaftCommand::ScheduleAndReserveWorkloadWithSpec { request_id, spec } => self
+                .apply_schedule_and_reserve(
+                    request_id,
+                    &spec.workload_id,
+                    &spec.cell_id,
+                    &spec.replica_id,
+                    &spec.target_node_id,
+                    &spec.resource_key,
+                    spec.cpu_cores,
+                    spec.ram_mb,
+                    &spec.backend_tag,
+                    Some(spec),
+                ),
             NexusRaftCommand::TransitionDispatchIntent {
                 intent_id,
                 expected_fencing_epoch,

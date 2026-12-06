@@ -187,6 +187,7 @@ impl ThreeNodeFixture {
             self.node_dirs[idx].clone(),
         );
         c.freshness_max_stale_ms = max_stale_ms;
+        c.dev_allow_insecure_http = true;
         c
     }
 }
@@ -751,9 +752,9 @@ async fn wsb_4_verify_before_store_invalid_artifact_leaves_zero_cas_and_catalog_
     boot.nodes.get_mut("node-1").unwrap().raft_addr = free_local_addr();
     std::fs::write(&cluster_path, serde_json::to_vec_pretty(&boot).unwrap()).unwrap();
 
-    let daemon = spawn_node_daemon(NodeDaemonConfig::minimal("node-1", cluster_path, node_dir))
-        .await
-        .unwrap();
+    let mut d_cfg = NodeDaemonConfig::minimal("node-1", cluster_path, node_dir);
+    d_cfg.dev_allow_insecure_http = true;
+    let daemon = spawn_node_daemon(d_cfg).await.unwrap();
     for _ in 0..100 {
         if daemon
             .state
@@ -1131,10 +1132,12 @@ async fn wsb_6_encrypted_tls_1_3_https_signed_artifact_and_b4_conservative_recon
         server_name: None,
     };
 
-    // Boot 3-daemon cluster with REAL TLS 1.3 HTTPS enabled and `dev_allow_unsigned_artifacts = false`!
+    // Boot 3-daemon cluster with REAL TLS 1.3 HTTPS enabled, `dev_allow_insecure_http = false`,
+    // and `dev_allow_unsigned_artifacts = false`!
     let mut daemons = Vec::new();
     for i in 0..3 {
         let mut cfg = fx.daemon_cfg(i, 30_000);
+        cfg.dev_allow_insecure_http = false;
         cfg.tls_cert_pem = Some(cert_pem.clone());
         cfg.tls_key_pem = Some(key_pem.clone());
         cfg.tls_ca_pem = Some(ca_pem.clone());
@@ -1327,7 +1330,8 @@ async fn wsb_child_daemon_worker() {
         return; // No-op during normal test runs!
     };
     let cfg: ChildDaemonCfg = serde_json::from_slice(&std::fs::read(&cfg_path).unwrap()).unwrap();
-    let d_cfg = NodeDaemonConfig::minimal(cfg.node_id, cfg.cluster_file, cfg.data_dir);
+    let mut d_cfg = NodeDaemonConfig::minimal(cfg.node_id, cfg.cluster_file, cfg.data_dir);
+    d_cfg.dev_allow_insecure_http = true;
     let _ = nexus_io::daemon::run_node_daemon(d_cfg).await;
 }
 

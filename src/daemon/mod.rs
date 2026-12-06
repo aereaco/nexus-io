@@ -1,42 +1,48 @@
-//! Nexus-IO Node Daemon & Authenticated Versioned Management API (`/api/v1/...`) — Workstream B.
+//! Nexus-IO Node Daemon & Authenticated Versioned Management API (`/api/v1/...`) — Workstream C.
 //!
-//! Single Authoritative Architecture (B1–B5):
+//! Single Authoritative OpenRaft Architecture (Zero `VoterNode` Operational Authority):
 //! - **One Consensus Authority:** Every `NexusNodeDaemon` embeds an OpenRaft 0.9.26 node sharing
 //!   `<data_dir>/state.db` (`Arc<redb::Database>`). Under `storage-p2p` + Iroh configuration, peer
 //!   consensus runs over encrypted mutual-identity QUIC (`IrohDaemonOpenRaftProtocol` +
-//!   `IrohDaemonRaftNetworkFactory`). Legacy `VoterNode` no longer holds independent consensus authority.
+//!   `IrohDaemonRaftNetworkFactory`). `VoterNode` and `CoordinationGroup` are completely removed
+//!   from `DaemonState` and active decision paths.
 //! - **One Replicated Security State:** Key enrollment, rotation, and revocation commit exclusively
 //!   through OpenRaft (`EnrollKey`, `BeginKeyRotation`, `RevokePrincipalKey`) and apply atomically
 //!   with `last_applied` into `SYS_KEY_REGISTRY` in one `redb::WriteTransaction`.
-//! - **Real Consensus-Derived Quorum Freshness:** Leaders verify OpenRaft's native
-//!   `metrics.millis_since_quorum_ack` (or `ensure_linearizable` for single-voter clusters);
+//! - **Real Consensus-Derived Quorum Freshness (HTTP + Framed TCP):** Leaders verify OpenRaft's
+//!   native `metrics.millis_since_quorum_ack` (or `ensure_linearizable` for single-voter clusters);
 //!   followers verify BOTH recent verified leader `AppendEntries` contact AND
-//!   `last_applied >= last_observed_leader_commit`. Partitioned nodes fail closed (`503`).
-//! - **Authentic Follower Forwarding:** Healthy followers forward mutating `/api/v1/*` requests to
-//!   the current Raft leader preserving the exact original operator signature, headers, and raw body
-//!   (never re-signing as the follower and never consuming the replay nonce on the follower).
-//! - **Verify-Before-Store Artifacts & Revoked-Node Framed TCP Blocking:** Artifacts are staged and
-//!   verified before touching `CasStore` or `ArtifactCatalog`; framed TCP `CapacityRpc`/`WorkloadRpc`
-//!   handlers verify callers strictly against the committed `SYS_KEY_REGISTRY`.
-//! - **B4 Conservative 4-State Reconciliation & B5 TLS 1.3:** Persists deployments and host
-//!   ownership in `state.db`, never inferring termination from missing processes on restart; supports
-//!   encrypted HTTPS/TLS 1.3 (`salvo/rustls`) for `/api/v1/*` and `/mesh/v1/*`.
+//!   `last_applied >= last_observed_leader_commit`. Partitioned nodes fail closed on BOTH `/api/v1/*`,
+//!   `/mesh/v1/*`, and framed TCP `CapacityRpc`/`WorkloadRpc`!
+//! - **Fail-Closed Mandatory TLS 1.3 Default:** `NexusNodeDaemon` refuses startup without TLS 1.3
+//!   certificates unless `dev_allow_insecure_http = true` (`--dev-allow-insecure-http`) is set.
+//! - **Durable Dispatch-Intent Lifecycle & Leader Reconciler:** Workloads commit durably into
+//!   OpenRaft (`Proposed -> Preparing -> Held -> Committed -> Released`) and are driven by a
+//!   separate leader-only background reconciliation worker that survives leader failover, enforces
+//!   monotonic host fencing epochs + capacity ceilings in `OpenRaftHostGuard` (`state.db`), and
+//!   requires verified host-signed `OpenRaftHostStopAttestation` before committing `ConfirmRelease`.
 
 pub mod client;
+pub mod host_guard;
+
+pub use host_guard::{
+    build_openraft_fenced_lease, ensure_host_guard_tables, OpenRaftHostGuard, OpenRaftHostHold,
+    OpenRaftHostStopAttestation, SYS_HOST_OWNERSHIP,
+};
 
 use anyhow::{anyhow, Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use bytes::Bytes;
-use redb::{Database as RedbDatabase, ReadableTable, TableDefinition};
+use redb::{Database as RedbDatabase, ReadableTable};
 use salvo::prelude::*;
 use salvo::server::ServerHandle;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::net::TcpListener;
-use tokio::sync::Mutex;
+use tokio::sync::Notify;
 
 use crate::artifact::{
     ArtifactManager, ArtifactSignatureEnvelope, DualDigest, PublishLayerInput,
@@ -45,46 +51,34 @@ use crate::artifact::{
     OCI_IMAGE_LAYER_TAR,
 };
 use crate::daemon::client::DaemonTlsClientConfig;
+use crate::daemon::host_guard::serve_framed_openraft_host_listener;
 use crate::db::Database;
 use crate::execution::{
-    BackendKind, CellExecutionSpec, EnforcementLevel, EnforcementProfile, ExecutionInstanceReport,
-    ExecutionManager, ExecutionStatus, NodeCapabilities,
+    BackendKind, EnforcementLevel, EnforcementProfile, ExecutionInstanceReport, ExecutionManager,
+    ExecutionStatus, NodeCapabilities,
 };
 use crate::mesh::consensus::{
-    ClockSkewPolicy, ConsensusMode, CoordinationGroup, FencedLease, FencedResourceGuard,
-    GenesisAgreementReceipt, GenesisProvisioningOrder, GroupMember, LeaseProposal,
-    LeaseResourceSpec, VoterNode,
+    ConsensusMode, GenesisAgreementReceipt, GenesisProvisioningOrder, GroupMember,
 };
 use crate::mesh::openraft_proto::{
-    ensure_raft_tables, DurableDeploymentState, NexusRaftCommand, NexusRaftNode, NexusRaftResponse,
-    OpenRaftDaemonHandle, QuorumFreshnessStatus,
+    ensure_raft_tables, DispatchIntentState, DurableDeploymentState, DurableIntentSpec,
+    NexusRaftCommand, NexusRaftNode, NexusRaftResponse, OpenRaftDaemonHandle,
+    QuorumFreshnessStatus,
 };
-use crate::mesh::resources::{
-    NodeAdvertisement, NodeCapacityAuthority, NodeCapacityCeiling, NodeReservation,
-    ResourceMeshCrdt,
-};
-use crate::mesh::transport::{
-    serve_framed_fabric_node_listener_with_security, CapacityRpc, ConsensusTransportConfig,
-    FramedPeerTransport, MeshConsensusClient, ServerTransportLimits, SignedCapacityRequest,
-    SignedWorkloadRequest, WireReleaseProof, WireResponse, WorkloadRpc, MAX_RPC_FRAME_BYTES,
-};
+use crate::mesh::resources::{NodeAdvertisement, NodeCapacityCeiling, NodeReservation};
+use crate::mesh::transport::{FreshnessCheckFn, ServerTransportLimits};
 use crate::registry::REGISTRY_BUCKET;
 use crate::security::{
     assert_no_private_key_fields, ensure_security_tables, now_ms, write_public_json_file,
     ApiAuthError, ApiSignatureHeaders, ArtifactSignerPublicDescriptor, ArtifactSignerScope,
-    DurableSecurityStore, KeyRegistryEntry, NodeLocalIdentity, NodePublicDescriptor,
-    OperatorLocalIdentity, OperatorPublicDescriptor, OperatorRole, PrincipalKind,
-    VerifiedOperatorPrincipal, DEFAULT_SENSITIVE_OP_MAX_STALE_MS, HEADER_NEXUS_KEY_ID,
-    HEADER_NEXUS_NONCE, HEADER_NEXUS_SIGNATURE, HEADER_NEXUS_TIMESTAMP,
+    DurableSecurityStore, KeyLifecycleStatus, KeyRegistryEntry, NodeLocalIdentity,
+    NodePublicDescriptor, OperatorLocalIdentity, OperatorPublicDescriptor, OperatorRole,
+    PrincipalKind, VerifiedOperatorPrincipal, DEFAULT_SENSITIVE_OP_MAX_STALE_MS,
+    HEADER_NEXUS_KEY_ID, HEADER_NEXUS_NONCE, HEADER_NEXUS_SIGNATURE, HEADER_NEXUS_TIMESTAMP,
 };
 use crate::storage::{BlobBridge, CasStore};
 
 const MAX_API_BODY_BYTES: usize = 64 * 1024 * 1024;
-
-/// Host-local persisted workload ownership table in `<data_dir>/state.db` (distinct from
-/// replicated desired state so a restarting host never confuses desired vs. locally owned state).
-const SYS_HOST_OWNERSHIP: TableDefinition<&str, &[u8]> =
-    TableDefinition::new("sys_host_ownership");
 
 // =============================================================================
 // 1. Public-Only Cluster Bootstrap Specification (`cluster.json` — ZERO Private Keys)
@@ -218,7 +212,7 @@ pub fn init_cluster_bootstrap_from_public(
         ConsensusMode::CftFastPath,
         members,
         &signing_admin.key_id,
-        CoordinationGroup::now_ms(),
+        now_ms(),
         &signing_admin.ed25519_privkey,
     )?;
 
@@ -277,6 +271,9 @@ pub struct NodeDaemonConfig {
     /// Explicit development opt-in allowing unsigned artifacts and arbitrary registries.
     /// MUST default to `false` (fail closed)!
     pub dev_allow_unsigned_artifacts: bool,
+    /// Explicit development opt-in allowing plaintext HTTP on `/api/v1/*` and `/mesh/v1/*`.
+    /// MUST default to `false` (fail closed — TLS 1.3 required unless explicitly opted in)!
+    pub dev_allow_insecure_http: bool,
     pub allowed_registries: Vec<String>,
     /// Maximum staleness allowed for real OpenRaft quorum freshness before failing closed (`503`).
     pub freshness_max_stale_ms: u64,
@@ -307,6 +304,7 @@ impl NodeDaemonConfig {
             enable_vm: false,
             vm_slots: 0,
             dev_allow_unsigned_artifacts: false,
+            dev_allow_insecure_http: false,
             allowed_registries: vec!["ghcr.io".to_string()],
             freshness_max_stale_ms: DEFAULT_SENSITIVE_OP_MAX_STALE_MS,
             tls_cert_pem: None,
@@ -374,7 +372,8 @@ pub struct DeployedCellRecord {
     pub backend: BackendKind,
     pub resource_key: String,
     pub artifact_cid: String,
-    pub lease: FencedLease,
+    pub fencing_epoch: u64,
+    pub lease_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -390,7 +389,8 @@ pub struct NodeCapabilitiesResponse {
     pub reserved: NodeReservation,
     pub capabilities: NodeCapabilities,
     pub signed_advertisement: NodeAdvertisement,
-    pub genesis_receipt: GenesisAgreementReceipt,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub genesis_receipt: Option<GenesisAgreementReceipt>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -430,6 +430,30 @@ pub struct DeployCellRequest {
     pub env: BTreeMap<String, String>,
     #[serde(default = "default_lease_ttl")]
     pub lease_ttl_ms: u64,
+    /// Optional caller-supplied idempotency key for duplicate dispatch deduplication.
+    #[serde(default)]
+    pub request_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeshWorkloadHoldRequest {
+    pub intent_id: String,
+    pub expected_fencing_epoch: u64,
+    pub op_id: String,
+    pub min_raft_index: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeshWorkloadLaunchRequest {
+    pub intent_id: String,
+    pub expected_fencing_epoch: u64,
+    pub min_raft_index: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeshWorkloadTerminateRequest {
+    pub intent_id: String,
+    pub expected_fencing_epoch: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -504,18 +528,13 @@ pub struct DaemonState {
     pub state_db: Arc<RedbDatabase>,
     pub openraft: Arc<OpenRaftDaemonHandle>,
     pub security: Arc<DurableSecurityStore>,
-    pub voter: Arc<VoterNode>,
-    pub guard: Arc<FencedResourceGuard>,
-    pub authority: Arc<NodeCapacityAuthority>,
+    pub host_guard: Arc<OpenRaftHostGuard>,
+    pub dispatch_notify: Arc<Notify>,
     pub cas: Arc<CasStore>,
     pub artifacts: Arc<ArtifactManager>,
     pub execution: Arc<ExecutionManager>,
     pub capabilities: NodeCapabilities,
-    pub mesh_client: Arc<MeshConsensusClient<FramedPeerTransport>>,
     pub peer_ids: Vec<String>,
-    pub coord: Mutex<Option<CoordinationGroup>>,
-    pub crdt: Mutex<ResourceMeshCrdt>,
-    pub deployments: Mutex<HashMap<(String, String), DeployedCellRecord>>,
 }
 
 impl DaemonState {
@@ -564,8 +583,8 @@ impl DaemonState {
     }
 
     pub async fn signed_advertisement(&self) -> Result<NodeAdvertisement> {
-        let now = CoordinationGroup::now_ms();
-        let reserved = self.authority.reserved_capacity_now().await?;
+        let now = now_ms();
+        let reserved = self.host_guard.reserved_capacity_now().await?;
         let avail_cpu = self.cpu_cores.saturating_sub(reserved.cpu_cores);
         let avail_ram = self.ram_mb.saturating_sub(reserved.ram_mb);
         let mut adv = NodeAdvertisement {
@@ -713,78 +732,55 @@ impl DaemonState {
         Ok(report)
     }
 
-    /// Lazily bootstrap a verified `CoordinationGroup` for capacity/workload lease proofs.
-    pub async fn ensure_coordinator_ready(&self) -> Result<()> {
-        let mut guard = self.coord.lock().await;
-        if guard.is_some() {
-            return Ok(());
+    /// Verify a peer `NodeAdvertisement` strictly against the committed OpenRaft `SYS_KEY_REGISTRY`
+    /// (honoring key rotations and immediately rejecting revoked or expired peer advertisements).
+    async fn verify_peer_advertisement(
+        &self,
+        adv: &NodeAdvertisement,
+        expected_raft_node_id: u64,
+    ) -> Result<()> {
+        let now = now_ms();
+        if adv.tombstone || now >= adv.expires_at_ms {
+            anyhow::bail!(
+                "Rejected expired/tombstone advertisement from '{}'",
+                adv.node_id
+            );
         }
-        let mut receipts = Vec::new();
-        let node_kid = self.current_node_key_id();
-        let node_sk = self.current_privkey();
-        for entry in self.cluster.nodes.values() {
-            if entry.node_id == self.node_id {
-                receipts.push(self.voter.genesis_agreement_receipt(&self.group_id).await?);
-            } else {
-                let url = self.peer_api_url(&entry.api_addr);
-                let (st_code, val) = client::daemon_api_json_signed_tls(
-                    "GET",
-                    &url,
-                    "/mesh/v1/capabilities",
-                    None,
-                    &node_kid,
-                    &node_sk,
-                    self.tls_client.as_ref(),
-                )
-                .await
-                .with_context(|| {
-                    format!("Failed querying peer '{}' capabilities", entry.node_id)
-                })?;
-                if st_code != 200 {
-                    anyhow::bail!(
-                        "Peer '{}' capabilities returned HTTP {}: {}",
-                        entry.node_id,
-                        st_code,
-                        val
-                    );
-                }
-                let cap: NodeCapabilitiesResponse = serde_json::from_value(val)?;
-                receipts.push(cap.genesis_receipt);
-            }
+        if adv.group_id != self.group_id || adv.org_id != self.org_id {
+            anyhow::bail!(
+                "Advertisement group/org mismatch for '{}': ({}, {})",
+                adv.node_id,
+                adv.group_id,
+                adv.org_id
+            );
         }
-        let (mut coord, _) = CoordinationGroup::open_durable_with_verified_genesis(
-            Arc::new(Database::open_mem()),
-            &self.cluster.genesis_order,
-            &receipts,
-        )
-        .await?;
-        self.mesh_client
-            .prepare_term_for_coordinator(&mut coord, &self.peer_ids, &self.node_id)
-            .await?;
-        *guard = Some(coord);
+        let keys = self.security.list_keys().await?;
+        let valid = keys.iter().any(|k| {
+            k.principal_kind == PrincipalKind::Node
+                && k.status != KeyLifecycleStatus::Revoked
+                && (k.key_id == adv.node_id || k.raft_node_id == Some(expected_raft_node_id))
+                && adv.verify_signature_with_pubkey(&k.pubkey_b64)
+        });
+        if !valid {
+            anyhow::bail!(
+                "NodeAdvertisement from '{}' failed committed SYS_KEY_REGISTRY verification",
+                adv.node_id
+            );
+        }
         Ok(())
     }
 
-    /// Poll all peers' node-authenticated `/mesh/v1/capabilities` and merge verified signed
-    /// advertisements into our local `ResourceMeshCrdt`.
+    /// Poll all peers' node-authenticated `/mesh/v1/capabilities` and verify each signed
+    /// advertisement against committed OpenRaft `SYS_KEY_REGISTRY` (ZERO `VoterNode`!).
     pub async fn refresh_mesh_crdt(&self) -> Result<Vec<NodeCapabilitiesResponse>> {
-        self.ensure_coordinator_ready().await?;
         let mut all_caps = Vec::new();
-        let now = CoordinationGroup::now_ms();
-        let coord_guard = self.coord.lock().await;
-        let coord = coord_guard
-            .as_ref()
-            .ok_or_else(|| anyhow!("Coordinator not initialized"))?;
-        let mut crdt = self.crdt.lock().await;
         let node_kid = self.current_node_key_id();
         let node_sk = self.current_privkey();
 
         for entry in self.cluster.nodes.values() {
             if entry.node_id == self.node_id {
                 let adv = self.signed_advertisement().await?;
-                let reserved = self.authority.reserved_capacity_now().await?;
-                let genesis_receipt = self.voter.genesis_agreement_receipt(&self.group_id).await?;
-                crdt.merge_advertisement(adv.clone(), coord, now)?;
+                let reserved = self.host_guard.reserved_capacity_now().await?;
                 all_caps.push(NodeCapabilitiesResponse {
                     api_version: "nexus.io/v1".into(),
                     node_id: self.node_id.clone(),
@@ -797,7 +793,7 @@ impl DaemonState {
                     reserved,
                     capabilities: self.capabilities.clone(),
                     signed_advertisement: adv,
-                    genesis_receipt,
+                    genesis_receipt: None,
                 });
             } else {
                 let url = self.peer_api_url(&entry.api_addr);
@@ -813,12 +809,16 @@ impl DaemonState {
                 .await
                 {
                     if let Ok(cap_resp) = serde_json::from_value::<NodeCapabilitiesResponse>(val) {
-                        let _ = crdt.merge_advertisement(
-                            cap_resp.signed_advertisement.clone(),
-                            coord,
-                            now,
-                        );
-                        all_caps.push(cap_resp);
+                        if self
+                            .verify_peer_advertisement(
+                                &cap_resp.signed_advertisement,
+                                entry.raft_node_id,
+                            )
+                            .await
+                            .is_ok()
+                        {
+                            all_caps.push(cap_resp);
+                        }
                     }
                 }
             }
@@ -1136,8 +1136,19 @@ async fn authenticate_operator(
 async fn authenticate_node_peer(
     req: &mut Request,
     st: &Arc<DaemonState>,
+    require_fresh_quorum: bool,
     res: &mut Response,
 ) -> Option<(String, Vec<u8>)> {
+    if require_fresh_quorum {
+        if let Err(reason) = st
+            .openraft
+            .check_freshness(st.freshness_max_stale_ms)
+            .await
+        {
+            render_auth_error(res, ApiAuthError::StaleAuthorizationState(reason));
+            return None;
+        }
+    }
     let headers = match extract_sig_headers(req) {
         Ok(h) => h,
         Err(e) => {
@@ -1211,11 +1222,10 @@ async fn api_health(req: &mut Request, depot: &mut Depot, res: &mut Response) {
 
 async fn render_node_capabilities(st: &Arc<DaemonState>, res: &mut Response) {
     match (
-        st.authority.reserved_capacity_now().await,
+        st.host_guard.reserved_capacity_now().await,
         st.signed_advertisement().await,
-        st.voter.genesis_agreement_receipt(&st.group_id).await,
     ) {
-        (Ok(reserved), Ok(signed_advertisement), Ok(genesis_receipt)) => {
+        (Ok(reserved), Ok(signed_advertisement)) => {
             res.render(Json(NodeCapabilitiesResponse {
                 api_version: "nexus.io/v1".into(),
                 node_id: st.node_id.clone(),
@@ -1228,10 +1238,10 @@ async fn render_node_capabilities(st: &Arc<DaemonState>, res: &mut Response) {
                 reserved,
                 capabilities: st.capabilities.clone(),
                 signed_advertisement,
-                genesis_receipt,
+                genesis_receipt: None,
             }));
         }
-        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+        (Err(e), _) | (_, Err(e)) => {
             res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
             res.render(Json(serde_json::json!({ "error": e.to_string() })));
         }
@@ -1275,7 +1285,7 @@ async fn api_node_reconciliation(req: &mut Request, depot: &mut Depot, res: &mut
 #[handler]
 async fn mesh_node_capabilities(req: &mut Request, depot: &mut Depot, res: &mut Response) {
     let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
-    if authenticate_node_peer(req, &st, res).await.is_none() {
+    if authenticate_node_peer(req, &st, false, res).await.is_none() {
         return;
     }
     render_node_capabilities(&st, res).await;
@@ -1293,8 +1303,30 @@ async fn api_mesh_status(req: &mut Request, depot: &mut Depot, res: &mut Respons
     match st.refresh_mesh_crdt().await {
         Ok(nodes) => {
             let m = st.openraft.raft.metrics().borrow().clone();
-            let active_cells: Vec<DeployedCellRecord> =
-                st.deployments.lock().await.values().cloned().collect();
+            let active_cells: Vec<DeployedCellRecord> = st
+                .openraft
+                .state_machine
+                .read_applied_state()
+                .map(|(_, applied)| {
+                    applied
+                        .deployments
+                        .values()
+                        .filter_map(|d| {
+                            Some(DeployedCellRecord {
+                                cell_id: d.cell_id.clone(),
+                                replica_id: d.replica_id.clone(),
+                                workload_id: d.workload_id.clone(),
+                                target_node_id: d.target_node_id.clone(),
+                                backend: parse_backend_kind(&d.backend_tag).ok()?,
+                                resource_key: d.resource_key.clone(),
+                                artifact_cid: d.artifact_cid.clone(),
+                                fencing_epoch: d.fencing_epoch,
+                                lease_id: d.lease_id.clone(),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             res.render(Json(serde_json::json!({
                 "api_version": "nexus.io/v1",
                 "coordinator_node_id": st.node_id,
@@ -1306,6 +1338,32 @@ async fn api_mesh_status(req: &mut Request, depot: &mut Depot, res: &mut Respons
                 "node_count": nodes.len(),
                 "nodes": nodes,
                 "active_cells": active_cells
+            })));
+        }
+        Err(e) => {
+            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+        }
+    }
+}
+
+#[handler]
+async fn api_dispatch_intents(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    if authenticate_operator(req, &st, OperatorRole::ReadOnly, false, res)
+        .await
+        .is_none()
+    {
+        return;
+    }
+    match st.openraft.state_machine.read_applied_state() {
+        Ok((last_applied, applied)) => {
+            res.render(Json(serde_json::json!({
+                "ok": true,
+                "last_applied": last_applied.map(|l| l.index).unwrap_or(0),
+                "dispatch_intents": applied.dispatch_intents,
+                "reservations": applied.reservations,
+                "deployments": applied.deployments
             })));
         }
         Err(e) => {
@@ -1657,10 +1715,450 @@ async fn api_publish_artifact(req: &mut Request, depot: &mut Depot, res: &mut Re
 #[handler]
 async fn mesh_replicate_artifact(req: &mut Request, depot: &mut Depot, res: &mut Response) {
     let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
-    let Some((_, raw_body)) = authenticate_node_peer(req, &st, res).await else {
+    let Some((_, raw_body)) = authenticate_node_peer(req, &st, true, res).await else {
         return;
     };
     handle_publish_artifact_body(&st, &raw_body, res).await;
+}
+
+/// Wait briefly for this host's local OpenRaft state machine to apply at least `min_index`
+/// so follower-host dispatch handlers always see the committed intent before evaluating it.
+async fn wait_local_applied_at_least(st: &Arc<DaemonState>, min_index: u64) -> Result<()> {
+    if min_index == 0 {
+        return Ok(());
+    }
+    let cur = st
+        .openraft
+        .raft
+        .metrics()
+        .borrow()
+        .last_applied
+        .map(|l| l.index)
+        .unwrap_or(0);
+    if cur >= min_index {
+        return Ok(());
+    }
+    st.openraft
+        .raft
+        .wait(Some(Duration::from_millis(1200)))
+        .applied_index_at_least(Some(min_index), "wait for committed dispatch intent")
+        .await
+        .map_err(|e| {
+            anyhow!(
+                "Host '{}' has not yet applied OpenRaft index {}: {}",
+                st.node_id,
+                min_index,
+                e
+            )
+        })?;
+    Ok(())
+}
+
+#[handler]
+async fn mesh_workload_hold(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    let Some((_, raw_body)) = authenticate_node_peer(req, &st, true, res).await else {
+        return;
+    };
+    let payload: MeshWorkloadHoldRequest = match serde_json::from_slice(&raw_body) {
+        Ok(p) => p,
+        Err(e) => {
+            res.status_code(StatusCode::BAD_REQUEST);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+            return;
+        }
+    };
+    if let Err(e) = wait_local_applied_at_least(&st, payload.min_raft_index).await {
+        res.status_code(StatusCode::SERVICE_UNAVAILABLE);
+        res.render(Json(serde_json::json!({ "error": e.to_string() })));
+        return;
+    }
+    let applied = match st.openraft.state_machine.read_applied_state() {
+        Ok((_, a)) => a,
+        Err(e) => {
+            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+            return;
+        }
+    };
+    match st
+        .host_guard
+        .hold_capacity(
+            &payload.intent_id,
+            payload.expected_fencing_epoch,
+            &applied,
+            &payload.op_id,
+        )
+        .await
+    {
+        Ok(hold) => res.render(Json(serde_json::json!({ "ok": true, "hold": hold }))),
+        Err(e) => {
+            res.status_code(StatusCode::CONFLICT);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+        }
+    }
+}
+
+#[handler]
+async fn mesh_workload_launch(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    let Some((_, raw_body)) = authenticate_node_peer(req, &st, true, res).await else {
+        return;
+    };
+    let payload: MeshWorkloadLaunchRequest = match serde_json::from_slice(&raw_body) {
+        Ok(p) => p,
+        Err(e) => {
+            res.status_code(StatusCode::BAD_REQUEST);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+            return;
+        }
+    };
+    if let Err(e) = wait_local_applied_at_least(&st, payload.min_raft_index).await {
+        res.status_code(StatusCode::SERVICE_UNAVAILABLE);
+        res.render(Json(serde_json::json!({ "error": e.to_string() })));
+        return;
+    }
+    let m = st.openraft.raft.metrics().borrow().clone();
+    let applied = match st.openraft.state_machine.read_applied_state() {
+        Ok((_, a)) => a,
+        Err(e) => {
+            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+            return;
+        }
+    };
+    match st
+        .host_guard
+        .verify_and_launch(
+            &st.group_id,
+            &payload.intent_id,
+            payload.expected_fencing_epoch,
+            &applied,
+            m.current_term,
+            m.last_applied.map(|l| l.index).unwrap_or(1),
+            &st.execution,
+            &st.cas,
+        )
+        .await
+    {
+        Ok((report, lease_id)) => res.render(Json(serde_json::json!({
+            "ok": true,
+            "lease_id": lease_id,
+            "report": report
+        }))),
+        Err(e) => {
+            res.status_code(StatusCode::BAD_REQUEST);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+        }
+    }
+}
+
+#[handler]
+async fn mesh_workload_inspect(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    if authenticate_node_peer(req, &st, false, res).await.is_none() {
+        return;
+    }
+    let backend_raw = req.param::<String>("backend").unwrap_or_default();
+    let cell_id = req.param::<String>("cell_id").unwrap_or_default();
+    let replica_id = req
+        .param::<String>("replica_id")
+        .unwrap_or_else(|| "r0".to_string());
+    let backend = match parse_backend_kind(&backend_raw) {
+        Ok(b) => b,
+        Err(e) => {
+            res.status_code(StatusCode::BAD_REQUEST);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+            return;
+        }
+    };
+    match st.execution.inspect(backend, &cell_id, &replica_id).await {
+        Ok(report) => res.render(Json(serde_json::json!({ "ok": true, "report": report }))),
+        Err(e) => {
+            res.status_code(StatusCode::BAD_REQUEST);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+        }
+    }
+}
+
+#[handler]
+async fn mesh_workload_terminate(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    let Some((_, raw_body)) = authenticate_node_peer(req, &st, true, res).await else {
+        return;
+    };
+    let payload: MeshWorkloadTerminateRequest = match serde_json::from_slice(&raw_body) {
+        Ok(p) => p,
+        Err(e) => {
+            res.status_code(StatusCode::BAD_REQUEST);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+            return;
+        }
+    };
+    let m = st.openraft.raft.metrics().borrow().clone();
+    let applied = match st.openraft.state_machine.read_applied_state() {
+        Ok((_, a)) => a,
+        Err(e) => {
+            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+            return;
+        }
+    };
+    let Some(intent) = applied.dispatch_intents.get(&payload.intent_id) else {
+        res.status_code(StatusCode::NOT_FOUND);
+        res.render(Json(serde_json::json!({
+            "error": format!("Dispatch intent '{}' not found on host", payload.intent_id)
+        })));
+        return;
+    };
+    if intent.fencing_epoch != payload.expected_fencing_epoch {
+        res.status_code(StatusCode::CONFLICT);
+        res.render(Json(serde_json::json!({
+            "error": format!(
+                "Terminate epoch mismatch for '{}': expected {}, committed {}",
+                payload.intent_id, payload.expected_fencing_epoch, intent.fencing_epoch
+            )
+        })));
+        return;
+    }
+    let Some(spec) = applied.intent_specs.get(&payload.intent_id) else {
+        res.status_code(StatusCode::NOT_FOUND);
+        res.render(Json(serde_json::json!({
+            "error": format!("DurableIntentSpec '{}' not found on host", payload.intent_id)
+        })));
+        return;
+    };
+    let reservation_key = applied
+        .reservations
+        .get(&intent.resource_key)
+        .map(|r| r.reservation_key.clone())
+        .unwrap_or_default();
+
+    match st
+        .host_guard
+        .terminate_and_attest(
+            &st.execution,
+            &st.group_id,
+            &st.current_node_key_id(),
+            &st.current_privkey(),
+            intent,
+            spec,
+            &reservation_key,
+            m.current_term,
+            m.last_applied.map(|l| l.index).unwrap_or(1),
+        )
+        .await
+    {
+        Ok((report, stop_attestation)) => res.render(Json(serde_json::json!({
+            "ok": true,
+            "report": report,
+            "stop_attestation": stop_attestation
+        }))),
+        Err(e) => {
+            res.status_code(StatusCode::BAD_REQUEST);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+        }
+    }
+}
+
+/// Separate leader-only dispatch reconciliation step: drives committed non-terminal
+/// `DurableDispatchIntent` records through `Proposed -> Preparing -> Held -> Committed`
+/// without holding any Raft state-machine lock during network/execution I/O!
+pub async fn reconcile_dispatch_intents_once(st: &Arc<DaemonState>) -> Result<usize> {
+    let freshness = st
+        .openraft
+        .check_freshness(st.freshness_max_stale_ms)
+        .await;
+    if !matches!(freshness, Ok(QuorumFreshnessStatus::FreshLeader { .. })) {
+        return Ok(0);
+    }
+
+    let (_, applied) = st.openraft.state_machine.read_applied_state()?;
+    let pending_ids: Vec<String> = applied
+        .dispatch_intents
+        .iter()
+        .filter(|(id, intent)| {
+            matches!(
+                intent.state,
+                DispatchIntentState::Proposed
+                    | DispatchIntentState::Preparing
+                    | DispatchIntentState::Held
+            ) && applied.intent_specs.contains_key(*id)
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+
+    if pending_ids.is_empty() {
+        return Ok(0);
+    }
+
+    let mut progressed = 0usize;
+    let node_kid = st.current_node_key_id();
+    let node_sk = st.current_privkey();
+
+    for intent_id in pending_ids {
+        // Re-read fresh applied state on each step so we never act on stale snapshots.
+        let (_, cur_applied) = st.openraft.state_machine.read_applied_state()?;
+        let Some(intent) = cur_applied.dispatch_intents.get(&intent_id).cloned() else {
+            continue;
+        };
+        let Some(spec) = cur_applied.intent_specs.get(&intent_id).cloned() else {
+            continue;
+        };
+        let Some(target_entry) = st.cluster.nodes.get(&intent.target_node_id) else {
+            continue;
+        };
+        let target_url = st.peer_api_url(&target_entry.api_addr);
+
+        // Step A: Proposed -> Preparing
+        if intent.state == DispatchIntentState::Proposed {
+            if st
+                .openraft
+                .raft
+                .client_write(NexusRaftCommand::TransitionDispatchIntent {
+                    intent_id: intent_id.clone(),
+                    expected_fencing_epoch: intent.fencing_epoch,
+                    new_state: DispatchIntentState::Preparing,
+                })
+                .await
+                .is_ok()
+            {
+                progressed += 1;
+            } else {
+                continue;
+            }
+        }
+
+        // Refresh after potential Proposed -> Preparing commit
+        let (last_applied_id, cur_applied) = st.openraft.state_machine.read_applied_state()?;
+        let Some(intent) = cur_applied.dispatch_intents.get(&intent_id).cloned() else {
+            continue;
+        };
+        let min_raft_index = last_applied_id.map(|l| l.index).unwrap_or(0);
+
+        // Step B: Preparing -> Hold on target host -> Held
+        if intent.state == DispatchIntentState::Preparing {
+            let hold_req = MeshWorkloadHoldRequest {
+                intent_id: intent_id.clone(),
+                expected_fencing_epoch: intent.fencing_epoch,
+                op_id: format!("hold-{}-e{}", intent_id, intent.fencing_epoch),
+                min_raft_index,
+            };
+            let hold_res = client::daemon_api_json_signed_tls(
+                "POST",
+                &target_url,
+                "/mesh/v1/workloads/hold",
+                Some(&serde_json::to_value(&hold_req)?),
+                &node_kid,
+                &node_sk,
+                st.tls_client.as_ref(),
+            )
+            .await;
+            match hold_res {
+                Ok((200, _)) => {
+                    if st
+                        .openraft
+                        .raft
+                        .client_write(NexusRaftCommand::TransitionDispatchIntent {
+                            intent_id: intent_id.clone(),
+                            expected_fencing_epoch: intent.fencing_epoch,
+                            new_state: DispatchIntentState::Held,
+                        })
+                        .await
+                        .is_ok()
+                    {
+                        progressed += 1;
+                    } else {
+                        continue;
+                    }
+                }
+                _ => continue,
+            }
+        }
+
+        // Refresh after potential Preparing -> Held commit
+        let (last_applied_id, cur_applied) = st.openraft.state_machine.read_applied_state()?;
+        let Some(intent) = cur_applied.dispatch_intents.get(&intent_id).cloned() else {
+            continue;
+        };
+        let min_raft_index = last_applied_id.map(|l| l.index).unwrap_or(0);
+
+        // Step C: Held -> Launch on target host -> Committed + UpsertDeployment
+        if intent.state == DispatchIntentState::Held {
+            let launch_req = MeshWorkloadLaunchRequest {
+                intent_id: intent_id.clone(),
+                expected_fencing_epoch: intent.fencing_epoch,
+                min_raft_index,
+            };
+            let launch_res = client::daemon_api_json_signed_tls(
+                "POST",
+                &target_url,
+                "/mesh/v1/workloads/launch",
+                Some(&serde_json::to_value(&launch_req)?),
+                &node_kid,
+                &node_sk,
+                st.tls_client.as_ref(),
+            )
+            .await;
+            if let Ok((200, val)) = launch_res {
+                let lease_id = val["lease_id"]
+                    .as_str()
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| {
+                        format!("raft-lease-{}-e{}", intent.workload_id, intent.fencing_epoch)
+                    });
+                let committed = st
+                    .openraft
+                    .raft
+                    .client_write(NexusRaftCommand::TransitionDispatchIntent {
+                        intent_id: intent_id.clone(),
+                        expected_fencing_epoch: intent.fencing_epoch,
+                        new_state: DispatchIntentState::Committed,
+                    })
+                    .await;
+                if committed.is_ok() {
+                    let durable_dep = DurableDeploymentState {
+                        cell_id: spec.cell_id.clone(),
+                        replica_id: spec.replica_id.clone(),
+                        workload_id: spec.workload_id.clone(),
+                        target_node_id: intent.target_node_id.clone(),
+                        backend_tag: spec.backend_tag.clone(),
+                        resource_key: intent.resource_key.clone(),
+                        artifact_cid: spec.artifact_cid.clone(),
+                        fencing_epoch: intent.fencing_epoch,
+                        lease_id,
+                        cpu_cores: spec.cpu_cores,
+                        ram_mb: spec.ram_mb,
+                        desired_running: true,
+                        recorded_at_ms: now_ms(),
+                    };
+                    let _ = st
+                        .openraft
+                        .raft
+                        .client_write(NexusRaftCommand::UpsertDeployment {
+                            record: durable_dep,
+                        })
+                        .await;
+                    progressed += 1;
+                }
+            }
+        }
+    }
+
+    Ok(progressed)
+}
+
+fn spawn_dispatch_reconciler(state: Arc<DaemonState>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_millis(120));
+        loop {
+            tokio::select! {
+                _ = interval.tick() => {}
+                _ = state.dispatch_notify.notified() => {}
+            }
+            let _ = reconcile_dispatch_intents_once(&state).await;
+        }
+    })
 }
 
 #[handler]
@@ -1701,6 +2199,65 @@ async fn deploy_cell_orchestrated(
     req: DeployCellRequest,
 ) -> Result<serde_json::Value> {
     let backend = parse_backend_kind(&req.backend)?;
+    let workload_id = format!("wl-{}-{}", req.cell_id, req.replica_id);
+    let resource_key = format!("cell:{}:{}", req.cell_id, req.replica_id);
+    let request_id = req
+        .request_id
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("deploy-{}-{}", workload_id, uuid::Uuid::new_v4().simple()));
+
+    // 0. Check OpenRaft idempotency BEFORE replicating artifacts or selecting a new target!
+    let (_, pre_applied) = st.openraft.state_machine.read_applied_state()?;
+    if let Some(NexusRaftResponse::Reserved {
+        fencing_epoch,
+        intent_id,
+        ..
+    }) = pre_applied.idempotency_results.get(&request_id).cloned()
+    {
+        st.dispatch_notify.notify_one();
+        // Wait for the existing intent to reach Committed (if still reconciling).
+        let wait_start = tokio::time::Instant::now();
+        while wait_start.elapsed() < Duration::from_secs(12) {
+            let (_, cur) = st.openraft.state_machine.read_applied_state()?;
+            if let Some(intent) = cur.dispatch_intents.get(&intent_id) {
+                if intent.state == DispatchIntentState::Committed {
+                    let dep_key = format!("{}:{}", req.cell_id, req.replica_id);
+                    let target_node_id = intent.target_node_id.clone();
+                    let lease_id = cur
+                        .deployments
+                        .get(&dep_key)
+                        .map(|d| d.lease_id.clone())
+                        .unwrap_or_else(|| {
+                            format!("raft-lease-{}-e{}", intent.workload_id, fencing_epoch)
+                        });
+                    let artifact_cid = cur
+                        .intent_specs
+                        .get(&intent_id)
+                        .map(|s| s.artifact_cid.clone())
+                        .unwrap_or_default();
+                    return Ok(serde_json::json!({
+                        "ok": true,
+                        "deduplicated": true,
+                        "intent_id": intent_id,
+                        "cell_id": req.cell_id,
+                        "replica_id": req.replica_id,
+                        "target_node_id": target_node_id,
+                        "backend": backend,
+                        "artifact_cid": artifact_cid,
+                        "lease_id": lease_id,
+                        "fencing_epoch": fencing_epoch
+                    }));
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        anyhow::bail!(
+            "Deduplicated dispatch intent '{}' did not reach Committed within timeout",
+            intent_id
+        );
+    }
+
     let min_enforcement = if req.require_hard_isolated {
         Some(EnforcementProfile {
             isolation: EnforcementLevel::HardIsolated,
@@ -1710,7 +2267,7 @@ async fn deploy_cell_orchestrated(
         None
     };
 
-    // 1. Refresh live CRDT capabilities across all nodes in the mesh.
+    // 1. Refresh live peer capabilities verified against committed `SYS_KEY_REGISTRY`.
     let live_nodes = st.refresh_mesh_crdt().await?;
 
     // 2. Select best eligible target node.
@@ -1741,7 +2298,6 @@ async fn deploy_cell_orchestrated(
         )
     })?;
     let target_node_id = target.node_id.clone();
-    let target_adv = target.signed_advertisement.clone();
 
     let node_kid = st.current_node_key_id();
     let node_sk = st.current_privkey();
@@ -1780,242 +2336,103 @@ async fn deploy_cell_orchestrated(
         .unwrap_or("application/octet-stream")
         .to_string();
 
-    // 4. Commit authoritative reservation & durable dispatch intent in OpenRaft FIRST!
-    let workload_id = format!("wl-{}-{}", req.cell_id, req.replica_id);
-    let resource_key = format!("cell:{}:{}", req.cell_id, req.replica_id);
+    // 4. Commit authoritative reservation & durable dispatch intent WITH spec in OpenRaft!
+    let durable_spec = DurableIntentSpec {
+        cell_id: req.cell_id.clone(),
+        replica_id: req.replica_id.clone(),
+        workload_id: workload_id.clone(),
+        target_node_id: target_node_id.clone(),
+        resource_key: resource_key.clone(),
+        backend_tag: backend.canonical_tag().to_string(),
+        artifact_cid: artifact_cid.clone(),
+        artifact_media_type,
+        cpu_cores: req.cpu_cores,
+        ram_mb: req.ram_mb,
+        entrypoint: req.entrypoint,
+        args: req.args,
+        env: req.env,
+        lease_ttl_ms: req.lease_ttl_ms,
+    };
     let raft_res = st
         .openraft
         .raft
-        .client_write(NexusRaftCommand::ScheduleAndReserveWorkload {
-            request_id: format!("deploy-{}-{}", workload_id, uuid::Uuid::new_v4().simple()),
-            workload_id: workload_id.clone(),
-            cell_id: req.cell_id.clone(),
-            replica_id: req.replica_id.clone(),
-            target_node_id: target_node_id.clone(),
-            resource_key: resource_key.clone(),
-            cpu_cores: req.cpu_cores,
-            ram_mb: req.ram_mb,
-            backend_tag: backend.canonical_tag().to_string(),
+        .client_write(NexusRaftCommand::ScheduleAndReserveWorkloadWithSpec {
+            request_id,
+            spec: durable_spec,
         })
         .await
-        .map_err(|e| anyhow!("OpenRaft ScheduleAndReserveWorkload failed: {}", e))?;
-    let fencing_epoch_from_raft = match raft_res.data {
-        NexusRaftResponse::Reserved { fencing_epoch, .. } => fencing_epoch,
+        .map_err(|e| anyhow!("OpenRaft ScheduleAndReserveWorkloadWithSpec failed: {}", e))?;
+
+    let (intent_id, fencing_epoch, deduplicated) = match raft_res.data {
+        NexusRaftResponse::Reserved {
+            fencing_epoch,
+            intent_id,
+            deduplicated,
+            ..
+        } => (intent_id, fencing_epoch, deduplicated),
         NexusRaftResponse::Rejected { reason } => {
             anyhow::bail!("OpenRaft rejected reservation: {}", reason)
         }
         other => anyhow::bail!("Unexpected OpenRaft reservation response: {:?}", other),
     };
 
-    // 5. Remote CapacityRpc::TryHold on target node over framed TCP!
-    let mut backend_slots = BTreeMap::new();
-    backend_slots.insert(backend, 1);
-    let reservation = NodeReservation {
-        cpu_cores: req.cpu_cores,
-        ram_mb: req.ram_mb,
-        gpu_vram_mb: 0,
-        wasm_slots: if backend == BackendKind::Wasm { 1 } else { 0 },
-        backend_slots: backend_slots.clone(),
-    };
-
-    let epoch = {
-        let c = st.coord.lock().await;
-        c.as_ref().map(|g| g.membership_epoch).unwrap_or(1)
-    };
-    let hold_req = SignedCapacityRequest::sign(
-        &st.group_id,
-        epoch,
-        &st.node_id,
-        format!("op-hold-{}-{}", workload_id, uuid::Uuid::new_v4().simple()),
-        CapacityRpc::TryHold {
-            workload_id: workload_id.clone(),
-            resource_key: resource_key.clone(),
-            advertisement: target_adv,
-            requested: reservation,
-            hold_ttl_ms: 15_000,
-        },
-        &node_sk,
-    )?;
-    let hold_record = match st
-        .mesh_client
-        .send_capacity_rpc(&target_node_id, hold_req)
-        .await?
-    {
-        WireResponse::ReservationOk { record } => record,
-        other => anyhow::bail!("Remote TryHold on '{}' failed: {:?}", target_node_id, other),
-    };
-
-    // 6. Issue host-fenced lease bound to the OpenRaft fencing epoch.
-    let now = CoordinationGroup::now_ms();
-    let lease = {
-        let mut c = st.coord.lock().await;
-        let coord = c
-            .as_mut()
-            .ok_or_else(|| anyhow!("Coordinator not initialized"))?;
-        let next_epoch = coord
-            .active_leases
-            .get(&resource_key)
-            .map(|l| l.fencing_epoch)
-            .unwrap_or(0)
-            .saturating_add(1)
-            .max(fencing_epoch_from_raft);
-        let proposal = LeaseProposal {
-            lease_id: format!("lease-{}", uuid::Uuid::new_v4().simple()),
-            group_id: st.group_id.clone(),
-            resource_key: resource_key.clone(),
-            holder_node_id: target_node_id.clone(),
-            workload_id: workload_id.clone(),
-            fencing_epoch: next_epoch,
-            issued_at_ms: now,
-            expires_at_ms: now.saturating_add(req.lease_ttl_ms),
-            requested_resources: Some(LeaseResourceSpec {
-                reservation_key: hold_record.reservation_key,
-                cpu_cores: req.cpu_cores,
-                ram_mb: req.ram_mb,
-                gpu_vram_mb: 0,
-                wasm_slots: if backend == BackendKind::Wasm { 1 } else { 0 },
-                backend_slots,
-            }),
-        };
-        st.mesh_client
-            .propose_and_commit_lease_with_quorum(coord, &st.peer_ids, &st.node_id, &proposal, now)
-            .await?
-    };
-
-    // 7. Remote CapacityRpc::BindLease on target node!
-    let bind_req = SignedCapacityRequest::sign(
-        &st.group_id,
-        epoch,
-        &st.node_id,
-        format!("op-bind-{}-{}", workload_id, uuid::Uuid::new_v4().simple()),
-        CapacityRpc::BindLease {
-            lease: lease.clone(),
-        },
-        &node_sk,
-    )?;
-    match st
-        .mesh_client
-        .send_capacity_rpc(&target_node_id, bind_req)
-        .await?
-    {
-        WireResponse::ReservationOk { .. } => {}
-        other => anyhow::bail!(
-            "Remote BindLease on '{}' failed: {:?}",
-            target_node_id,
-            other
-        ),
+    // 5. Wake the separate leader dispatch reconciliation worker and await `Committed`!
+    st.dispatch_notify.notify_one();
+    let wait_start = tokio::time::Instant::now();
+    let mut reached_committed = false;
+    while wait_start.elapsed() < Duration::from_secs(15) {
+        let (_, cur) = st.openraft.state_machine.read_applied_state()?;
+        if let Some(intent) = cur.dispatch_intents.get(&intent_id) {
+            if intent.state == DispatchIntentState::Committed {
+                reached_committed = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    if !reached_committed {
+        anyhow::bail!(
+            "Dispatch intent '{}' (epoch={}) committed in OpenRaft but target host '{}' did not complete launch within timeout",
+            intent_id,
+            fencing_epoch,
+            target_node_id
+        );
     }
 
-    // 8. Remote WorkloadRpc::Launch on target node!
-    let exec_spec = CellExecutionSpec {
-        cell_id: req.cell_id.clone(),
-        replica_id: req.replica_id.clone(),
-        instance_id: format!("inst-{}-{}", req.cell_id, uuid::Uuid::new_v4().simple()),
-        workload_id: workload_id.clone(),
-        backend,
-        artifact_cid: artifact_cid.clone(),
-        artifact_media_type,
-        resource_key: resource_key.clone(),
-        cpu_cores: req.cpu_cores,
-        ram_mb: req.ram_mb,
-        gpu_vram_mb: 0,
-        entrypoint: req.entrypoint,
-        args: req.args,
-        env: req.env,
-    };
-    let launch_req = SignedWorkloadRequest::sign(
-        &st.group_id,
-        epoch,
-        &st.node_id,
-        format!(
-            "op-launch-{}-{}",
-            workload_id,
-            uuid::Uuid::new_v4().simple()
-        ),
-        WorkloadRpc::Launch {
-            spec: exec_spec,
-            lease: lease.clone(),
-        },
-        &node_sk,
-    )?;
-    let report: ExecutionInstanceReport = match st
-        .mesh_client
-        .send_workload_rpc(&target_node_id, launch_req)
-        .await?
-    {
-        WireResponse::WorkloadOk { report } => report,
-        other => anyhow::bail!(
-            "Remote WorkloadRpc::Launch on '{}' failed: {:?}",
-            target_node_id,
-            other
-        ),
-    };
-
-    // 9. Commit durable deployment record into OpenRaft (`state.db`) + local cache!
-    let durable_dep = DurableDeploymentState {
-        cell_id: req.cell_id.clone(),
-        replica_id: req.replica_id.clone(),
-        workload_id: workload_id.clone(),
-        target_node_id: target_node_id.clone(),
-        backend_tag: backend.canonical_tag().to_string(),
-        resource_key: resource_key.clone(),
-        artifact_cid: artifact_cid.clone(),
-        fencing_epoch: fencing_epoch_from_raft,
-        lease_id: lease.lease_id.clone(),
-        cpu_cores: req.cpu_cores,
-        ram_mb: req.ram_mb,
-        desired_running: true,
-        recorded_at_ms: now_ms(),
-    };
-    let _ = st
-        .openraft
-        .raft
-        .client_write(NexusRaftCommand::UpsertDeployment {
-            record: durable_dep,
-        })
-        .await;
-
-    if target_node_id == st.node_id {
-        let _ = st
-            .record_host_ownership(HostOwnershipRecord {
-                cell_id: req.cell_id.clone(),
-                replica_id: req.replica_id.clone(),
-                workload_id: workload_id.clone(),
-                backend,
-                resource_key: resource_key.clone(),
-                fencing_epoch: fencing_epoch_from_raft,
-                lease_id: lease.lease_id.clone(),
-                artifact_cid: artifact_cid.clone(),
-                confirmed_terminated: false,
-                stop_attestation_digest: None,
-                updated_at_ms: now_ms(),
-            })
-            .await;
-    }
-
-    st.deployments.lock().await.insert(
-        (req.cell_id.clone(), req.replica_id.clone()),
-        DeployedCellRecord {
-            cell_id: req.cell_id.clone(),
-            replica_id: req.replica_id.clone(),
-            workload_id,
-            target_node_id: target_node_id.clone(),
-            backend,
-            resource_key,
-            artifact_cid: artifact_cid.clone(),
-            lease: lease.clone(),
-        },
+    // 6. Query target host `/mesh/v1/workloads/inspect/...` for the live ExecutionInstanceReport.
+    let inspect_path = format!(
+        "/mesh/v1/workloads/inspect/{}/{}/{}",
+        backend.canonical_tag(),
+        req.cell_id,
+        req.replica_id
     );
+    let report: Option<ExecutionInstanceReport> = match client::daemon_api_json_signed_tls(
+        "GET",
+        &target_api_url,
+        &inspect_path,
+        None,
+        &node_kid,
+        &node_sk,
+        st.tls_client.as_ref(),
+    )
+    .await
+    {
+        Ok((200, v)) => serde_json::from_value(v["report"].clone()).ok().flatten(),
+        _ => None,
+    };
 
+    let lease_id = format!("raft-lease-{}-e{}", workload_id, fencing_epoch);
     Ok(serde_json::json!({
         "ok": true,
+        "deduplicated": deduplicated,
+        "intent_id": intent_id,
         "cell_id": req.cell_id,
         "replica_id": req.replica_id,
         "target_node_id": target_node_id,
         "backend": backend,
         "artifact_cid": artifact_cid,
-        "lease_id": lease.lease_id,
-        "fencing_epoch": lease.fencing_epoch,
+        "lease_id": lease_id,
+        "fencing_epoch": fencing_epoch,
         "report": report
     }))
 }
@@ -2033,78 +2450,69 @@ async fn api_inspect_cell(req: &mut Request, depot: &mut Depot, res: &mut Respon
     let replica_id = req
         .param::<String>("replica_id")
         .unwrap_or_else(|| "r0".to_string());
-    let record = st
-        .deployments
-        .lock()
-        .await
-        .get(&(cell_id.clone(), replica_id.clone()))
-        .cloned();
-    let Some(rec) = record else {
-        // Fallback to durable OpenRaft committed state so inspect works even after restart!
-        let k = format!("{}:{}", cell_id, replica_id);
-        if let Ok((_, applied)) = st.openraft.state_machine.read_applied_state() {
-            if let Some(d) = applied.deployments.get(&k) {
-                res.render(Json(serde_json::json!({
-                    "ok": true,
-                    "target_node_id": d.target_node_id,
-                    "backend": d.backend_tag,
-                    "durable_state": d
-                })));
-                return;
-            }
-        }
-        res.status_code(StatusCode::NOT_FOUND);
-        res.render(Json(serde_json::json!({
-            "error": format!("Cell ({}, {}) not found", cell_id, replica_id)
-        })));
-        return;
-    };
-    let epoch = st
-        .coord
-        .lock()
-        .await
-        .as_ref()
-        .map(|g| g.membership_epoch)
-        .unwrap_or(1);
-    let inspect_req = match SignedWorkloadRequest::sign(
-        &st.group_id,
-        epoch,
-        &st.node_id,
-        format!("op-inspect-{}", uuid::Uuid::new_v4().simple()),
-        WorkloadRpc::Inspect {
-            backend: rec.backend,
-            cell_id,
-            replica_id,
-        },
-        &st.current_privkey(),
-    ) {
-        Ok(r) => r,
+    let k = format!("{}:{}", cell_id, replica_id);
+    let dep = match st.openraft.state_machine.read_applied_state() {
+        Ok((_, applied)) => applied.deployments.get(&k).cloned(),
         Err(e) => {
             res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
             res.render(Json(serde_json::json!({ "error": e.to_string() })));
             return;
         }
     };
-    match st
-        .mesh_client
-        .send_workload_rpc(&rec.target_node_id, inspect_req)
-        .await
+    let Some(dep) = dep else {
+        res.status_code(StatusCode::NOT_FOUND);
+        res.render(Json(serde_json::json!({
+            "error": format!("Cell ({}, {}) not found", cell_id, replica_id)
+        })));
+        return;
+    };
+    let Some(target_entry) = st.cluster.nodes.get(&dep.target_node_id) else {
+        res.render(Json(serde_json::json!({
+            "ok": true,
+            "target_node_id": dep.target_node_id,
+            "backend": dep.backend_tag,
+            "durable_state": dep
+        })));
+        return;
+    };
+    let target_url = st.peer_api_url(&target_entry.api_addr);
+    let inspect_path = format!(
+        "/mesh/v1/workloads/inspect/{}/{}/{}",
+        dep.backend_tag, cell_id, replica_id
+    );
+    match client::daemon_api_json_signed_tls(
+        "GET",
+        &target_url,
+        &inspect_path,
+        None,
+        &st.current_node_key_id(),
+        &st.current_privkey(),
+        st.tls_client.as_ref(),
+    )
+    .await
     {
-        Ok(WireResponse::WorkloadInspectOk { report }) => {
+        Ok((200, val)) => {
             res.render(Json(serde_json::json!({
                 "ok": true,
-                "target_node_id": rec.target_node_id,
-                "backend": rec.backend,
-                "report": report
+                "target_node_id": dep.target_node_id,
+                "backend": dep.backend_tag,
+                "durable_state": dep,
+                "report": val["report"]
             })));
         }
-        Ok(other) => {
-            res.status_code(StatusCode::BAD_GATEWAY);
-            res.render(Json(serde_json::json!({ "error": format!("{:?}", other) })));
+        Ok((status_code, val)) => {
+            res.status_code(StatusCode::from_u16(status_code).unwrap_or(StatusCode::BAD_GATEWAY));
+            res.render(Json(val));
         }
-        Err(e) => {
-            res.status_code(StatusCode::BAD_GATEWAY);
-            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+        Err(_) => {
+            // Host may be temporarily unreachable; still return authoritative committed OpenRaft state!
+            res.render(Json(serde_json::json!({
+                "ok": true,
+                "target_node_id": dep.target_node_id,
+                "backend": dep.backend_tag,
+                "durable_state": dep,
+                "report": serde_json::Value::Null
+            })));
         }
     }
 }
@@ -2130,129 +2538,143 @@ async fn api_terminate_cell(req: &mut Request, depot: &mut Depot, res: &mut Resp
     let replica_id = req
         .param::<String>("replica_id")
         .unwrap_or_else(|| "r0".to_string());
-    let record = st
-        .deployments
-        .lock()
-        .await
-        .get(&(cell_id.clone(), replica_id.clone()))
-        .cloned();
-    let Some(rec) = record else {
+    let k = format!("{}:{}", cell_id, replica_id);
+    let dep = match st.openraft.state_machine.read_applied_state() {
+        Ok((_, applied)) => applied.deployments.get(&k).cloned(),
+        Err(e) => {
+            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+            return;
+        }
+    };
+    let Some(dep) = dep else {
         res.status_code(StatusCode::NOT_FOUND);
         res.render(Json(serde_json::json!({
             "error": format!("Cell ({}, {}) not found", cell_id, replica_id)
         })));
         return;
     };
-    let epoch = st
-        .coord
-        .lock()
-        .await
-        .as_ref()
-        .map(|g| g.membership_epoch)
-        .unwrap_or(1);
-    let node_sk = st.current_privkey();
-
-    let term_req = match SignedWorkloadRequest::sign(
-        &st.group_id,
-        epoch,
-        &st.node_id,
-        format!("op-term-{}", uuid::Uuid::new_v4().simple()),
-        WorkloadRpc::Terminate {
-            backend: rec.backend,
-            cell_id: cell_id.clone(),
-            replica_id: replica_id.clone(),
-            lease: rec.lease.clone(),
-        },
-        &node_sk,
-    ) {
-        Ok(r) => r,
-        Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(serde_json::json!({ "error": e.to_string() })));
-            return;
-        }
+    let Some(target_entry) = st.cluster.nodes.get(&dep.target_node_id) else {
+        res.status_code(StatusCode::BAD_GATEWAY);
+        res.render(Json(serde_json::json!({
+            "error": format!("Target node '{}' not found in cluster", dep.target_node_id)
+        })));
+        return;
     };
-    let (report, stop_attestation) = match st
-        .mesh_client
-        .send_workload_rpc(&rec.target_node_id, term_req)
-        .await
+    let target_url = st.peer_api_url(&target_entry.api_addr);
+    let intent_id = format!("intent-{}-e{}", dep.workload_id, dep.fencing_epoch);
+    let term_body = serde_json::json!({
+        "intent_id": intent_id,
+        "expected_fencing_epoch": dep.fencing_epoch
+    });
+    let (status_code, val) = match client::daemon_api_json_signed_tls(
+        "POST",
+        &target_url,
+        "/mesh/v1/workloads/terminate",
+        Some(&term_body),
+        &st.current_node_key_id(),
+        &st.current_privkey(),
+        st.tls_client.as_ref(),
+    )
+    .await
     {
-        Ok(WireResponse::WorkloadTerminatedOk {
-            report,
-            stop_attestation,
-        }) => (report, stop_attestation),
-        Ok(other) => {
-            res.status_code(StatusCode::BAD_GATEWAY);
-            res.render(Json(serde_json::json!({ "error": format!("{:?}", other) })));
-            return;
-        }
+        Ok(r) => r,
         Err(e) => {
             res.status_code(StatusCode::BAD_GATEWAY);
             res.render(Json(serde_json::json!({ "error": e.to_string() })));
             return;
         }
     };
-    let stop_digest = format!(
-        "blake3:{}",
-        blake3::hash(
-            serde_json::to_vec(&stop_attestation)
-                .unwrap_or_default()
-                .as_slice()
-        )
-        .to_hex()
-    );
+    if status_code != 200 {
+        res.status_code(StatusCode::from_u16(status_code).unwrap_or(StatusCode::BAD_GATEWAY));
+        res.render(Json(val));
+        return;
+    }
 
-    let rel_req = match SignedCapacityRequest::sign(
-        &st.group_id,
-        epoch,
-        &st.node_id,
-        format!("op-rel-{}", uuid::Uuid::new_v4().simple()),
-        CapacityRpc::Release {
-            workload_id: rec.workload_id.clone(),
-            proof: WireReleaseProof::HostExecutionStopped {
-                attestation: stop_attestation,
-            },
-        },
-        &node_sk,
-    ) {
+    let report: ExecutionInstanceReport = match serde_json::from_value(val["report"].clone()) {
         Ok(r) => r,
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(serde_json::json!({ "error": e.to_string() })));
-            return;
-        }
-    };
-    let capacity_reclaimed = match st
-        .mesh_client
-        .send_capacity_rpc(&rec.target_node_id, rel_req)
-        .await
-    {
-        Ok(WireResponse::ReleasedOk { released }) => released,
-        Ok(other) => {
             res.status_code(StatusCode::BAD_GATEWAY);
             res.render(Json(serde_json::json!({
-                "error": format!("Capacity release failed: {:?}", other)
+                "error": format!("Malformed terminate report from '{}': {}", dep.target_node_id, e)
             })));
             return;
         }
-        Err(e) => {
+    };
+    let stop_attestation: OpenRaftHostStopAttestation =
+        match serde_json::from_value(val["stop_attestation"].clone()) {
+            Ok(a) => a,
+            Err(e) => {
+                res.status_code(StatusCode::BAD_GATEWAY);
+                res.render(Json(serde_json::json!({
+                    "error": format!("Missing/malformed stop_attestation from '{}': {}", dep.target_node_id, e)
+                })));
+                return;
+            }
+        };
+
+    // Cryptographically verify the host-signed `OpenRaftHostStopAttestation` against
+    // the target node's committed non-revoked Node key in `SYS_KEY_REGISTRY` BEFORE releasing!
+    if stop_attestation.group_id != st.group_id
+        || stop_attestation.node_id != dep.target_node_id
+        || stop_attestation.workload_id != dep.workload_id
+        || stop_attestation.resource_key != dep.resource_key
+        || stop_attestation.fencing_epoch != dep.fencing_epoch
+    {
+        res.status_code(StatusCode::BAD_GATEWAY);
+        res.render(Json(serde_json::json!({
+            "error": "Host stop_attestation fields do not match committed deployment"
+        })));
+        return;
+    }
+    let signer_key = match st.security.get_key(&stop_attestation.node_key_id).await {
+        Ok(Some(k)) => k,
+        _ => {
             res.status_code(StatusCode::BAD_GATEWAY);
-            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+            res.render(Json(serde_json::json!({
+                "error": format!(
+                    "Stop attestation signer key '{}' not found in SYS_KEY_REGISTRY",
+                    stop_attestation.node_key_id
+                )
+            })));
             return;
         }
     };
+    let key_belongs_to_target = signer_key.principal_kind == PrincipalKind::Node
+        && signer_key.status != KeyLifecycleStatus::Revoked
+        && (signer_key.key_id == dep.target_node_id
+            || signer_key.raft_node_id == Some(target_entry.raft_node_id));
+    if !key_belongs_to_target || stop_attestation.verify(&signer_key.pubkey_b64).is_err() {
+        res.status_code(StatusCode::BAD_GATEWAY);
+        res.render(Json(serde_json::json!({
+            "error": format!(
+                "Host stop_attestation signature verification failed for target node '{}' (key '{}')",
+                dep.target_node_id, stop_attestation.node_key_id
+            )
+        })));
+        return;
+    }
 
-    // Commit ConfirmRelease + RemoveDeployment in OpenRaft!
-    let _ = st
+    let stop_digest = stop_attestation.digest();
+
+    // Commit ConfirmRelease (`Committed -> Released`) + RemoveDeployment in OpenRaft!
+    let rel_res = st
         .openraft
         .raft
         .client_write(NexusRaftCommand::ConfirmRelease {
-            workload_id: rec.workload_id.clone(),
-            resource_key: rec.resource_key.clone(),
-            expected_fencing_epoch: rec.lease.fencing_epoch,
+            workload_id: dep.workload_id.clone(),
+            resource_key: dep.resource_key.clone(),
+            expected_fencing_epoch: dep.fencing_epoch,
             stop_attestation_digest: stop_digest.clone(),
         })
         .await;
+    if let Err(e) = rel_res {
+        res.status_code(StatusCode::SERVICE_UNAVAILABLE);
+        res.render(Json(serde_json::json!({
+            "error": format!("OpenRaft ConfirmRelease failed: {}", e)
+        })));
+        return;
+    }
     let _ = st
         .openraft
         .raft
@@ -2262,33 +2684,12 @@ async fn api_terminate_cell(req: &mut Request, depot: &mut Depot, res: &mut Resp
         })
         .await;
 
-    if rec.target_node_id == st.node_id {
-        let _ = st
-            .record_host_ownership(HostOwnershipRecord {
-                cell_id: cell_id.clone(),
-                replica_id: replica_id.clone(),
-                workload_id: rec.workload_id.clone(),
-                backend: rec.backend,
-                resource_key: rec.resource_key.clone(),
-                fencing_epoch: rec.lease.fencing_epoch,
-                lease_id: rec.lease.lease_id.clone(),
-                artifact_cid: rec.artifact_cid.clone(),
-                confirmed_terminated: true,
-                stop_attestation_digest: Some(stop_digest),
-                updated_at_ms: now_ms(),
-            })
-            .await;
-    }
-
-    st.deployments
-        .lock()
-        .await
-        .remove(&(cell_id, replica_id));
-
     res.render(Json(serde_json::json!({
         "ok": true,
-        "target_node_id": rec.target_node_id,
-        "capacity_reclaimed": capacity_reclaimed,
+        "target_node_id": dep.target_node_id,
+        "capacity_reclaimed": true,
+        "stop_attestation_digest": stop_digest,
+        "stop_attestation": stop_attestation,
         "report": report
     })));
 }
@@ -2304,10 +2705,12 @@ pub struct SpawnedDaemonHandle {
     http_task: tokio::task::JoinHandle<()>,
     mesh_task: tokio::task::JoinHandle<()>,
     bootstrap_task: tokio::task::JoinHandle<()>,
+    reconciler_task: tokio::task::JoinHandle<()>,
 }
 
 impl SpawnedDaemonHandle {
     pub async fn shutdown(self) {
+        self.reconciler_task.abort();
         self.bootstrap_task.abort();
         self.server_handle
             .stop_graceful(Some(Duration::from_millis(200)));
@@ -2340,6 +2743,7 @@ pub fn build_daemon_router(state: Arc<DaemonState>) -> Router {
         .push(Router::with_path("/api/v1/node/capabilities").get(api_node_capabilities))
         .push(Router::with_path("/api/v1/node/reconciliation").get(api_node_reconciliation))
         .push(Router::with_path("/api/v1/mesh/status").get(api_mesh_status))
+        .push(Router::with_path("/api/v1/dispatch/intents").get(api_dispatch_intents))
         .push(Router::with_path("/api/v1/keys").get(api_list_keys))
         .push(Router::with_path("/api/v1/keys/enroll").post(api_enroll_key))
         .push(Router::with_path("/api/v1/keys/rotate").post(api_rotate_key))
@@ -2353,15 +2757,13 @@ pub fn build_daemon_router(state: Arc<DaemonState>) -> Router {
         )
         .push(Router::with_path("/mesh/v1/capabilities").get(mesh_node_capabilities))
         .push(Router::with_path("/mesh/v1/artifacts/replicate").post(mesh_replicate_artifact))
-}
-
-fn ensure_host_ownership_table(db: &RedbDatabase) -> Result<()> {
-    let wt = db.begin_write()?;
-    {
-        let _ = wt.open_table(SYS_HOST_OWNERSHIP)?;
-    }
-    wt.commit()?;
-    Ok(())
+        .push(Router::with_path("/mesh/v1/workloads/hold").post(mesh_workload_hold))
+        .push(Router::with_path("/mesh/v1/workloads/launch").post(mesh_workload_launch))
+        .push(
+            Router::with_path("/mesh/v1/workloads/inspect/{backend}/{cell_id}/{replica_id}")
+                .get(mesh_workload_inspect),
+        )
+        .push(Router::with_path("/mesh/v1/workloads/terminate").post(mesh_workload_terminate))
 }
 
 /// Build the initial list of `KeyRegistryEntry` records from `cluster.json` for OpenRaft bootstrap.
@@ -2409,8 +2811,21 @@ fn build_bootstrap_key_entries(cluster: &ClusterBootstrapFile) -> Vec<KeyRegistr
     entries
 }
 
-/// Boot and spawn a live `NexusNodeDaemon` with OpenRaft as the single consensus authority.
+/// Boot and spawn a live `NexusNodeDaemon` with OpenRaft as the SOLE consensus & dispatch authority.
 pub async fn spawn_node_daemon(cfg: NodeDaemonConfig) -> Result<SpawnedDaemonHandle> {
+    // Fail-closed mandatory TLS 1.3 default (Gap B): refuse plaintext HTTP unless explicitly opted in!
+    if cfg.tls_cert_pem.is_some() != cfg.tls_key_pem.is_some() {
+        anyhow::bail!(
+            "Misconfigured TLS: both --tls-cert and --tls-key must be provided together"
+        );
+    }
+    let use_tls = cfg.tls_cert_pem.is_some() && cfg.tls_key_pem.is_some();
+    if !use_tls && !cfg.dev_allow_insecure_http {
+        anyhow::bail!(
+            "Refusing to start NexusNodeDaemon without TLS 1.3 (--tls-cert and --tls-key). Pass --dev-allow-insecure-http explicitly only for isolated local development."
+        );
+    }
+
     let cluster_raw = std::fs::read(&cfg.cluster_file).with_context(|| {
         format!(
             "Failed reading cluster bootstrap file '{}'",
@@ -2494,7 +2909,7 @@ pub async fn spawn_node_daemon(cfg: NodeDaemonConfig) -> Result<SpawnedDaemonHan
     );
     ensure_raft_tables(&state_db)?;
     ensure_security_tables(&state_db)?;
-    ensure_host_ownership_table(&state_db)?;
+    ensure_host_guard_tables(&state_db)?;
 
     let security = Arc::new(DurableSecurityStore::new(state_db.clone())?);
 
@@ -2683,84 +3098,61 @@ pub async fn spawn_node_daemon(cfg: NodeDaemonConfig) -> Result<SpawnedDaemonHan
     let has_any_backend = !capabilities.execution_backends.is_empty();
     let execution = Arc::new(exec_mgr);
 
-    let mut ops = HashMap::new();
-    ops.insert(cluster.operator_id.clone(), cluster.operator_pubkey.clone());
-    let voter = Arc::new(
-        VoterNode::new(
-            node_entry.node_id.clone(),
-            local_id.ed25519_privkey.clone(),
-            db.clone(),
-        )
-        .with_authorized_operators(ops),
-    );
-    let guard = Arc::new(
-        FencedResourceGuard::new(db.clone())
-            .with_clock_skew_policy(ClockSkewPolicy::bounded(0, 0)),
-    );
-    voter.provision_genesis_signed(&cluster.genesis_order).await?;
+    let freshness_max_stale_ms = if cfg.freshness_max_stale_ms == 0 {
+        DEFAULT_SENSITIVE_OP_MAX_STALE_MS
+    } else {
+        cfg.freshness_max_stale_ms
+    };
 
-    let authority = Arc::new(
-        NodeCapacityAuthority::new(
-            node_entry.node_id.clone(),
-            db,
-            NodeCapacityCeiling {
-                max_cpu_cores: cfg.cpu_cores,
-                max_ram_mb: cfg.ram_mb,
-                max_gpu_vram_mb: 0,
-                max_wasm_slots: slot_caps.get(&BackendKind::Wasm).copied().unwrap_or(0),
-                max_backend_slots: slot_caps,
-            },
-        )
-        .with_trusted_host_from_voter(&voter, &cluster.group_id, 1)
-        .await?
-        .with_clock_skew_policy(ClockSkewPolicy::bounded(0, 0)),
-    );
+    // OpenRaft-authoritative host guard backed directly by `<data_dir>/state.db` (ZERO VoterNode!).
+    let host_guard = Arc::new(OpenRaftHostGuard::new(
+        node_entry.node_id.clone(),
+        state_db.clone(),
+        NodeCapacityCeiling {
+            max_cpu_cores: cfg.cpu_cores,
+            max_ram_mb: cfg.ram_mb,
+            max_gpu_vram_mb: 0,
+            max_wasm_slots: slot_caps.get(&BackendKind::Wasm).copied().unwrap_or(0),
+            max_backend_slots: slot_caps,
+        },
+    )?);
 
-    let mut peer_addrs = HashMap::new();
-    let mut peer_ids = Vec::new();
-    for (nid, entry) in &cluster.nodes {
-        peer_ids.push(nid.clone());
-        peer_addrs.insert(nid.clone(), entry.mesh_addr.clone());
-    }
-    let mesh_client = Arc::new(MeshConsensusClient::new(
-        Arc::new(FramedPeerTransport::new(
-            peer_addrs,
-            Duration::from_secs(10),
-            MAX_RPC_FRAME_BYTES,
-            16,
-        )),
-        ConsensusTransportConfig::default(),
-    ));
+    let peer_ids: Vec<String> = cluster.nodes.keys().cloned().collect();
 
-    // Mount framed fabric listener WITH committed `DurableSecurityStore` enforcement (B3)!
+    // Mount freshness-gated, OpenRaft-authoritative framed TCP host listener on `mesh_addr`
+    // (enforces BOTH real OpenRaft freshness fail-closed AND committed `SYS_KEY_REGISTRY`!).
     let mesh_listener = TcpListener::bind(&node_entry.mesh_addr)
         .await
         .with_context(|| format!("Failed binding mesh listener on {}", node_entry.mesh_addr))?;
-    let v_clone = voter.clone();
-    let g_clone = guard.clone();
-    let a_clone = authority.clone();
+    let hg_clone = host_guard.clone();
     let e_clone = if has_any_backend {
         Some(execution.clone())
     } else {
         None
     };
-    let c_clone = Some(cas.clone());
-    let sec_clone = Some(security.clone());
+    let sec_clone = security.clone();
+    let raft_for_freshness = openraft.clone();
+    let freshness_fn: FreshnessCheckFn = Arc::new(move || {
+        let raft_h = raft_for_freshness.clone();
+        Box::pin(async move {
+            raft_h
+                .check_freshness(freshness_max_stale_ms)
+                .await
+                .map(|_| ())
+        })
+    });
     let mesh_task = tokio::spawn(async move {
-        serve_framed_fabric_node_listener_with_security(
+        serve_framed_openraft_host_listener(
             mesh_listener,
-            v_clone,
-            g_clone,
-            Some(a_clone),
+            hg_clone,
             e_clone,
-            c_clone,
             sec_clone,
+            freshness_fn,
             ServerTransportLimits::default(),
         )
         .await;
     });
 
-    let use_tls = cfg.tls_cert_pem.is_some() && cfg.tls_key_pem.is_some();
     let api_scheme = if use_tls { "https" } else { "http" }.to_string();
     let tls_client = if use_tls {
         let ca_pem = cfg
@@ -2774,12 +3166,6 @@ pub async fn spawn_node_daemon(cfg: NodeDaemonConfig) -> Result<SpawnedDaemonHan
         })
     } else {
         None
-    };
-
-    let freshness_max_stale_ms = if cfg.freshness_max_stale_ms == 0 {
-        DEFAULT_SENSITIVE_OP_MAX_STALE_MS
-    } else {
-        cfg.freshness_max_stale_ms
     };
 
     let state = Arc::new(DaemonState {
@@ -2806,20 +3192,16 @@ pub async fn spawn_node_daemon(cfg: NodeDaemonConfig) -> Result<SpawnedDaemonHan
         state_db,
         openraft,
         security,
-        voter,
-        guard,
-        authority,
+        host_guard,
+        dispatch_notify: Arc::new(Notify::new()),
         cas,
         artifacts,
         execution,
         capabilities: capabilities.clone(),
-        mesh_client,
         peer_ids,
-        coord: Mutex::new(None),
-        crdt: Mutex::new(ResourceMeshCrdt::new()),
-        deployments: Mutex::new(HashMap::new()),
     });
 
+    let reconciler_task = spawn_dispatch_reconciler(state.clone());
     let router = build_daemon_router(state.clone());
 
     let (server_handle, http_task) = if let (Some(cert_pem), Some(key_pem)) =
@@ -2857,6 +3239,7 @@ pub async fn spawn_node_daemon(cfg: NodeDaemonConfig) -> Result<SpawnedDaemonHan
         http_task,
         mesh_task,
         bootstrap_task,
+        reconciler_task,
     })
 }
 
@@ -2864,7 +3247,7 @@ pub async fn spawn_node_daemon(cfg: NodeDaemonConfig) -> Result<SpawnedDaemonHan
 pub async fn run_node_daemon(cfg: NodeDaemonConfig) -> Result<()> {
     let handle = spawn_node_daemon(cfg).await?;
     println!(
-        "Nexus-IO Daemon '{}' READY | raft_id={} | group={} | mesh={} | raft={} (iroh={}) | api={} | require_signed_artifacts={} | backends={:?}",
+        "Nexus-IO Daemon '{}' READY | raft_id={} | group={} | mesh={} | raft={} (iroh={}) | api={} | tls={} | require_signed_artifacts={} | backends={:?}",
         handle.state.node_id,
         handle.state.raft_node_id,
         handle.state.group_id,
@@ -2872,6 +3255,7 @@ pub async fn run_node_daemon(cfg: NodeDaemonConfig) -> Result<()> {
         handle.state.openraft.raft_listen_addr,
         handle.state.openraft.using_iroh_transport,
         handle.api_url,
+        handle.state.api_scheme == "https",
         !handle.state.dev_allow_unsigned_artifacts,
         handle
             .state
@@ -2882,6 +3266,7 @@ pub async fn run_node_daemon(cfg: NodeDaemonConfig) -> Result<()> {
             .collect::<Vec<_>>()
     );
     let _ = handle.http_task.await;
+    handle.reconciler_task.abort();
     handle.bootstrap_task.abort();
     handle.mesh_task.abort();
     let _ = handle.state.openraft.raft.shutdown().await;

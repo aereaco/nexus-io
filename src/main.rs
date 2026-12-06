@@ -475,6 +475,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let dev_allow_unsigned_artifacts = args[3..]
                         .iter()
                         .any(|a| a == "--dev-allow-unsigned-artifacts");
+                    let dev_allow_insecure_http = args[3..]
+                        .iter()
+                        .any(|a| a == "--dev-allow-insecure-http");
                     let tls_cert_pem = parse_flag_value(&args[3..], "", "--tls-cert")
                         .map(|p| std::fs::read(&p))
                         .transpose()?;
@@ -499,6 +502,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     cfg.enable_vm = enable_vm;
                     cfg.vm_slots = 2;
                     cfg.dev_allow_unsigned_artifacts = dev_allow_unsigned_artifacts;
+                    cfg.dev_allow_insecure_http = dev_allow_insecure_http;
                     cfg.tls_cert_pem = tls_cert_pem;
                     cfg.tls_key_pem = tls_key_pem;
                     cfg.tls_ca_pem = tls_ca_pem;

@@ -1075,6 +1075,26 @@ impl ArtifactManager {
             provenance.as_ref(),
         )?;
 
+        // Stage-all-before-publish: validate config blob AND every layer blob on disk
+        // (existence, max_blob_bytes, and exact SHA-256/BLAKE3 digest match) BEFORE writing
+        // ANY blob (manifest, config, or layer) into CasStore!
+        let cfg_expected = ArtifactDigest::parse(&manifest.config.digest)?;
+        let cfg_path = oci_layout_blob_path(layout_dir, &cfg_expected);
+        Self::validate_oci_blob_file(&cfg_path, &cfg_expected, self.policy.max_blob_bytes)
+            .await
+            .with_context(|| format!("Invalid config blob '{}'", cfg_path.display()))?;
+
+        let mut validated_layers = Vec::with_capacity(manifest.layers.len());
+        for layer in &manifest.layers {
+            let expected = ArtifactDigest::parse(&layer.digest)?;
+            let path = oci_layout_blob_path(layout_dir, &expected);
+            Self::validate_oci_blob_file(&path, &expected, self.policy.max_blob_bytes)
+                .await
+                .with_context(|| format!("Invalid layer blob '{}'", path.display()))?;
+            validated_layers.push((layer, expected, path));
+        }
+
+        // All blobs + manifest + provenance verified -> commit into CasStore.
         let manifest_rep = self
             .ingest_blob_stream(
                 manifest_raw.as_slice(),
@@ -1083,9 +1103,6 @@ impl ArtifactManager {
             )
             .await?;
 
-        // Ingest config blob.
-        let cfg_expected = ArtifactDigest::parse(&manifest.config.digest)?;
-        let cfg_path = oci_layout_blob_path(layout_dir, &cfg_expected);
         let cfg_file = tokio::fs::File::open(&cfg_path)
             .await
             .with_context(|| format!("Missing config blob '{}'", cfg_path.display()))?;
@@ -1093,11 +1110,8 @@ impl ArtifactManager {
             .ingest_blob_stream(cfg_file, Some(&cfg_expected), None)
             .await?;
 
-        // Ingest all layers in streaming fashion.
-        let mut layer_records = Vec::with_capacity(manifest.layers.len());
-        for layer in &manifest.layers {
-            let expected = ArtifactDigest::parse(&layer.digest)?;
-            let path = oci_layout_blob_path(layout_dir, &expected);
+        let mut layer_records = Vec::with_capacity(validated_layers.len());
+        for (layer, expected, path) in validated_layers {
             let file = tokio::fs::File::open(&path)
                 .await
                 .with_context(|| format!("Missing layer blob '{}'", path.display()))?;
@@ -1125,6 +1139,62 @@ impl ArtifactManager {
         };
         self.persist_artifact_record(&record).await?;
         Ok(record)
+    }
+
+    async fn validate_oci_blob_file(
+        path: &Path,
+        expected: &ArtifactDigest,
+        max_blob_bytes: u64,
+    ) -> Result<DualDigest> {
+        let meta = tokio::fs::metadata(path)
+            .await
+            .with_context(|| format!("Missing OCI blob '{}'", path.display()))?;
+        if meta.len() > max_blob_bytes {
+            anyhow::bail!(
+                "OCI blob '{}' exceeds max_blob_bytes ({} > {})",
+                path.display(),
+                meta.len(),
+                max_blob_bytes
+            );
+        }
+        let mut file = tokio::fs::File::open(path)
+            .await
+            .with_context(|| format!("Failed opening OCI blob '{}'", path.display()))?;
+        let mut sha = Sha256::new();
+        let mut b3 = blake3::Hasher::new();
+        let mut buf = vec![0u8; STREAM_CHUNK_SIZE];
+        let mut total: u64 = 0;
+        loop {
+            let n = file.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            total = total.saturating_add(n as u64);
+            if total > max_blob_bytes {
+                anyhow::bail!(
+                    "OCI blob '{}' exceeded max_blob_bytes while streaming ({} > {})",
+                    path.display(),
+                    total,
+                    max_blob_bytes
+                );
+            }
+            sha.update(&buf[..n]);
+            b3.update(&buf[..n]);
+        }
+        let dual = DualDigest {
+            sha256: hex::encode(sha.finalize()),
+            blake3: b3.finalize().to_hex().to_string(),
+            size: total,
+        };
+        if !dual.matches(expected) {
+            anyhow::bail!(
+                "OCI blob '{}' digest mismatch: expected {}, got {}",
+                path.display(),
+                expected,
+                dual.oci_digest()
+            );
+        }
+        Ok(dual)
     }
 
     /// Export a stored artifact back into a standard OCI 1.1 Image Layout directory

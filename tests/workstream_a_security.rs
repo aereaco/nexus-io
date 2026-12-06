@@ -138,19 +138,17 @@ async fn wsa_public_only_cluster_cross_class_isolation_and_durable_replay_across
     let mut poisoned_val: serde_json::Value = serde_json::from_str(&cluster_text).unwrap();
     poisoned_val["nodes"]["node-1"]["ed25519_privkey"] = serde_json::json!("leaked-secret");
     std::fs::write(&poisoned_path, serde_json::to_vec_pretty(&poisoned_val).unwrap()).unwrap();
-    let poisoned_res = spawn_node_daemon(NodeDaemonConfig::minimal(
-        "node-1",
-        poisoned_path,
-        node_dir.clone(),
-    ))
-    .await;
+    let mut poisoned_cfg = NodeDaemonConfig::minimal("node-1", poisoned_path, node_dir.clone());
+    poisoned_cfg.dev_allow_insecure_http = true;
+    let poisoned_res = spawn_node_daemon(poisoned_cfg).await;
     assert!(
         poisoned_res.is_err(),
         "Daemon MUST refuse to boot from cluster.json containing private keys"
     );
 
     // 2. Boot real NexusNodeDaemon.
-    let cfg = NodeDaemonConfig::minimal("node-1", cluster_path.clone(), node_dir.clone());
+    let mut cfg = NodeDaemonConfig::minimal("node-1", cluster_path.clone(), node_dir.clone());
+    cfg.dev_allow_insecure_http = true;
     let daemon = spawn_node_daemon(cfg.clone()).await.unwrap();
     let api_url = daemon.api_url.clone();
     wait_daemon_healthz(&api_url).await;
@@ -432,7 +430,8 @@ async fn wsa_key_rotation_revocation_and_partition_freshness_fail_closed() {
     )
     .unwrap();
 
-    let cfg = NodeDaemonConfig::minimal("node-1", cluster_path, node_dir);
+    let mut cfg = NodeDaemonConfig::minimal("node-1", cluster_path, node_dir);
+    cfg.dev_allow_insecure_http = true;
     let daemon = spawn_node_daemon(cfg.clone()).await.unwrap();
     let api_url = daemon.api_url.clone();
     wait_daemon_healthz(&api_url).await;
@@ -635,9 +634,9 @@ async fn wsa_fail_closed_default_and_scoped_artifact_provenance_trust() {
     .unwrap();
 
     // Default `dev_allow_unsigned_artifacts = false` (fail-closed!).
-    let daemon = spawn_node_daemon(NodeDaemonConfig::minimal("node-1", cluster_path, node_dir))
-        .await
-        .unwrap();
+    let mut art_cfg = NodeDaemonConfig::minimal("node-1", cluster_path, node_dir);
+    art_cfg.dev_allow_insecure_http = true;
+    let daemon = spawn_node_daemon(art_cfg).await.unwrap();
     let api_url = daemon.api_url.clone();
     wait_daemon_healthz(&api_url).await;
     wait_daemon_raft_ready(&daemon).await;
