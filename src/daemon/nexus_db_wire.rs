@@ -21,10 +21,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 
+use crate::daemon::idp_plane::resolve_daemon_db_principal;
 use crate::daemon::nexus_db_plane::{
-    execute_cluster_surql, sync_follower_nexus_db_once, CommitPosition,
+    execute_cluster_surql_with_auth, sync_follower_nexus_db_once, CommitPosition,
 };
-use crate::daemon::{authenticate_operator, DaemonState};
+use crate::daemon::DaemonState;
 use crate::security::OperatorRole;
 
 fn default_ns() -> String {
@@ -83,11 +84,15 @@ fn collect_wal_live_replay(
 pub async fn api_db_rpc_ws(req: &mut Request, depot: &mut Depot, res: &mut Response) {
     let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
     let Some((principal, _)) =
-        authenticate_operator(req, &st, OperatorRole::ReadOnly, false, res).await
+        resolve_daemon_db_principal(req, &st, OperatorRole::ReadOnly, false, res).await
     else {
         return;
     };
 
+    let default_ns_for_caller = principal
+        .tenant_ns
+        .clone()
+        .unwrap_or_else(default_ns);
     let ns = req
         .query::<String>("ns")
         .or_else(|| {
@@ -97,7 +102,7 @@ pub async fn api_db_rpc_ws(req: &mut Request, depot: &mut Depot, res: &mut Respo
                 .and_then(|v| v.to_str().ok())
                 .map(|s| s.to_string())
         })
-        .unwrap_or_else(default_ns);
+        .unwrap_or(default_ns_for_caller);
     let db = req
         .query::<String>("db")
         .or_else(|| {
@@ -109,14 +114,20 @@ pub async fn api_db_rpc_ws(req: &mut Request, depot: &mut Depot, res: &mut Respo
         })
         .unwrap_or_else(default_db);
 
-    let can_mutate = matches!(
-        principal.role,
-        OperatorRole::Deployer | OperatorRole::ClusterAdmin
-    );
+    if !principal.auth_ctx.can_read(&ns, &db) {
+        res.status_code(StatusCode::FORBIDDEN);
+        res.render(Json(serde_json::json!({
+            "error": format!("IAM Violation: WebSocket session not authorized for {}/{}", ns, db)
+        })));
+        return;
+    }
+
+    let can_mutate = principal.can_write;
+    let auth_ctx = principal.auth_ctx;
 
     let _ = WebSocketUpgrade::new()
         .upgrade(req, res, move |ws| {
-            handle_cluster_ws_session(ws, st, ns, db, can_mutate)
+            handle_cluster_ws_session(ws, st, ns, db, can_mutate, auth_ctx)
         })
         .await;
 }
@@ -127,9 +138,11 @@ async fn handle_cluster_ws_session(
     ns: String,
     db: String,
     can_mutate: bool,
+    auth_ctx: nexus_db::auth::AuthContext,
 ) {
     let (mut ws_tx, mut ws_rx) = ws.split();
     let mut session = st.nexus_db.rpc_session(&ns, &db);
+    session.auth = Some(auth_ctx);
     let mut live_tick = tokio::time::interval(Duration::from_millis(25));
 
     loop {
@@ -207,9 +220,15 @@ async fn dispatch_cluster_ws_json(
                         bindings.push((k.clone(), DbValue::from_json(v)));
                     }
                 }
-                let resp =
-                    match execute_cluster_surql(st, &session.ns, &session.database, sql, bindings)
-                        .await
+                let resp = match execute_cluster_surql_with_auth(
+                    st,
+                    &session.ns,
+                    &session.database,
+                    sql,
+                    bindings,
+                    session.auth.clone(),
+                )
+                .await
                     {
                         Ok((outcomes, pos)) => {
                             let arr: Vec<serde_json::Value> = outcomes
@@ -258,15 +277,23 @@ async fn dispatch_cluster_ws_json(
 #[handler]
 pub async fn api_db_live_sse(req: &mut Request, depot: &mut Depot, res: &mut Response) {
     let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
-    if authenticate_operator(req, &st, OperatorRole::ReadOnly, false, res)
-        .await
-        .is_none()
-    {
+    let Some((principal, _)) =
+        resolve_daemon_db_principal(req, &st, OperatorRole::ReadOnly, false, res).await
+    else {
+        return;
+    };
+
+    let ns = req
+        .query::<String>("ns")
+        .unwrap_or_else(|| principal.tenant_ns.clone().unwrap_or_else(default_ns));
+    let db = req.query::<String>("db").unwrap_or_else(default_db);
+    if !principal.auth_ctx.can_read(&ns, &db) {
+        res.status_code(StatusCode::FORBIDDEN);
+        res.render(Json(serde_json::json!({
+            "error": format!("IAM Violation: SSE live subscription denied for {}/{}", ns, db)
+        })));
         return;
     }
-
-    let ns = req.query::<String>("ns").unwrap_or_else(default_ns);
-    let db = req.query::<String>("db").unwrap_or_else(default_db);
     let table = req.query::<String>("table").unwrap_or_else(|| "*".to_string());
     let max_events = req.query::<usize>("max_events");
     let timeout_ms = req.query::<u64>("timeout_ms").unwrap_or(15_000).min(300_000);
@@ -517,12 +544,13 @@ async fn run_pgwire_message_loop(
                     stream.flush().await?;
                     continue;
                 }
-                let resp = match execute_cluster_surql(
+                let resp = match execute_cluster_surql_with_auth(
                     &st,
                     &session.ns,
                     &session.database,
                     &sql,
                     vec![],
+                    session.auth.clone(),
                 )
                 .await
                 {
@@ -539,6 +567,9 @@ async fn run_pgwire_message_loop(
                 stream.write_all(&resp).await?;
                 stream.flush().await?;
             } else {
+                if frame.first().copied() == Some(b'p') {
+                    let _ = sync_follower_nexus_db_once(&st).await;
+                }
                 let resp = session.handle_frame(&frame)?;
                 if !resp.is_empty() {
                     stream.write_all(&resp).await?;
@@ -610,6 +641,7 @@ async fn handle_mysqlwire_connection(
     loop {
         while let Some((seq, payload)) = MySqlWireSession::extract_next_packet(&mut buf)? {
             if !handshake_done {
+                let _ = sync_follower_nexus_db_once(&st).await;
                 let reply = session.handle_handshake_response(seq, &payload)?;
                 stream.write_all(&reply).await?;
                 stream.flush().await?;
@@ -632,12 +664,13 @@ async fn handle_mysqlwire_connection(
                     stream.flush().await?;
                     continue;
                 }
-                let reply = match execute_cluster_surql(
+                let reply = match execute_cluster_surql_with_auth(
                     &st,
                     &session.ns,
                     &session.database,
                     &sql,
                     vec![],
+                    session.auth.clone(),
                 )
                 .await
                 {

@@ -106,8 +106,13 @@ impl PgWireSession {
             .cloned()
             .unwrap_or_else(|| "system".to_string());
         let ns = params
-            .get("options")
-            .and_then(|o| o.strip_prefix("ns=").map(String::from))
+            .get("ns")
+            .cloned()
+            .or_else(|| {
+                params
+                    .get("options")
+                    .and_then(|o| o.strip_prefix("ns=").map(String::from))
+            })
             .unwrap_or_else(|| "nexus".to_string());
         Ok(Some((
             total_len,

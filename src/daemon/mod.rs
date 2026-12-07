@@ -26,6 +26,7 @@ pub mod client;
 pub mod compute_econ;
 pub mod fabric;
 pub mod host_guard;
+pub mod idp_plane;
 pub mod nexus_db_plane;
 pub mod nexus_db_wire;
 
@@ -3357,6 +3358,12 @@ pub fn build_daemon_router(state: Arc<DaemonState>) -> Router {
     Router::new()
         .hoop(StateInjector(state))
         .push(Router::with_path("/healthz").get(api_healthz))
+        .push(Router::with_path("/.well-known/jwks.json").get(idp_plane::api_well_known_jwks))
+        .push(Router::with_path("/api/v1/auth/register").post(idp_plane::api_auth_register))
+        .push(Router::with_path("/api/v1/auth/signin").post(idp_plane::api_auth_signin))
+        .push(Router::with_path("/api/v1/auth/me").get(idp_plane::api_auth_me))
+        .push(Router::with_path("/api/v1/auth/rotate-key").post(idp_plane::api_auth_rotate_key))
+        .push(Router::with_path("/api/v1/auth/signout").post(idp_plane::api_auth_signout))
         .push(Router::with_path("/api/v1/health").get(api_health))
         .push(Router::with_path("/api/v1/node/capabilities").get(api_node_capabilities))
         .push(Router::with_path("/api/v1/node/reconciliation").get(api_node_reconciliation))

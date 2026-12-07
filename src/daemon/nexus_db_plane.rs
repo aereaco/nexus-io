@@ -199,7 +199,7 @@ pub(crate) async fn enforce_read_commit_barrier(
 }
 
 /// Shared cluster-replicated SurrealQL execution helper used by WebSocket `/api/v1/db/rpc`,
-/// PostgreSQL v3 (`pgwire`), and MySQL v10 (`mysqlwire`) listeners on ANY cluster node!
+/// PostgreSQL v3 (`pgwire`), MySQL v10 (`mysqlwire`), and `idp_plane` on ANY cluster node!
 pub async fn execute_cluster_surql(
     st: &Arc<DaemonState>,
     ns: &str,
@@ -207,14 +207,35 @@ pub async fn execute_cluster_surql(
     surql: &str,
     bindings: Vec<(String, DbValue)>,
 ) -> Result<(Vec<nexus_db::StatementOutcome>, CommitPosition)> {
+    execute_cluster_surql_with_auth(st, ns, db, surql, bindings, None).await
+}
+
+/// Execution-layer authorized cluster SurrealQL runner enforcing `AuthContext` inside `NexusDb`
+/// on BOTH local reads and leader-forwarded atomic WAL mutations!
+pub async fn execute_cluster_surql_with_auth(
+    st: &Arc<DaemonState>,
+    ns: &str,
+    db: &str,
+    surql: &str,
+    bindings: Vec<(String, DbValue)>,
+    auth: Option<nexus_db::auth::AuthContext>,
+) -> Result<(Vec<nexus_db::StatementOutcome>, CommitPosition)> {
     let is_mutating = NexusDb::is_mutating_surql(surql)?;
     if !is_mutating {
         if ns == "nexus" && db == "system" {
+            if let Some(ref a) = auth {
+                if !a.can_read(ns, db) {
+                    anyhow::bail!("IAM Violation: insufficient permissions to read in nexus/system");
+                }
+            }
             sync_system_tables_to_nexus_db(st);
         }
-        let outcomes = st
-            .nexus_db
-            .query_scoped_multi(ns, db, surql, bindings)?;
+        let outcomes = if let Some(a) = auth {
+            st.nexus_db
+                .query_scoped_multi_with_auth(ns, db, surql, bindings, a)?
+        } else {
+            st.nexus_db.query_scoped_multi(ns, db, surql, bindings)?
+        };
         return Ok((outcomes, CommitPosition::current(st)));
     }
 
@@ -227,9 +248,13 @@ pub async fn execute_cluster_surql(
     match freshness {
         QuorumFreshnessStatus::FreshLeader { .. } => {
             let term = st.openraft.raft.metrics().borrow().current_term.max(1);
-            let (outcomes, maybe_frame) = st
-                .nexus_db
-                .execute_wal_scoped_multi(term, ns, db, surql, bindings)?;
+            let (outcomes, maybe_frame) = if let Some(a) = auth {
+                st.nexus_db
+                    .execute_wal_scoped_multi_with_auth(term, ns, db, surql, bindings, a)?
+            } else {
+                st.nexus_db
+                    .execute_wal_scoped_multi(term, ns, db, surql, bindings)?
+            };
             if let Some(frame_vec) = maybe_frame {
                 replicate_wal_frame_to_quorum(st, Bytes::from(frame_vec)).await?;
             }
@@ -250,7 +275,8 @@ pub async fn execute_cluster_surql(
                 "ns": ns,
                 "db": db,
                 "surql": surql,
-                "params": params_map
+                "params": params_map,
+                "auth": auth
             });
             let (status, body) = client::daemon_api_json_signed_tls(
                 "POST",
@@ -263,11 +289,11 @@ pub async fn execute_cluster_surql(
             )
             .await?;
             if status != 200 {
-                anyhow::bail!(
-                    "Leader /mesh/v1/db/exec failed (HTTP {}): {}",
-                    status,
-                    body
-                );
+                let err_msg = body["error"]
+                    .as_str()
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| body.to_string());
+                anyhow::bail!("{}", err_msg);
             }
             // Pull WAL immediately so subsequent reads on this follower see its own write!
             let _ = sync_follower_nexus_db_once(st).await;
@@ -298,15 +324,28 @@ pub async fn execute_cluster_surql(
     }
 }
 
+#[derive(Debug, Clone, Deserialize)]
+struct MeshDbExecRequest {
+    #[serde(default = "default_ns")]
+    ns: String,
+    #[serde(default = "default_db")]
+    db: String,
+    surql: String,
+    #[serde(default)]
+    params: serde_json::Map<String, serde_json::Value>,
+    #[serde(default)]
+    auth: Option<nexus_db::auth::AuthContext>,
+}
+
 /// Internal node-authenticated leader execution endpoint (`POST /mesh/v1/db/exec`) invoked by
-/// followers servicing WebSocket `/api/v1/db/rpc`, `pgwire`, or `mysqlwire` mutations.
+/// followers servicing WebSocket `/api/v1/db/rpc`, `pgwire`, `mysqlwire`, or tenant mutations.
 #[handler]
 pub async fn mesh_db_exec(req: &mut Request, depot: &mut Depot, res: &mut Response) {
     let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
     let Some((_caller_kid, raw_body)) = authenticate_node_peer(req, &st, true, res).await else {
         return;
     };
-    let parsed: DbQueryRequest = match serde_json::from_slice(&raw_body) {
+    let parsed: MeshDbExecRequest = match serde_json::from_slice(&raw_body) {
         Ok(p) => p,
         Err(e) => {
             res.status_code(StatusCode::BAD_REQUEST);
@@ -334,17 +373,30 @@ pub async fn mesh_db_exec(req: &mut Request, depot: &mut Depot, res: &mut Respon
         .into_iter()
         .map(|(k, v)| (k, DbValue::from_json(&v)))
         .collect();
-    let (outcomes, maybe_frame) = match st.nexus_db.execute_wal_scoped_multi(
-        term,
-        &parsed.ns,
-        &parsed.db,
-        &parsed.surql,
-        bindings,
-    ) {
+    let exec_res = if let Some(auth) = parsed.auth {
+        st.nexus_db.execute_wal_scoped_multi_with_auth(
+            term,
+            &parsed.ns,
+            &parsed.db,
+            &parsed.surql,
+            bindings,
+            auth,
+        )
+    } else {
+        st.nexus_db
+            .execute_wal_scoped_multi(term, &parsed.ns, &parsed.db, &parsed.surql, bindings)
+    };
+    let (outcomes, maybe_frame) = match exec_res {
         Ok(v) => v,
         Err(e) => {
-            res.status_code(StatusCode::BAD_REQUEST);
-            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+            let msg = e.to_string();
+            let code = if msg.contains("IAM Violation") {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            res.status_code(code);
+            res.render(Json(serde_json::json!({ "error": msg })));
             return;
         }
     };
@@ -778,9 +830,15 @@ pub async fn api_db_query(req: &mut Request, depot: &mut Depot, res: &mut Respon
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
 
-    // First authenticate at ReadOnly level (captures raw body once without double-reading!)
-    let Some((principal, raw_body)) =
-        authenticate_operator(req, &st, OperatorRole::ReadOnly, false, res).await
+    // Authenticate either via `Nexus-IDP` `Bearer nxss_*` tenant session OR signed Operator headers!
+    let Some((principal, raw_body)) = crate::daemon::idp_plane::resolve_daemon_db_principal(
+        req,
+        &st,
+        OperatorRole::ReadOnly,
+        false,
+        res,
+    )
+    .await
     else {
         return;
     };
@@ -817,17 +875,26 @@ pub async fn api_db_query(req: &mut Request, depot: &mut Depot, res: &mut Respon
         match enforce_read_commit_barrier(&st, req).await {
             Ok(ReadBarrierOutcome::ServeLocal) => {}
             Ok(ReadBarrierOutcome::ForwardToLeader(leader_entry)) => {
-                let Ok(sig_hdrs) = crate::daemon::extract_sig_headers(req) else {
+                let sig_hdrs = crate::daemon::extract_sig_headers(req).ok();
+                let auth_hdr = req
+                    .headers()
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.to_string());
+                if sig_hdrs.is_none() && auth_hdr.is_none() {
                     res.status_code(StatusCode::UNAUTHORIZED);
-                    res.render(Json(serde_json::json!({ "error": "Missing signature headers" })));
+                    res.render(Json(serde_json::json!({ "error": "Missing credentials for leader read forwarding" })));
                     return;
-                };
+                }
                 let path_and_query = req
                     .uri()
                     .path_and_query()
                     .map(|pq| pq.as_str().to_string())
                     .unwrap_or_else(|| req.uri().path().to_string());
                 let mut extra_hdrs = Vec::new();
+                if let Some(a) = auth_hdr {
+                    extra_hdrs.push(("Authorization".to_string(), a));
+                }
                 if let Some(min_hdr) = req
                     .headers()
                     .get(HEADER_NEXUS_MIN_COMMIT_POS)
@@ -845,7 +912,7 @@ pub async fn api_db_query(req: &mut Request, depot: &mut Depot, res: &mut Respon
                     &path_and_query,
                     Some(&content_type),
                     &raw_body,
-                    Some(&sig_hdrs),
+                    sig_hdrs.as_ref(),
                     &extra_hdrs,
                     st.tls_client.as_ref(),
                 )
@@ -886,6 +953,13 @@ pub async fn api_db_query(req: &mut Request, depot: &mut Depot, res: &mut Respon
         }
 
         if parsed.ns == "nexus" && parsed.db == "system" {
+            if !principal.auth_ctx.can_read(&parsed.ns, &parsed.db) {
+                res.status_code(StatusCode::FORBIDDEN);
+                res.render(Json(serde_json::json!({
+                    "error": "IAM Violation: tenant is not authorized to read nexus/system"
+                })));
+                return;
+            }
             sync_system_tables_to_nexus_db(&st);
         }
         let bindings: Vec<(String, DbValue)> = parsed
@@ -893,10 +967,13 @@ pub async fn api_db_query(req: &mut Request, depot: &mut Depot, res: &mut Respon
             .into_iter()
             .map(|(k, v)| (k, DbValue::from_json(&v)))
             .collect();
-        match st
-            .nexus_db
-            .query_scoped_multi(&parsed.ns, &parsed.db, &parsed.surql, bindings)
-        {
+        match st.nexus_db.query_scoped_multi_with_auth(
+            &parsed.ns,
+            &parsed.db,
+            &parsed.surql,
+            bindings,
+            principal.auth_ctx.clone(),
+        ) {
             Ok(outcomes) => {
                 let pos = CommitPosition::current(&st);
                 set_commit_pos_header(res, &pos);
@@ -923,25 +1000,84 @@ pub async fn api_db_query(req: &mut Request, depot: &mut Depot, res: &mut Respon
                 })));
             }
             Err(e) => {
-                res.status_code(StatusCode::BAD_REQUEST);
-                res.render(Json(serde_json::json!({ "error": e.to_string() })));
+                let msg = e.to_string();
+                let code = if msg.contains("IAM Violation") {
+                    StatusCode::FORBIDDEN
+                } else {
+                    StatusCode::BAD_REQUEST
+                };
+                res.status_code(code);
+                res.render(Json(serde_json::json!({ "error": msg })));
             }
         }
         return;
     }
 
-    // MUTATION path: requires Deployer+ role & OpenRaft leader authority!
-    if !matches!(
-        principal.role,
-        OperatorRole::Deployer | OperatorRole::ClusterAdmin
-    ) {
+    // MUTATION path: requires write permission & OpenRaft leader authority!
+    if !principal.can_write {
         res.status_code(StatusCode::FORBIDDEN);
         res.render(Json(serde_json::json!({
             "error": format!(
-                "Database mutation requires Deployer role (principal '{}' has {:?})",
-                principal.key_id, principal.role
+                "Database mutation denied for principal '{}'",
+                principal.actor_id
             )
         })));
+        return;
+    }
+
+    // Tenant sessions execute through `execute_cluster_surql_with_auth` so BOTH leader and follower
+    // enforce execution-layer `AuthContext` inside `NexusDb`!
+    if !principal.is_operator {
+        let bindings: Vec<(String, DbValue)> = parsed
+            .params
+            .into_iter()
+            .map(|(k, v)| (k, DbValue::from_json(&v)))
+            .collect();
+        match execute_cluster_surql_with_auth(
+            &st,
+            &parsed.ns,
+            &parsed.db,
+            &parsed.surql,
+            bindings,
+            Some(principal.auth_ctx.clone()),
+        )
+        .await
+        {
+            Ok((outcomes, pos)) => {
+                set_commit_pos_header(res, &pos);
+                let json_outcomes: Vec<serde_json::Value> = outcomes
+                    .into_iter()
+                    .map(|o| {
+                        serde_json::json!({
+                            "status": o.status,
+                            "time_us": o.time_us,
+                            "result": o.result.into_iter().map(|v| v.to_json()).collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                res.render(Json(serde_json::json!({
+                    "ok": true,
+                    "node_id": st.node_id,
+                    "ns": parsed.ns,
+                    "db": parsed.db,
+                    "mutated": true,
+                    "wal_term": pos.term,
+                    "wal_lsn": pos.lsn,
+                    "commit_pos": pos,
+                    "outcomes": json_outcomes
+                })));
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                let code = if msg.contains("IAM Violation") {
+                    StatusCode::FORBIDDEN
+                } else {
+                    StatusCode::BAD_REQUEST
+                };
+                res.status_code(code);
+                res.render(Json(serde_json::json!({ "error": msg })));
+            }
+        }
         return;
     }
 
@@ -1079,16 +1215,25 @@ pub async fn api_db_query(req: &mut Request, depot: &mut Depot, res: &mut Respon
 #[handler]
 pub async fn api_db_kv_put(req: &mut Request, depot: &mut Depot, res: &mut Response) {
     let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
-    match maybe_forward_raw_mutation_to_leader(req, &st, res).await {
-        Ok(Some(())) => return,
-        Ok(None) => {}
-        Err(err) => {
-            render_auth_error(res, err);
-            return;
+    let has_bearer = req.headers().get("authorization").is_some();
+    if !has_bearer {
+        match maybe_forward_raw_mutation_to_leader(req, &st, res).await {
+            Ok(Some(())) => return,
+            Ok(None) => {}
+            Err(err) => {
+                render_auth_error(res, err);
+                return;
+            }
         }
     }
-    let Some((_principal, raw_body)) =
-        authenticate_operator(req, &st, OperatorRole::Deployer, true, res).await
+    let Some((principal, raw_body)) = crate::daemon::idp_plane::resolve_daemon_db_principal(
+        req,
+        &st,
+        OperatorRole::Deployer,
+        true,
+        res,
+    )
+    .await
     else {
         return;
     };
@@ -1100,10 +1245,59 @@ pub async fn api_db_kv_put(req: &mut Request, depot: &mut Depot, res: &mut Respo
         res.render(Json(serde_json::json!({ "error": "KV key is required" })));
         return;
     }
+    // Fail-closed execution-layer tenant check before leader forwarding as well as on leader!
+    if !principal.auth_ctx.can_write_data(&ns, &db) {
+        res.status_code(StatusCode::FORBIDDEN);
+        res.render(Json(serde_json::json!({
+            "error": format!("IAM Violation: insufficient permissions to write KV in {}/{}", ns, db)
+        })));
+        return;
+    }
 
     let term = match st.openraft.check_freshness(st.freshness_max_stale_ms).await {
         Ok(QuorumFreshnessStatus::FreshLeader { .. }) => {
             st.openraft.raft.metrics().borrow().current_term.max(1)
+        }
+        Ok(QuorumFreshnessStatus::FreshFollower { leader_id, .. }) if has_bearer => {
+            let Some(leader_entry) = st.find_node_by_raft_id(leader_id) else {
+                res.status_code(StatusCode::SERVICE_UNAVAILABLE);
+                res.render(Json(serde_json::json!({ "error": "Raft leader unavailable" })));
+                return;
+            };
+            let auth_hdr = req
+                .headers()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let leader_url = st.peer_api_url(&leader_entry.api_addr);
+            let path = req.uri().path().to_string();
+            match client::daemon_api_raw_bytes_tls(
+                "PUT",
+                &leader_url,
+                &path,
+                Some("application/octet-stream"),
+                &raw_body,
+                None,
+                &[("Authorization".to_string(), auth_hdr)],
+                st.tls_client.as_ref(),
+            )
+            .await
+            {
+                Ok((code, _, resp_bytes)) => {
+                    res.status_code(StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY));
+                    res.headers_mut().insert(
+                        HeaderName::from_static("content-type"),
+                        HeaderValue::from_static("application/json"),
+                    );
+                    res.write_body(resp_bytes).ok();
+                }
+                Err(e) => {
+                    res.status_code(StatusCode::BAD_GATEWAY);
+                    res.render(Json(serde_json::json!({ "error": e.to_string() })));
+                }
+            }
+            return;
         }
         Ok(_) => {
             res.status_code(StatusCode::SERVICE_UNAVAILABLE);
@@ -1118,11 +1312,24 @@ pub async fn api_db_kv_put(req: &mut Request, depot: &mut Depot, res: &mut Respo
     };
 
     let size_bytes = raw_body.len();
-    let (lsn, frame_vec) = match st.nexus_db.kv_put_raw_wal(term, &ns, &db, &key, raw_body) {
+    let (lsn, frame_vec) = match st.nexus_db.kv_put_raw_wal_with_auth(
+        term,
+        &ns,
+        &db,
+        &key,
+        raw_body,
+        &principal.auth_ctx,
+    ) {
         Ok(v) => v,
         Err(e) => {
-            res.status_code(StatusCode::BAD_REQUEST);
-            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+            let msg = e.to_string();
+            let code = if msg.contains("IAM Violation") {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            res.status_code(code);
+            res.render(Json(serde_json::json!({ "error": msg })));
             return;
         }
     };
@@ -1154,25 +1361,39 @@ pub async fn api_db_kv_put(req: &mut Request, depot: &mut Depot, res: &mut Respo
 #[handler]
 pub async fn api_db_kv_get(req: &mut Request, depot: &mut Depot, res: &mut Response) {
     let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
-    if authenticate_operator(req, &st, OperatorRole::ReadOnly, false, res)
-        .await
-        .is_none()
-    {
+    let Some((principal, _)) = crate::daemon::idp_plane::resolve_daemon_db_principal(
+        req,
+        &st,
+        OperatorRole::ReadOnly,
+        false,
+        res,
+    )
+    .await
+    else {
         return;
-    }
+    };
     match enforce_read_commit_barrier(&st, req).await {
         Ok(ReadBarrierOutcome::ServeLocal) => {}
         Ok(ReadBarrierOutcome::ForwardToLeader(leader_entry)) => {
-            let Ok(sig_hdrs) = crate::daemon::extract_sig_headers(req) else {
+            let sig_hdrs = crate::daemon::extract_sig_headers(req).ok();
+            let auth_hdr = req
+                .headers()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string());
+            if sig_hdrs.is_none() && auth_hdr.is_none() {
                 res.status_code(StatusCode::UNAUTHORIZED);
                 return;
-            };
+            }
             let path_and_query = req
                 .uri()
                 .path_and_query()
                 .map(|pq| pq.as_str().to_string())
                 .unwrap_or_else(|| req.uri().path().to_string());
             let mut extra_hdrs = Vec::new();
+            if let Some(a) = auth_hdr {
+                extra_hdrs.push(("Authorization".to_string(), a));
+            }
             if let Some(min_hdr) = req
                 .headers()
                 .get(HEADER_NEXUS_MIN_COMMIT_POS)
@@ -1190,7 +1411,7 @@ pub async fn api_db_kv_get(req: &mut Request, depot: &mut Depot, res: &mut Respo
                 &path_and_query,
                 None,
                 &[],
-                Some(&sig_hdrs),
+                sig_hdrs.as_ref(),
                 &extra_hdrs,
                 st.tls_client.as_ref(),
             )
@@ -1229,7 +1450,10 @@ pub async fn api_db_kv_get(req: &mut Request, depot: &mut Depot, res: &mut Respo
     let ns = req.param::<String>("ns").unwrap_or_else(default_ns);
     let db = req.param::<String>("db").unwrap_or_else(default_db);
     let key = req.param::<String>("key").unwrap_or_default();
-    match st.nexus_db.kv_get_raw(&ns, &db, &key) {
+    match st
+        .nexus_db
+        .kv_get_raw_with_auth(&ns, &db, &key, &principal.auth_ctx)
+    {
         Ok(Some(bytes)) => {
             let pos = CommitPosition::current(&st);
             set_commit_pos_header(res, &pos);
@@ -1254,8 +1478,14 @@ pub async fn api_db_kv_get(req: &mut Request, depot: &mut Depot, res: &mut Respo
             })));
         }
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+            let msg = e.to_string();
+            let code = if msg.contains("IAM Violation") {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            res.status_code(code);
+            res.render(Json(serde_json::json!({ "error": msg })));
         }
     }
 }
@@ -1264,26 +1494,82 @@ pub async fn api_db_kv_get(req: &mut Request, depot: &mut Depot, res: &mut Respo
 #[handler]
 pub async fn api_db_kv_delete(req: &mut Request, depot: &mut Depot, res: &mut Response) {
     let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
-    match maybe_forward_mutation_to_leader(req, &st, res).await {
-        Ok(Some(())) => return,
-        Ok(None) => {}
-        Err(err) => {
-            render_auth_error(res, err);
-            return;
+    let has_bearer = req.headers().get("authorization").is_some();
+    if !has_bearer {
+        match maybe_forward_mutation_to_leader(req, &st, res).await {
+            Ok(Some(())) => return,
+            Ok(None) => {}
+            Err(err) => {
+                render_auth_error(res, err);
+                return;
+            }
         }
     }
-    if authenticate_operator(req, &st, OperatorRole::Deployer, true, res)
-        .await
-        .is_none()
-    {
+    let Some((principal, _)) = crate::daemon::idp_plane::resolve_daemon_db_principal(
+        req,
+        &st,
+        OperatorRole::Deployer,
+        true,
+        res,
+    )
+    .await
+    else {
         return;
-    }
+    };
     let ns = req.param::<String>("ns").unwrap_or_else(default_ns);
     let db = req.param::<String>("db").unwrap_or_else(default_db);
     let key = req.param::<String>("key").unwrap_or_default();
+    if !principal.auth_ctx.can_write_data(&ns, &db) {
+        res.status_code(StatusCode::FORBIDDEN);
+        res.render(Json(serde_json::json!({
+            "error": format!("IAM Violation: insufficient permissions to delete KV in {}/{}", ns, db)
+        })));
+        return;
+    }
     let term = match st.openraft.check_freshness(st.freshness_max_stale_ms).await {
         Ok(QuorumFreshnessStatus::FreshLeader { .. }) => {
             st.openraft.raft.metrics().borrow().current_term.max(1)
+        }
+        Ok(QuorumFreshnessStatus::FreshFollower { leader_id, .. }) if has_bearer => {
+            let Some(leader_entry) = st.find_node_by_raft_id(leader_id) else {
+                res.status_code(StatusCode::SERVICE_UNAVAILABLE);
+                res.render(Json(serde_json::json!({ "error": "Raft leader unavailable" })));
+                return;
+            };
+            let auth_hdr = req
+                .headers()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let leader_url = st.peer_api_url(&leader_entry.api_addr);
+            let path = req.uri().path().to_string();
+            match client::daemon_api_raw_bytes_tls(
+                "DELETE",
+                &leader_url,
+                &path,
+                None,
+                &[],
+                None,
+                &[("Authorization".to_string(), auth_hdr)],
+                st.tls_client.as_ref(),
+            )
+            .await
+            {
+                Ok((code, _, resp_bytes)) => {
+                    res.status_code(StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY));
+                    res.headers_mut().insert(
+                        HeaderName::from_static("content-type"),
+                        HeaderValue::from_static("application/json"),
+                    );
+                    res.write_body(resp_bytes).ok();
+                }
+                Err(e) => {
+                    res.status_code(StatusCode::BAD_GATEWAY);
+                    res.render(Json(serde_json::json!({ "error": e.to_string() })));
+                }
+            }
+            return;
         }
         _ => {
             res.status_code(StatusCode::SERVICE_UNAVAILABLE);
@@ -1291,11 +1577,23 @@ pub async fn api_db_kv_delete(req: &mut Request, depot: &mut Depot, res: &mut Re
             return;
         }
     };
-    let (deleted, lsn, frame_vec) = match st.nexus_db.kv_delete_raw_wal(term, &ns, &db, &key) {
+    let (deleted, lsn, frame_vec) = match st.nexus_db.kv_delete_raw_wal_with_auth(
+        term,
+        &ns,
+        &db,
+        &key,
+        &principal.auth_ctx,
+    ) {
         Ok(v) => v,
         Err(e) => {
-            res.status_code(StatusCode::BAD_REQUEST);
-            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+            let msg = e.to_string();
+            let code = if msg.contains("IAM Violation") {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            res.status_code(code);
+            res.render(Json(serde_json::json!({ "error": msg })));
             return;
         }
     };
@@ -1326,16 +1624,24 @@ pub async fn api_db_kv_delete(req: &mut Request, depot: &mut Depot, res: &mut Re
 #[handler]
 pub async fn api_db_kv_list(req: &mut Request, depot: &mut Depot, res: &mut Response) {
     let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
-    if authenticate_operator(req, &st, OperatorRole::ReadOnly, false, res)
-        .await
-        .is_none()
-    {
+    let Some((principal, _)) = crate::daemon::idp_plane::resolve_daemon_db_principal(
+        req,
+        &st,
+        OperatorRole::ReadOnly,
+        false,
+        res,
+    )
+    .await
+    else {
         return;
-    }
+    };
     let ns = req.param::<String>("ns").unwrap_or_else(default_ns);
     let db = req.param::<String>("db").unwrap_or_else(default_db);
     let prefix = req.query::<String>("prefix");
-    match st.nexus_db.kv_list_raw(&ns, &db, prefix.as_deref()) {
+    match st
+        .nexus_db
+        .kv_list_raw_with_auth(&ns, &db, prefix.as_deref(), &principal.auth_ctx)
+    {
         Ok(entries) => {
             let items: Vec<serde_json::Value> = entries
                 .into_iter()
@@ -1355,8 +1661,14 @@ pub async fn api_db_kv_list(req: &mut Request, depot: &mut Depot, res: &mut Resp
             })));
         }
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+            let msg = e.to_string();
+            let code = if msg.contains("IAM Violation") {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            res.status_code(code);
+            res.render(Json(serde_json::json!({ "error": msg })));
         }
     }
 }
@@ -1365,8 +1677,14 @@ pub async fn api_db_kv_list(req: &mut Request, depot: &mut Depot, res: &mut Resp
 #[handler]
 pub async fn api_db_graphql(req: &mut Request, depot: &mut Depot, res: &mut Response) {
     let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
-    let Some((_, raw_body)) =
-        authenticate_operator(req, &st, OperatorRole::ReadOnly, false, res).await
+    let Some((principal, raw_body)) = crate::daemon::idp_plane::resolve_daemon_db_principal(
+        req,
+        &st,
+        OperatorRole::ReadOnly,
+        false,
+        res,
+    )
+    .await
     else {
         return;
     };
@@ -1383,17 +1701,26 @@ pub async fn api_db_graphql(req: &mut Request, depot: &mut Depot, res: &mut Resp
         let ns = body["ns"].as_str().unwrap_or("nexus");
         let db = body["db"].as_str().unwrap_or("main");
         let query = body["query"].as_str().unwrap_or("");
-        match st.nexus_db.graphql(ns, db, query) {
+        match st
+            .nexus_db
+            .graphql_with_auth(ns, db, query, principal.auth_ctx)
+        {
             Ok(val) => res.render(Json(val)),
             Err(e) => {
-                res.status_code(StatusCode::BAD_REQUEST);
-                res.render(Json(serde_json::json!({ "error": e.to_string() })));
+                let msg = e.to_string();
+                let code = if msg.contains("IAM Violation") {
+                    StatusCode::FORBIDDEN
+                } else {
+                    StatusCode::BAD_REQUEST
+                };
+                res.status_code(code);
+                res.render(Json(serde_json::json!({ "error": msg })));
             }
         }
     }
     #[cfg(not(feature = "db-graphql"))]
     {
-        let _ = raw_body;
+        let _ = (principal, raw_body);
         res.status_code(StatusCode::NOT_IMPLEMENTED);
         res.render(Json(serde_json::json!({ "error": "db-graphql feature disabled" })));
     }
@@ -1403,8 +1730,14 @@ pub async fn api_db_graphql(req: &mut Request, depot: &mut Depot, res: &mut Resp
 #[handler]
 pub async fn api_db_gql(req: &mut Request, depot: &mut Depot, res: &mut Response) {
     let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
-    let Some((_, raw_body)) =
-        authenticate_operator(req, &st, OperatorRole::ReadOnly, false, res).await
+    let Some((principal, raw_body)) = crate::daemon::idp_plane::resolve_daemon_db_principal(
+        req,
+        &st,
+        OperatorRole::ReadOnly,
+        false,
+        res,
+    )
+    .await
     else {
         return;
     };
@@ -1421,20 +1754,26 @@ pub async fn api_db_gql(req: &mut Request, depot: &mut Depot, res: &mut Response
         let ns = body["ns"].as_str().unwrap_or("nexus");
         let db = body["db"].as_str().unwrap_or("main");
         let query = body["query"].as_str().unwrap_or("");
-        match st.nexus_db.gql(ns, db, query) {
+        match st.nexus_db.gql_with_auth(ns, db, query, principal.auth_ctx) {
             Ok(rows) => res.render(Json(serde_json::json!({
                 "ok": true,
                 "rows": rows.into_iter().map(|v| v.to_json()).collect::<Vec<_>>()
             }))),
             Err(e) => {
-                res.status_code(StatusCode::BAD_REQUEST);
-                res.render(Json(serde_json::json!({ "error": e.to_string() })));
+                let msg = e.to_string();
+                let code = if msg.contains("IAM Violation") {
+                    StatusCode::FORBIDDEN
+                } else {
+                    StatusCode::BAD_REQUEST
+                };
+                res.status_code(code);
+                res.render(Json(serde_json::json!({ "error": msg })));
             }
         }
     }
     #[cfg(not(feature = "db-gql"))]
     {
-        let _ = raw_body;
+        let _ = (principal, raw_body);
         res.status_code(StatusCode::NOT_IMPLEMENTED);
         res.render(Json(serde_json::json!({ "error": "db-gql feature disabled" })));
     }
@@ -1445,13 +1784,26 @@ pub async fn api_db_gql(req: &mut Request, depot: &mut Depot, res: &mut Response
 pub async fn api_db_invoke_api(req: &mut Request, depot: &mut Depot, res: &mut Response) {
     let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
     let method = req.method().as_str().to_string();
-    let Some((_, raw_body)) =
-        authenticate_operator(req, &st, OperatorRole::ReadOnly, false, res).await
+    let Some((principal, raw_body)) = crate::daemon::idp_plane::resolve_daemon_db_principal(
+        req,
+        &st,
+        OperatorRole::ReadOnly,
+        false,
+        res,
+    )
+    .await
     else {
         return;
     };
     let ns = req.param::<String>("ns").unwrap_or_else(default_ns);
     let db = req.param::<String>("db").unwrap_or_else(default_db);
+    if !principal.auth_ctx.can_read(&ns, &db) {
+        res.status_code(StatusCode::FORBIDDEN);
+        res.render(Json(serde_json::json!({
+            "error": format!("IAM Violation: insufficient permissions to invoke DEFINE API in {}/{}", ns, db)
+        })));
+        return;
+    }
     let raw_path = req.param::<String>("path").unwrap_or_default();
     let api_path = if raw_path.starts_with('/') {
         raw_path

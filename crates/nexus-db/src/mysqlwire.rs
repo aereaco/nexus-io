@@ -257,6 +257,23 @@ impl MySqlWireSession {
                 // COM_INIT_DB
                 let new_db = String::from_utf8_lossy(&payload[1..]).trim().to_string();
                 if !new_db.is_empty() {
+                    #[cfg(feature = "auth")]
+                    if let Some(ref auth) = self.auth {
+                        if !auth.can_read(&self.ns, &new_db) {
+                            return Ok((
+                                false,
+                                encode_err_packet(
+                                    next_seq,
+                                    1044,
+                                    "42000",
+                                    &format!(
+                                        "IAM Violation: access denied for database '{}/{}'",
+                                        self.ns, new_db
+                                    ),
+                                ),
+                            ));
+                        }
+                    }
                     self.database = new_db;
                 }
                 Ok((false, encode_ok_packet(next_seq, 0)))

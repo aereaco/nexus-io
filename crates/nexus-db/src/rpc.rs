@@ -182,12 +182,28 @@ impl RpcSession {
             "ping" | "health" => Ok(JsonValue::Null),
             "version" => Ok(json!("nexus-db 0.1.0 (surrealdb-wire-compatible)")),
             "use" => {
-                if let Some(ns) = params.first().and_then(|v| v.as_str()) {
-                    self.ns = ns.to_string();
+                let target_ns = params
+                    .first()
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&self.ns)
+                    .to_string();
+                let target_db = params
+                    .get(1)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&self.database)
+                    .to_string();
+                #[cfg(feature = "auth")]
+                if let Some(ref auth) = self.auth {
+                    if !auth.can_read(&target_ns, &target_db) {
+                        return Err(anyhow::anyhow!(
+                            "IAM Violation: tenant is not authorized to use {}/{}",
+                            target_ns,
+                            target_db
+                        ));
+                    }
                 }
-                if let Some(db) = params.get(1).and_then(|v| v.as_str()) {
-                    self.database = db.to_string();
-                }
+                self.ns = target_ns;
+                self.database = target_db;
                 Ok(JsonValue::Null)
             }
             "signin" => {

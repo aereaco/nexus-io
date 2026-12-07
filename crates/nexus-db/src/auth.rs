@@ -183,11 +183,17 @@ impl AuthContext {
     }
 
     pub fn scope_covers(&self, target_ns: &str, target_db: &str) -> bool {
+        // Hard execution-layer invariant: `nexus::system` is NEVER accessible to ordinary
+        // namespace/database/record tenants, regardless of HTTP/wire middleware!
+        let is_system_ns = target_ns.eq_ignore_ascii_case("nexus")
+            && target_db.eq_ignore_ascii_case("system");
         match &self.level {
             AuthLevel::System | AuthLevel::Root => true,
-            AuthLevel::Namespace(ns) => ns == target_ns,
-            AuthLevel::Database(ns, db) => ns == target_ns && db == target_db,
-            AuthLevel::Record { ns, db, .. } => ns == target_ns && db == target_db,
+            AuthLevel::Namespace(ns) => !is_system_ns && ns == target_ns,
+            AuthLevel::Database(ns, db) => !is_system_ns && ns == target_ns && db == target_db,
+            AuthLevel::Record { ns, db, .. } => {
+                !is_system_ns && ns == target_ns && db == target_db
+            }
             AuthLevel::Anonymous => false,
         }
     }

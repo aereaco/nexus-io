@@ -620,8 +620,43 @@ impl NexusDb {
         surql: &str,
         bindings: Vec<(String, Value)>,
     ) -> Result<(Vec<StatementOutcome>, Option<Vec<u8>>)> {
+        self.execute_wal_scoped_multi_inner(term, ns, db, surql, bindings, None)
+    }
+
+    /// Execute SurrealQL against the atomic WAL while enforcing `AuthContext` at the database
+    /// execution layer (blocks `USE NS`, cross-tenant writes, and `nexus::system` access!).
+    #[cfg(feature = "auth")]
+    pub fn execute_wal_scoped_multi_with_auth(
+        &self,
+        term: u64,
+        ns: &str,
+        db: &str,
+        surql: &str,
+        bindings: Vec<(String, Value)>,
+        auth: crate::auth::AuthContext,
+    ) -> Result<(Vec<StatementOutcome>, Option<Vec<u8>>)> {
+        self.execute_wal_scoped_multi_inner(term, ns, db, surql, bindings, Some(auth))
+    }
+
+    fn execute_wal_scoped_multi_inner(
+        &self,
+        term: u64,
+        ns: &str,
+        db: &str,
+        surql: &str,
+        bindings: Vec<(String, Value)>,
+        #[cfg(feature = "auth")] auth: Option<crate::auth::AuthContext>,
+        #[cfg(not(feature = "auth"))] _auth: Option<()>,
+    ) -> Result<(Vec<StatementOutcome>, Option<Vec<u8>>)> {
         let stmts = parse_surql(surql)?;
         if !Self::needs_write_lock(&stmts) {
+            #[cfg(feature = "auth")]
+            let outcomes = if let Some(a) = auth {
+                self.query_scoped_multi_with_auth(ns, db, surql, bindings, a)?
+            } else {
+                self.query_scoped_multi(ns, db, surql, bindings)?
+            };
+            #[cfg(not(feature = "auth"))]
             let outcomes = self.query_scoped_multi(ns, db, surql, bindings)?;
             return Ok((outcomes, None));
         }
@@ -646,6 +681,10 @@ impl NexusDb {
             sanitize_ident(db),
             params,
         );
+        #[cfg(feature = "auth")]
+        {
+            ctx.auth = auth;
+        }
         #[cfg(feature = "ml")]
         {
             ctx.ml = Some(self.ml.as_ref());
@@ -761,6 +800,85 @@ impl NexusDb {
     pub fn kv_get_raw(&self, ns: &str, db: &str, key: &str) -> Result<Option<Vec<u8>>> {
         let raw_key = encode_key(PREFIX_CELL_KV, &[&sanitize_ident(ns), &sanitize_ident(db), key]);
         self.storage.get(&raw_key)
+    }
+
+    /// Execution-layer authorized raw-byte KV `put` enforcing `AuthContext`.
+    #[cfg(feature = "auth")]
+    pub fn kv_put_raw_wal_with_auth(
+        &self,
+        term: u64,
+        ns: &str,
+        db: &str,
+        key: &str,
+        raw_value: Vec<u8>,
+        auth: &crate::auth::AuthContext,
+    ) -> Result<(u64, Vec<u8>)> {
+        if !auth.can_write_data(ns, db) {
+            anyhow::bail!(
+                "IAM Violation: insufficient permissions to write KV in {}/{}",
+                ns,
+                db
+            );
+        }
+        self.kv_put_raw_wal(term, ns, db, key, raw_value)
+    }
+
+    /// Execution-layer authorized raw-byte KV `delete` enforcing `AuthContext`.
+    #[cfg(feature = "auth")]
+    pub fn kv_delete_raw_wal_with_auth(
+        &self,
+        term: u64,
+        ns: &str,
+        db: &str,
+        key: &str,
+        auth: &crate::auth::AuthContext,
+    ) -> Result<(bool, u64, Vec<u8>)> {
+        if !auth.can_write_data(ns, db) {
+            anyhow::bail!(
+                "IAM Violation: insufficient permissions to delete KV in {}/{}",
+                ns,
+                db
+            );
+        }
+        self.kv_delete_raw_wal(term, ns, db, key)
+    }
+
+    /// Execution-layer authorized raw-byte KV `get` enforcing `AuthContext`.
+    #[cfg(feature = "auth")]
+    pub fn kv_get_raw_with_auth(
+        &self,
+        ns: &str,
+        db: &str,
+        key: &str,
+        auth: &crate::auth::AuthContext,
+    ) -> Result<Option<Vec<u8>>> {
+        if !auth.can_read(ns, db) {
+            anyhow::bail!(
+                "IAM Violation: insufficient permissions to read KV in {}/{}",
+                ns,
+                db
+            );
+        }
+        self.kv_get_raw(ns, db, key)
+    }
+
+    /// Execution-layer authorized raw-byte KV `list` enforcing `AuthContext`.
+    #[cfg(feature = "auth")]
+    pub fn kv_list_raw_with_auth(
+        &self,
+        ns: &str,
+        db: &str,
+        prefix: Option<&str>,
+        auth: &crate::auth::AuthContext,
+    ) -> Result<Vec<(String, Vec<u8>)>> {
+        if !auth.can_read(ns, db) {
+            anyhow::bail!(
+                "IAM Violation: insufficient permissions to list KV in {}/{}",
+                ns,
+                db
+            );
+        }
+        self.kv_list_raw(ns, db, prefix)
     }
 
     /// Zero-copy borrowed KV read executing `f` directly over `redb`'s mmap'd value slice!

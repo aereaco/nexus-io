@@ -277,6 +277,17 @@ impl<'a> ExecContext<'a> {
             return Ok(());
         }
         match stmt {
+            Statement::Use { ns, db } => {
+                let target_ns = ns.as_deref().unwrap_or(&self.ns);
+                let target_db = db.as_deref().unwrap_or(&self.db);
+                if !auth.can_read(target_ns, target_db) {
+                    return Err(anyhow!(
+                        "IAM Violation: tenant is not authorized to switch to {}/{}",
+                        target_ns,
+                        target_db
+                    ));
+                }
+            }
             // Read-only statements
             Statement::Select { .. }
             | Statement::InfoForDb
@@ -289,8 +300,7 @@ impl<'a> ExecContext<'a> {
             | Statement::Commit
             | Statement::Cancel
             | Statement::Sleep(_)
-            | Statement::Let { .. }
-            | Statement::Use { .. } => {
+            | Statement::Let { .. } => {
                 if !auth.can_read(&self.ns, &self.db) {
                     return Err(anyhow!(
                         "IAM Violation: insufficient permissions to read in {}/{}",

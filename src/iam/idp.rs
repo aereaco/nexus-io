@@ -235,6 +235,78 @@ pub fn canonical_genesis_bytes(created_at_ms: u64, nonce: &str, root_pubkey: &st
     buf
 }
 
+/// Workstream 2: Versioned agile/post-quantum key-rotation transition chaining
+/// `prev_sig_alg/prev_pubkey -> new_sig_alg/new_pubkey` while preserving immutable `nxid_*`!
+/// Requires BOTH `sig_by_prev` (continuity) AND `pop_sig_by_new` (proof-of-possession).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgileIdentityKeyTransition {
+    pub seq: u64,
+    pub prev_sig_alg: crate::security::SignatureAlgorithm,
+    pub prev_pubkey: String,
+    pub new_sig_alg: crate::security::SignatureAlgorithm,
+    pub new_pubkey: String,
+    pub rotated_at_ms: u64,
+    pub sig_by_prev: String,
+    pub pop_sig_by_new: String,
+}
+
+/// Unambiguous length-prefixed canonical framing for `NEXUS-KEY-ROTATE-v2` (algorithm-bound!).
+pub fn canonical_rotation_bytes_v2(
+    identity_id: &str,
+    seq: u64,
+    prev_sig_alg: crate::security::SignatureAlgorithm,
+    prev_pubkey: &str,
+    new_sig_alg: crate::security::SignatureAlgorithm,
+    new_pubkey: &str,
+    rotated_at_ms: u64,
+) -> Vec<u8> {
+    let pa = prev_sig_alg.as_str();
+    let na = new_sig_alg.as_str();
+    let mut buf = Vec::with_capacity(
+        64 + identity_id.len() + pa.len() + prev_pubkey.len() + na.len() + new_pubkey.len(),
+    );
+    buf.extend_from_slice(b"NEXUS-KEY-ROTATE-v2");
+    for s in [identity_id, pa, prev_pubkey, na, new_pubkey] {
+        buf.extend_from_slice(&(s.len() as u32).to_be_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    }
+    buf.extend_from_slice(&seq.to_be_bytes());
+    buf.extend_from_slice(&rotated_at_ms.to_be_bytes());
+    buf
+}
+
+/// Verify BOTH continuity (`sig_by_prev` under `prev_sig_alg`) AND proof-of-possession
+/// (`pop_sig_by_new` under `new_sig_alg`) for an `AgileIdentityKeyTransition`.
+pub fn verify_agile_identity_transition(
+    identity_id: &str,
+    tr: &AgileIdentityKeyTransition,
+) -> Result<()> {
+    let payload = canonical_rotation_bytes_v2(
+        identity_id,
+        tr.seq,
+        tr.prev_sig_alg,
+        &tr.prev_pubkey,
+        tr.new_sig_alg,
+        &tr.new_pubkey,
+        tr.rotated_at_ms,
+    );
+    crate::security::crypto::verify_message(
+        tr.prev_sig_alg,
+        &tr.prev_pubkey,
+        &payload,
+        &tr.sig_by_prev,
+    )
+    .map_err(|e| anyhow!("Identity rotation continuity signature invalid: {}", e))?;
+    crate::security::crypto::verify_message(
+        tr.new_sig_alg,
+        &tr.new_pubkey,
+        &payload,
+        &tr.pop_sig_by_new,
+    )
+    .map_err(|e| anyhow!("Identity rotation proof-of-possession signature invalid: {}", e))?;
+    Ok(())
+}
+
 /// Compute self-certifying immutable identity ID: `nxid_<BLAKE3(canonical_genesis_bytes)>`.
 pub fn compute_identity_id(created_at_ms: u64, nonce: &str, root_pubkey: &str) -> String {
     let payload = canonical_genesis_bytes(created_at_ms, nonce, root_pubkey);
