@@ -17,6 +17,7 @@
 //!   cannot prove its replicated key/revocation state is fresh rejects sensitive mutations (`503`).
 
 pub mod crypto;
+pub mod e2ee;
 
 pub use crypto::{
     build_rustls_provider_for_profile, AeadAlgorithm, CachedVerifyingKey, ClusterCryptoPolicy,

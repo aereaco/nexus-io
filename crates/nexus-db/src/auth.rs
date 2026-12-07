@@ -323,6 +323,30 @@ pub fn hash_password(password: &str) -> String {
         .to_string()
 }
 
+/// Derive a 256-bit symmetric key via RFC 9106 Argon2id (`Algorithm::Argon2id`, `Version::V0x13`).
+/// Intended for client-side zero-knowledge key derivation (KEK wrapping in E2EE vaults).
+pub fn argon2id_derive_key_32(
+    password: &[u8],
+    salt: &[u8],
+    m_cost_kib: u32,
+    t_cost: u32,
+    p_cost: u32,
+) -> Result<[u8; 32]> {
+    if salt.len() < 16 {
+        return Err(anyhow!(
+            "Argon2id salt must be at least 16 bytes (got {})",
+            salt.len()
+        ));
+    }
+    let params = argon2::Params::new(m_cost_kib, t_cost, p_cost, Some(32))
+        .map_err(|e| anyhow!("Invalid Argon2id parameters: {}", e))?;
+    let a2 = Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
+    let mut out = [0u8; 32];
+    a2.hash_password_into(password, salt, &mut out)
+        .map_err(|e| anyhow!("Argon2id key derivation failed: {}", e))?;
+    Ok(out)
+}
+
 /// Constant-time password verification supporting Argon2id PHC strings (and legacy `$nxh$` hashes).
 pub fn verify_password(hash: &str, password: &str) -> bool {
     if hash.starts_with("$argon2") {

@@ -29,6 +29,7 @@ pub mod host_guard;
 pub mod idp_plane;
 pub mod nexus_db_plane;
 pub mod nexus_db_wire;
+pub mod vault_plane;
 
 pub use compute_econ::{ComputeJobRequest, PlacementQuery};
 pub use fabric::{ClusterJoinRequest, MigrateCellRequest, PeerHealthState};
@@ -3364,6 +3365,33 @@ pub fn build_daemon_router(state: Arc<DaemonState>) -> Router {
         .push(Router::with_path("/api/v1/auth/me").get(idp_plane::api_auth_me))
         .push(Router::with_path("/api/v1/auth/rotate-key").post(idp_plane::api_auth_rotate_key))
         .push(Router::with_path("/api/v1/auth/signout").post(idp_plane::api_auth_signout))
+        // Workstream 3: Zero-Knowledge Client-Side E2EE Vault & Encrypted Drive Backend (`/api/v1/vault/*`)
+        .push(Router::with_path("/api/v1/vault/keys").put(vault_plane::api_vault_put_keys))
+        .push(Router::with_path("/api/v1/vault/keys/{user_id}").get(vault_plane::api_vault_get_keys))
+        .push(
+            Router::with_path("/api/v1/vault/envelopes").post(vault_plane::api_vault_create_envelope),
+        )
+        .push(
+            Router::with_path("/api/v1/vault/envelopes/{vault_id}")
+                .get(vault_plane::api_vault_get_envelope),
+        )
+        .push(
+            Router::with_path("/api/v1/vault/envelopes/{vault_id}/share")
+                .post(vault_plane::api_vault_share_envelope),
+        )
+        .push(
+            Router::with_path("/api/v1/vault/envelopes/{vault_id}/rotate")
+                .post(vault_plane::api_vault_rotate_envelope),
+        )
+        .push(
+            Router::with_path("/api/v1/vault/envelopes/{vault_id}/objects")
+                .get(vault_plane::api_vault_list_objects),
+        )
+        .push(
+            Router::with_path("/api/v1/vault/envelopes/{vault_id}/objects/{object_id}")
+                .put(vault_plane::api_vault_put_object)
+                .get(vault_plane::api_vault_get_object),
+        )
         .push(Router::with_path("/api/v1/health").get(api_health))
         .push(Router::with_path("/api/v1/node/capabilities").get(api_node_capabilities))
         .push(Router::with_path("/api/v1/node/reconciliation").get(api_node_reconciliation))
