@@ -340,6 +340,63 @@ pub enum ComputeJobRequest {
         #[serde(default)]
         api_format: Option<String>,
     },
+    /// Workstream 6: Multi-stage distributed CPU + GPU pipeline with raw binary stage streaming
+    /// (`/mesh/v1/compute/run-stage`), 4D placement, retries, mid-stage failover, and host enforcement!
+    DistributedPipeline {
+        #[serde(default)]
+        job_id: Option<String>,
+        input_b64: String,
+        stages: Vec<PipelineStageSpec>,
+        #[serde(default)]
+        developer_id: Option<String>,
+    },
+    /// Workstream 6: Concurrent multi-prompt AI inference fan-out across eligible CPU & GPU nodes!
+    ParallelInferBatch {
+        #[serde(default)]
+        job_id: Option<String>,
+        model: String,
+        prompts: Vec<String>,
+        #[serde(default)]
+        hardware_preference: Option<String>,
+        #[serde(default)]
+        min_vram_mb: u64,
+        #[serde(default)]
+        min_cpu: u32,
+        #[serde(default)]
+        developer_id: Option<String>,
+        #[serde(default)]
+        api_format: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PipelineStageSpec {
+    pub stage_id: String,
+    /// `"cpu"` | `"gpu"` | `"any"`
+    #[serde(default = "default_stage_hw")]
+    pub hardware: String,
+    #[serde(default = "default_stage_cpu")]
+    pub min_cpu: u32,
+    #[serde(default = "default_stage_ram")]
+    pub min_ram_mb: u64,
+    #[serde(default)]
+    pub min_vram_mb: u64,
+    /// `"xor_mask"` | `"scale_f32"` | `"blake3_digest"` | `"reverse_bytes"`
+    pub operation: String,
+    #[serde(default)]
+    pub param: Option<String>,
+    #[serde(default)]
+    pub exclude_nodes: Vec<String>,
+}
+
+fn default_stage_hw() -> String {
+    "any".to_string()
+}
+fn default_stage_cpu() -> u32 {
+    1
+}
+fn default_stage_ram() -> u64 {
+    64
 }
 
 fn default_wasm_shard_entry() -> String {
@@ -461,6 +518,40 @@ pub async fn api_compute_jobs(req: &mut Request, depot: &mut Depot, res: &mut Re
                 requires,
                 labels,
                 affinity_key,
+                developer_id,
+                api_format,
+                res,
+            )
+            .await;
+        }
+        ComputeJobRequest::DistributedPipeline {
+            job_id,
+            input_b64,
+            stages,
+            developer_id,
+        } => {
+            handle_distributed_pipeline(&st, &principal.key_id, job_id, input_b64, stages, developer_id, res)
+                .await;
+        }
+        ComputeJobRequest::ParallelInferBatch {
+            job_id,
+            model,
+            prompts,
+            hardware_preference,
+            min_vram_mb,
+            min_cpu,
+            developer_id,
+            api_format,
+        } => {
+            handle_parallel_infer_batch(
+                &st,
+                &principal.key_id,
+                job_id,
+                model,
+                prompts,
+                hardware_preference,
+                min_vram_mb,
+                min_cpu,
                 developer_id,
                 api_format,
                 res,
@@ -1327,4 +1418,543 @@ pub async fn api_economy_ledger(req: &mut Request, depot: &mut Depot, res: &mut 
             res.render(Json(serde_json::json!({ "error": e.to_string() })));
         }
     }
+}
+
+// =============================================================================
+// 6. Workstream 6 — Distributed CPU/GPU Pipelines, Parallel Infer Batch & OS Enforcement
+// =============================================================================
+
+/// `GET /api/v1/compute/enforcement` — Empirically probed local OS resource enforcement report
+/// (real Linux cgroup v2 writability + GPU `CUDA_VISIBLE_DEVICES`/`ROCR_VISIBLE_DEVICES` posture).
+#[handler]
+pub async fn api_compute_enforcement(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    if authenticate_operator(req, &st, OperatorRole::ReadOnly, false, res)
+        .await
+        .is_none()
+    {
+        return;
+    }
+    let gpu_count = st.base_local_resources.gpus.len();
+    let report = crate::compute::enforcement::probe_host_resource_enforcement(gpu_count);
+    res.render(Json(serde_json::json!({
+        "ok": true,
+        "node_id": st.node_id,
+        "gpu_count": gpu_count,
+        "enforcement": report
+    })));
+}
+
+/// Pure binary stage kernel executed with ZCZS raw byte ownership (`Vec<u8>` -> `Bytes`, zero JSON/base64).
+fn execute_binary_stage_op(op: &str, param: Option<&str>, input: &[u8]) -> Result<Vec<u8>> {
+    match op.trim().to_ascii_lowercase().as_str() {
+        "xor_mask" => {
+            let mask = param
+                .and_then(|p| p.parse::<u8>().ok())
+                .unwrap_or(0x5A);
+            Ok(input.iter().map(|b| b ^ mask).collect())
+        }
+        "reverse_bytes" => {
+            let mut out = input.to_vec();
+            out.reverse();
+            Ok(out)
+        }
+        "scale_f32" => {
+            if input.len() % 4 != 0 {
+                anyhow::bail!(
+                    "scale_f32 stage requires input length divisible by 4 (got {})",
+                    input.len()
+                );
+            }
+            let factor: f32 = param.and_then(|p| p.parse().ok()).unwrap_or(2.0);
+            let mut out = Vec::with_capacity(input.len());
+            for chunk in input.chunks_exact(4) {
+                let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                out.extend_from_slice(&(v * factor).to_le_bytes());
+            }
+            Ok(out)
+        }
+        "blake3_digest" => Ok(blake3::hash(input).as_bytes().to_vec()),
+        other => anyhow::bail!("Unsupported binary compute stage op '{}'", other),
+    }
+}
+
+/// `POST /mesh/v1/compute/run-stage` — ZCZS raw binary (`application/octet-stream`) pipeline stage
+/// executor! Receives raw stage bytes, applies real OS resource enforcement (`apply_process_resource_limits`),
+/// executes the kernel, and streams raw binary output bytes back with metadata in compact HTTP headers!
+#[handler]
+pub async fn mesh_compute_run_stage(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    let op = req
+        .headers()
+        .get("x-nexus-stage-op")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let param = req
+        .headers()
+        .get("x-nexus-stage-param")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    let job_id = req
+        .headers()
+        .get("x-nexus-job-id")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("pipeline")
+        .to_string();
+    let stage_id = req
+        .headers()
+        .get("x-nexus-stage-id")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("s0")
+        .to_string();
+    let req_cpu: u32 = req
+        .headers()
+        .get("x-nexus-stage-cpu")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1);
+    let req_ram: u64 = req
+        .headers()
+        .get("x-nexus-stage-ram")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(64);
+    let wants_gpu = req
+        .headers()
+        .get("x-nexus-stage-hw")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|h| h.eq_ignore_ascii_case("gpu"));
+
+    let Some((_caller, raw_body)) = authenticate_node_peer(req, &st, true, res).await else {
+        return;
+    };
+
+    let started = Instant::now();
+    let gpu_indices: Vec<usize> = if wants_gpu && !st.base_local_resources.gpus.is_empty() {
+        vec![0]
+    } else {
+        vec![]
+    };
+    let enforcement_handle = crate::compute::enforcement::apply_process_resource_limits(
+        &format!("{}-{}", job_id, stage_id),
+        req_cpu,
+        req_ram,
+        &gpu_indices,
+    );
+
+    let output = match execute_binary_stage_op(&op, param.as_deref(), &raw_body) {
+        Ok(o) => o,
+        Err(e) => {
+            res.status_code(StatusCode::BAD_REQUEST);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+            return;
+        }
+    };
+    let duration_ms = started.elapsed().as_millis().max(1) as u64;
+    let hw_class = if !st.base_local_resources.gpus.is_empty() && wants_gpu {
+        "gpu"
+    } else {
+        "cpu"
+    };
+
+    use salvo::http::header::{HeaderName, HeaderValue};
+    res.headers_mut().insert(
+        HeaderName::from_static("content-type"),
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    if let Ok(hv) = HeaderValue::from_str(&st.node_id) {
+        res.headers_mut()
+            .insert(HeaderName::from_static("x-nexus-executed-on"), hv);
+    }
+    if let Ok(hv) = HeaderValue::from_str(hw_class) {
+        res.headers_mut()
+            .insert(HeaderName::from_static("x-nexus-hardware-class"), hv);
+    }
+    if let Ok(hv) = HeaderValue::from_str(&duration_ms.to_string()) {
+        res.headers_mut()
+            .insert(HeaderName::from_static("x-nexus-duration-ms"), hv);
+    }
+    if let Ok(enf_json) = serde_json::to_string(&enforcement_handle.report) {
+        if let Ok(hv) = HeaderValue::from_str(&enf_json) {
+            res.headers_mut()
+                .insert(HeaderName::from_static("x-nexus-enforcement"), hv);
+        }
+    }
+    res.write_body(Bytes::from(output)).ok();
+}
+
+async fn handle_distributed_pipeline(
+    st: &Arc<DaemonState>,
+    user_id: &str,
+    job_id: Option<String>,
+    input_b64: String,
+    stages: Vec<PipelineStageSpec>,
+    developer_id: Option<String>,
+    res: &mut Response,
+) {
+    if stages.is_empty() {
+        res.status_code(StatusCode::BAD_REQUEST);
+        res.render(Json(serde_json::json!({
+            "error": "DistributedPipeline requires at least 1 stage"
+        })));
+        return;
+    }
+    let mut current_bytes = match B64.decode(&input_b64) {
+        Ok(b) => Bytes::from(b),
+        Err(e) => {
+            res.status_code(StatusCode::BAD_REQUEST);
+            res.render(Json(serde_json::json!({
+                "error": format!("Invalid input_b64: {}", e)
+            })));
+            return;
+        }
+    };
+
+    let job_id = job_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("pipe-{}", uuid::Uuid::new_v4().simple()));
+    let dev_id = developer_id.unwrap_or_else(|| "nexus-pipeline".to_string());
+    let node_kid = st.current_node_key_id();
+    let node_sk = st.current_privkey();
+
+    let mut stage_traces = Vec::with_capacity(stages.len());
+
+    for (idx, stage) in stages.iter().enumerate() {
+        let hw = stage.hardware.trim().to_ascii_lowercase();
+        let mut requires = Vec::new();
+        if hw == "gpu" {
+            requires.push("gpu".to_string());
+        }
+        let exclude: BTreeSet<String> = stage.exclude_nodes.iter().cloned().collect();
+        let query = PlacementQuery {
+            backend: None,
+            require_hard_isolated: false,
+            min_cpu: stage.min_cpu.max(1),
+            min_ram_mb: stage.min_ram_mb,
+            min_vram_mb: stage.min_vram_mb,
+            requires,
+            labels: vec![],
+            affinity_key: Some(format!("{}:{}", job_id, stage.stage_id)),
+            require_inference_endpoint: false,
+            exclude_nodes: exclude,
+        };
+        let candidates = match select_ranked_nodes_4d(st, &query).await {
+            Ok(c) if !c.is_empty() => c,
+            Ok(_) => {
+                res.status_code(StatusCode::SERVICE_UNAVAILABLE);
+                res.render(Json(serde_json::json!({
+                    "error": format!("No eligible {} worker nodes found for stage '{}'", hw, stage.stage_id)
+                })));
+                return;
+            }
+            Err(e) => {
+                res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+                res.render(Json(serde_json::json!({ "error": e.to_string() })));
+                return;
+            }
+        };
+
+        let input_len = current_bytes.len();
+        let mut attempts = 0usize;
+        let mut stage_done = None;
+        let mut last_err = String::new();
+
+        for (entry, cap, _score) in candidates {
+            attempts += 1;
+            let url = st.peer_api_url(&entry.api_addr);
+            let mut hdrs = vec![
+                ("X-Nexus-Stage-Op".to_string(), stage.operation.clone()),
+                ("X-Nexus-Job-Id".to_string(), job_id.clone()),
+                ("X-Nexus-Stage-Id".to_string(), stage.stage_id.clone()),
+                ("X-Nexus-Stage-Cpu".to_string(), stage.min_cpu.max(1).to_string()),
+                ("X-Nexus-Stage-Ram".to_string(), stage.min_ram_mb.to_string()),
+                ("X-Nexus-Stage-Hw".to_string(), hw.clone()),
+            ];
+            if let Some(ref p) = stage.param {
+                hdrs.push(("X-Nexus-Stage-Param".to_string(), p.clone()));
+            }
+            match client::daemon_api_bytes_signed_tls(
+                "POST",
+                &url,
+                "/mesh/v1/compute/run-stage",
+                Some("application/octet-stream"),
+                &current_bytes,
+                &hdrs,
+                &node_kid,
+                &node_sk,
+                st.tls_client.as_ref(),
+            )
+            .await
+            {
+                Ok((200, resp_hdrs, out_bytes)) => {
+                    let duration_ms: u64 = resp_hdrs
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("x-nexus-duration-ms"))
+                        .and_then(|(_, v)| v.parse().ok())
+                        .unwrap_or(1);
+                    let hw_class = resp_hdrs
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("x-nexus-hardware-class"))
+                        .map(|(_, v)| v.clone())
+                        .unwrap_or_else(|| hw.clone());
+                    let enforcement: serde_json::Value = resp_hdrs
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("x-nexus-enforcement"))
+                        .and_then(|(_, v)| serde_json::from_str(v).ok())
+                        .unwrap_or(serde_json::Value::Null);
+                    stage_done = Some((entry, cap, out_bytes, duration_ms, hw_class, enforcement));
+                    break;
+                }
+                Ok((code, _, body)) => {
+                    last_err = format!(
+                        "node '{}' HTTP {}: {}",
+                        entry.node_id,
+                        code,
+                        String::from_utf8_lossy(&body)
+                    );
+                }
+                Err(e) => {
+                    last_err = format!("node '{}' transport error: {}", entry.node_id, e);
+                }
+            }
+        }
+
+        let Some((entry, cap, out_bytes, duration_ms, hw_class, enforcement)) = stage_done else {
+            res.status_code(StatusCode::BAD_GATEWAY);
+            res.render(Json(serde_json::json!({
+                "error": format!("Stage '{}' failed across all candidates: {}", stage.stage_id, last_err)
+            })));
+            return;
+        };
+
+        let gpu_count = cap
+            .resources
+            .as_ref()
+            .map(|r| r.gpus.len() as u32)
+            .unwrap_or(0);
+        let gpu_vram = cap
+            .resources
+            .as_ref()
+            .map(|r| r.total_vram_total_mb())
+            .unwrap_or(0);
+        let event_kind = if hw_class == "gpu" {
+            EconomicEventKind::GpuComputeJob
+        } else {
+            EconomicEventKind::CpuComputeJob
+        };
+
+        let _ = commit_economic_usage_event(
+            st,
+            EconomicMeterInput {
+                tx_id: format!("econ-pipe-{}-s{}", job_id, idx),
+                job_id: job_id.clone(),
+                event_kind,
+                node_id: entry.node_id.clone(),
+                developer_id: dev_id.clone(),
+                user_id: user_id.to_string(),
+                cpu_cores: stage.min_cpu.max(1),
+                gpu_vram_mb: if hw_class == "gpu" { gpu_vram } else { 0 },
+                gpu_count: if hw_class == "gpu" { gpu_count } else { 0 },
+                storage_bytes: out_bytes.len() as u64,
+                duration_ms,
+                tokens_processed: 0,
+            },
+        )
+        .await;
+
+        let output_len = out_bytes.len();
+        current_bytes = out_bytes;
+        stage_traces.push(serde_json::json!({
+            "stage_id": stage.stage_id,
+            "operation": stage.operation,
+            "executed_on": entry.node_id,
+            "hardware_class": hw_class,
+            "attempts": attempts,
+            "input_bytes": input_len,
+            "output_bytes": output_len,
+            "duration_ms": duration_ms,
+            "enforcement": enforcement,
+        }));
+    }
+
+    res.render(Json(serde_json::json!({
+        "ok": true,
+        "job_kind": "distributed_pipeline",
+        "job_id": job_id,
+        "stage_count": stage_traces.len(),
+        "stages": stage_traces,
+        "output_b64": B64.encode(&current_bytes),
+        "output_bytes": current_bytes.len(),
+    })));
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_parallel_infer_batch(
+    st: &Arc<DaemonState>,
+    user_id: &str,
+    job_id: Option<String>,
+    model: String,
+    prompts: Vec<String>,
+    hardware_preference: Option<String>,
+    min_vram_mb: u64,
+    min_cpu: u32,
+    developer_id: Option<String>,
+    api_format: Option<String>,
+    res: &mut Response,
+) {
+    if prompts.is_empty() {
+        res.status_code(StatusCode::BAD_REQUEST);
+        res.render(Json(serde_json::json!({
+            "error": "ParallelInferBatch requires at least 1 prompt"
+        })));
+        return;
+    }
+    let job_id = job_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("infer-batch-{}", uuid::Uuid::new_v4().simple()));
+    let dev_id = developer_id.unwrap_or_else(|| "nexus-ai".to_string());
+    let hw_pref = hardware_preference
+        .unwrap_or_else(|| "any".to_string())
+        .to_ascii_lowercase();
+    let mut requires = Vec::new();
+    if hw_pref == "gpu" {
+        requires.push("gpu".to_string());
+    }
+    let query = PlacementQuery {
+        backend: None,
+        require_hard_isolated: false,
+        min_cpu: min_cpu.max(1),
+        min_ram_mb: 128,
+        min_vram_mb,
+        requires,
+        labels: vec![],
+        affinity_key: None,
+        require_inference_endpoint: true,
+        exclude_nodes: BTreeSet::new(),
+    };
+    let workers = match select_ranked_nodes_4d(st, &query).await {
+        Ok(w) if !w.is_empty() => w,
+        Ok(_) => {
+            res.status_code(StatusCode::SERVICE_UNAVAILABLE);
+            res.render(Json(serde_json::json!({
+                "error": "No eligible inference worker nodes available"
+            })));
+            return;
+        }
+        Err(e) => {
+            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+            return;
+        }
+    };
+
+    let node_kid = st.current_node_key_id();
+    let node_sk = st.current_privkey();
+    let mut futs = Vec::with_capacity(prompts.len());
+    for (idx, prompt) in prompts.into_iter().enumerate() {
+        let st_c = st.clone();
+        let workers_c = workers.clone();
+        let job_c = job_id.clone();
+        let model_c = model.clone();
+        let fmt_c = api_format.clone();
+        let kid_c = node_kid.clone();
+        let sk_c = node_sk.clone();
+        futs.push(async move {
+            let mut last_err = String::new();
+            for offset in 0..workers_c.len() {
+                let (ref entry, ref cap, _) = workers_c[(idx + offset) % workers_c.len()];
+                let url = st_c.peer_api_url(&entry.api_addr);
+                let req_body = serde_json::to_value(MeshInferRequest {
+                    job_id: format!("{}-{}", job_c, idx),
+                    model: model_c.clone(),
+                    prompt: prompt.clone(),
+                    api_format: fmt_c.clone(),
+                })
+                .unwrap();
+                match client::daemon_api_json_signed_tls(
+                    "POST",
+                    &url,
+                    "/mesh/v1/compute/infer",
+                    Some(&req_body),
+                    &kid_c,
+                    &sk_c,
+                    st_c.tls_client.as_ref(),
+                )
+                .await
+                {
+                    Ok((200, json)) => {
+                        if let Ok(resp) = serde_json::from_value::<MeshInferResponse>(json) {
+                            return Ok((idx, resp, cap.clone()));
+                        }
+                    }
+                    Ok((code, json)) => {
+                        last_err = format!("{} HTTP {}: {}", entry.node_id, code, json);
+                    }
+                    Err(e) => {
+                        last_err = format!("{} error: {}", entry.node_id, e);
+                    }
+                }
+            }
+            Err(anyhow!("Prompt {} failed on all inference nodes: {}", idx, last_err))
+        });
+    }
+
+    let results = futures::future::join_all(futs).await;
+    let mut items = Vec::with_capacity(results.len());
+    let mut total_tokens = 0u64;
+    let mut nodes_used: BTreeSet<String> = BTreeSet::new();
+
+    for r in results {
+        match r {
+            Ok((idx, resp, cap)) => {
+                total_tokens = total_tokens.saturating_add(resp.total_tokens);
+                nodes_used.insert(resp.executed_on.clone());
+                let gpu_count = cap.resources.as_ref().map(|x| x.gpus.len() as u32).unwrap_or(0);
+                let gpu_vram = cap.resources.as_ref().map(|x| x.total_vram_total_mb()).unwrap_or(0);
+                let _ = commit_economic_usage_event(
+                    st,
+                    EconomicMeterInput {
+                        tx_id: format!("econ-infer-batch-{}-{}", job_id, idx),
+                        job_id: job_id.clone(),
+                        event_kind: EconomicEventKind::AiInference,
+                        node_id: resp.executed_on.clone(),
+                        developer_id: dev_id.clone(),
+                        user_id: user_id.to_string(),
+                        cpu_cores: cap.cpu_cores.max(1),
+                        gpu_vram_mb: gpu_vram,
+                        gpu_count,
+                        storage_bytes: 0,
+                        duration_ms: resp.duration_ms.max(1),
+                        tokens_processed: resp.total_tokens.max(1),
+                    },
+                )
+                .await;
+                items.push(serde_json::json!({
+                    "index": idx,
+                    "executed_on": resp.executed_on,
+                    "hardware_class": resp.hardware_class,
+                    "output": resp.output,
+                    "total_tokens": resp.total_tokens,
+                    "duration_ms": resp.duration_ms,
+                }));
+            }
+            Err(e) => {
+                res.status_code(StatusCode::BAD_GATEWAY);
+                res.render(Json(serde_json::json!({ "error": e.to_string() })));
+                return;
+            }
+        }
+    }
+
+    res.render(Json(serde_json::json!({
+        "ok": true,
+        "job_kind": "parallel_infer_batch",
+        "job_id": job_id,
+        "model": model,
+        "batch_size": items.len(),
+        "total_tokens": total_tokens,
+        "nodes_used": nodes_used.into_iter().collect::<Vec<_>>(),
+        "results": items,
+    })));
 }

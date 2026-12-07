@@ -1,5 +1,6 @@
 pub mod telemetry;
 pub mod router;
+pub mod enforcement;
 #[cfg(feature = "ops-shell")]
 pub mod command;
 #[cfg(feature = "ops-shell")]

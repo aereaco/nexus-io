@@ -3529,9 +3529,13 @@ pub fn build_daemon_router(state: Arc<DaemonState>) -> Router {
                 .delete(fabric::api_apps_ingress)
                 .patch(fabric::api_apps_ingress),
         )
-        // Slice 3: First-Class CPU + GPU Compute Pool, Parallel Fan-Out & Inference
+        // Slice 3 & Workstream 6: First-Class CPU + GPU Compute Pool, Pipelines, Parallel Fan-Out & Enforcement
         .push(Router::with_path("/api/v1/compute/pool").get(compute_econ::api_compute_pool))
         .push(Router::with_path("/api/v1/compute/jobs").post(compute_econ::api_compute_jobs))
+        .push(
+            Router::with_path("/api/v1/compute/enforcement")
+                .get(compute_econ::api_compute_enforcement),
+        )
         // Slice 4: Live Economic Kernel (`VPR` + `RLP` + `GCI` + Micro-ZA Balances & Ledger)
         .push(Router::with_path("/api/v1/economy/balances").get(compute_econ::api_economy_balances))
         .push(Router::with_path("/api/v1/economy/ledger").get(compute_econ::api_economy_ledger))
@@ -3580,6 +3584,10 @@ pub fn build_daemon_router(state: Arc<DaemonState>) -> Router {
         .push(
             Router::with_path("/mesh/v1/compute/run-shard")
                 .post(compute_econ::mesh_compute_run_shard),
+        )
+        .push(
+            Router::with_path("/mesh/v1/compute/run-stage")
+                .post(compute_econ::mesh_compute_run_stage),
         )
         .push(Router::with_path("/mesh/v1/compute/infer").post(compute_econ::mesh_compute_infer))
         .push(Router::with_path("/mesh/v1/workloads/hold").post(mesh_workload_hold))

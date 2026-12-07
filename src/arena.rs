@@ -119,8 +119,9 @@ impl Drop for SideGuard<'_> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TransportMode {
-    /// Reserved for genuine imported shared linear memory / OS mmap across host & guest.
-    /// Currently returns `ArenaError::UnsupportedTransport` until real shared-memory mapping is wired.
+    /// Genuine OS-backed shared memory mapping (`shm_open` + `mmap(MAP_SHARED)` on Unix;
+    /// `CreateFileMappingW` + `MapViewOfFile` on Windows). Used selectively where cross-process
+    /// IPC genuinely eliminates copies (supported for flat `ArenaRegion` buffers).
     SharedMemory,
     /// Portable direct-copy baseline (direct host <-> guest linear memory transfer, zero serialization).
     PortableCopy,
@@ -180,6 +181,11 @@ pub struct BufferDescriptor {
     pub label: String,
     pub capacity: usize,
     pub transport: TransportMode,
+    /// OS shared-memory object name (`"/nxshm_..."` on Unix, `"Local\\nxshm_..."` on Windows)
+    /// when `transport == TransportMode::SharedMemory`, allowing another OS process to attach
+    /// zero-copy to the exact same physical memory pages!
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shm_name: Option<String>,
 }
 
 /// Metadata describing a streaming SPSC ring buffer.
@@ -198,6 +204,7 @@ pub struct BufferLease {
     pub handle: SharedBufferHandle,
     pub owner_id: String,
     pub capacity: usize,
+    pub shm_name: Option<String>,
 }
 
 /// Typed arena errors (never panics on guest bounds, concurrency conflicts, or stale handles).
@@ -234,11 +241,335 @@ impl std::fmt::Display for ArenaError {
 
 impl std::error::Error for ArenaError {}
 
+// =============================================================================
+// Real OS-Backed Cross-Process Shared Memory Mapping (Zero New Cargo Deps!)
+// =============================================================================
+
+/// Genuine OS kernel shared-memory mapping (`shm_open`/`mmap` on Unix,
+/// `CreateFileMappingW`/`MapViewOfFile` on Windows) backing `TransportMode::SharedMemory`.
+pub struct OsSharedMemoryMapping {
+    name: String,
+    ptr: *mut u8,
+    len: usize,
+    #[cfg(unix)]
+    is_owner: bool,
+    #[cfg(windows)]
+    handle: *mut std::ffi::c_void,
+    #[cfg(unix)]
+    fd: i32,
+}
+
+unsafe impl Send for OsSharedMemoryMapping {}
+unsafe impl Sync for OsSharedMemoryMapping {}
+
+impl OsSharedMemoryMapping {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+
+    #[cfg(unix)]
+    pub fn create(unique_tag: &str, len: usize) -> Result<Self, ArenaError> {
+        use std::ffi::CString;
+
+        const O_CREAT: i32 = 0x0040;
+        const O_RDWR: i32 = 0x0002;
+        const O_EXCL: i32 = 0x0080;
+        const PROT_READ: i32 = 0x1;
+        const PROT_WRITE: i32 = 0x2;
+        const MAP_SHARED: i32 = 0x01;
+
+        #[cfg_attr(target_os = "linux", link(name = "rt"))]
+        extern "C" {
+            fn shm_open(name: *const i8, oflag: i32, mode: u32) -> i32;
+            fn shm_unlink(name: *const i8) -> i32;
+            fn ftruncate(fd: i32, length: i64) -> i32;
+            fn close(fd: i32) -> i32;
+            fn mmap(
+                addr: *mut std::ffi::c_void,
+                length: usize,
+                prot: i32,
+                flags: i32,
+                fd: i32,
+                offset: i64,
+            ) -> *mut std::ffi::c_void;
+        }
+
+        if len == 0 {
+            return Err(ArenaError::InvalidCapacity);
+        }
+        let name = format!("/nxshm_{}", unique_tag);
+        let c_name = CString::new(name.as_str()).map_err(|_| ArenaError::InvalidCapacity)?;
+        let fd = unsafe { shm_open(c_name.as_ptr(), O_CREAT | O_RDWR | O_EXCL, 0o600) };
+        if fd < 0 {
+            return Err(ArenaError::UnsupportedTransport);
+        }
+        if unsafe { ftruncate(fd, len as i64) } != 0 {
+            unsafe {
+                close(fd);
+                shm_unlink(c_name.as_ptr());
+            }
+            return Err(ArenaError::InvalidCapacity);
+        }
+        let mapped = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                len,
+                PROT_READ | PROT_WRITE,
+                MAP_SHARED,
+                fd,
+                0,
+            )
+        };
+        if mapped.is_null() || mapped == (-1isize as *mut std::ffi::c_void) {
+            unsafe {
+                close(fd);
+                shm_unlink(c_name.as_ptr());
+            }
+            return Err(ArenaError::UnsupportedTransport);
+        }
+        Ok(Self {
+            name,
+            ptr: mapped as *mut u8,
+            len,
+            is_owner: true,
+            fd,
+        })
+    }
+
+    #[cfg(unix)]
+    pub fn attach(name: &str, len: usize) -> Result<Self, ArenaError> {
+        use std::ffi::CString;
+
+        const O_RDWR: i32 = 0x0002;
+        const PROT_READ: i32 = 0x1;
+        const PROT_WRITE: i32 = 0x2;
+        const MAP_SHARED: i32 = 0x01;
+
+        #[cfg_attr(target_os = "linux", link(name = "rt"))]
+        extern "C" {
+            fn shm_open(name: *const i8, oflag: i32, mode: u32) -> i32;
+            fn close(fd: i32) -> i32;
+            fn mmap(
+                addr: *mut std::ffi::c_void,
+                length: usize,
+                prot: i32,
+                flags: i32,
+                fd: i32,
+                offset: i64,
+            ) -> *mut std::ffi::c_void;
+        }
+
+        if len == 0 {
+            return Err(ArenaError::InvalidCapacity);
+        }
+        let c_name = CString::new(name).map_err(|_| ArenaError::NotFound)?;
+        let fd = unsafe { shm_open(c_name.as_ptr(), O_RDWR, 0o600) };
+        if fd < 0 {
+            return Err(ArenaError::NotFound);
+        }
+        let mapped = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                len,
+                PROT_READ | PROT_WRITE,
+                MAP_SHARED,
+                fd,
+                0,
+            )
+        };
+        if mapped.is_null() || mapped == (-1isize as *mut std::ffi::c_void) {
+            unsafe {
+                close(fd);
+            }
+            return Err(ArenaError::UnsupportedTransport);
+        }
+        Ok(Self {
+            name: name.to_string(),
+            ptr: mapped as *mut u8,
+            len,
+            is_owner: false,
+            fd,
+        })
+    }
+
+    #[cfg(windows)]
+    pub fn create(unique_tag: &str, len: usize) -> Result<Self, ArenaError> {
+        const INVALID_HANDLE_VALUE: *mut std::ffi::c_void = -1isize as *mut std::ffi::c_void;
+        const PAGE_READWRITE: u32 = 0x04;
+        const FILE_MAP_ALL_ACCESS: u32 = 0x000F_001F;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateFileMappingW(
+                hfile: *mut std::ffi::c_void,
+                attrs: *mut std::ffi::c_void,
+                protect: u32,
+                max_size_high: u32,
+                max_size_low: u32,
+                name: *const u16,
+            ) -> *mut std::ffi::c_void;
+            fn MapViewOfFile(
+                hfile_mapping: *mut std::ffi::c_void,
+                desired_access: u32,
+                file_offset_high: u32,
+                file_offset_low: u32,
+                bytes_to_map: usize,
+            ) -> *mut std::ffi::c_void;
+            fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+        }
+
+        if len == 0 {
+            return Err(ArenaError::InvalidCapacity);
+        }
+        let name = format!("Local\\nxshm_{}", unique_tag);
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let len_u64 = len as u64;
+        let handle = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null_mut(),
+                PAGE_READWRITE,
+                (len_u64 >> 32) as u32,
+                (len_u64 & 0xFFFF_FFFF) as u32,
+                wide.as_ptr(),
+            )
+        };
+        if handle.is_null() {
+            return Err(ArenaError::UnsupportedTransport);
+        }
+        let view = unsafe { MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, len) };
+        if view.is_null() {
+            unsafe {
+                CloseHandle(handle);
+            }
+            return Err(ArenaError::UnsupportedTransport);
+        }
+        Ok(Self {
+            name,
+            ptr: view as *mut u8,
+            len,
+            handle,
+        })
+    }
+
+    #[cfg(windows)]
+    pub fn attach(name: &str, len: usize) -> Result<Self, ArenaError> {
+        const FILE_MAP_ALL_ACCESS: u32 = 0x000F_001F;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn OpenFileMappingW(
+                desired_access: u32,
+                inherit_handle: i32,
+                name: *const u16,
+            ) -> *mut std::ffi::c_void;
+            fn MapViewOfFile(
+                hfile_mapping: *mut std::ffi::c_void,
+                desired_access: u32,
+                file_offset_high: u32,
+                file_offset_low: u32,
+                bytes_to_map: usize,
+            ) -> *mut std::ffi::c_void;
+            fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+        }
+
+        if len == 0 {
+            return Err(ArenaError::InvalidCapacity);
+        }
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let handle = unsafe { OpenFileMappingW(FILE_MAP_ALL_ACCESS, 0, wide.as_ptr()) };
+        if handle.is_null() {
+            return Err(ArenaError::NotFound);
+        }
+        let view = unsafe { MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, len) };
+        if view.is_null() {
+            unsafe {
+                CloseHandle(handle);
+            }
+            return Err(ArenaError::UnsupportedTransport);
+        }
+        Ok(Self {
+            name: name.to_string(),
+            ptr: view as *mut u8,
+            len,
+            handle,
+        })
+    }
+}
+
+impl Drop for OsSharedMemoryMapping {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        unsafe {
+            #[cfg_attr(target_os = "linux", link(name = "rt"))]
+            extern "C" {
+                fn munmap(addr: *mut std::ffi::c_void, length: usize) -> i32;
+                fn close(fd: i32) -> i32;
+                fn shm_unlink(name: *const i8) -> i32;
+            }
+            munmap(self.ptr as *mut std::ffi::c_void, self.len);
+            close(self.fd);
+            if self.is_owner {
+                if let Ok(c_name) = std::ffi::CString::new(self.name.as_str()) {
+                    shm_unlink(c_name.as_ptr());
+                }
+            }
+        }
+        #[cfg(windows)]
+        unsafe {
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn UnmapViewOfFile(base_addr: *const std::ffi::c_void) -> i32;
+                fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+            }
+            UnmapViewOfFile(self.ptr as *const std::ffi::c_void);
+            CloseHandle(self.handle);
+        }
+    }
+}
+
+enum ArenaBacking {
+    Heap(Vec<u8>),
+    OsShared(OsSharedMemoryMapping),
+}
+
+impl ArenaBacking {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Heap(v) => v.as_slice(),
+            Self::OsShared(m) => m.as_slice(),
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        match self {
+            Self::Heap(v) => v.as_mut_slice(),
+            Self::OsShared(m) => m.as_mut_slice(),
+        }
+    }
+}
+
 /// Backing storage for a flat buffer region with linearized revocation gate.
 pub struct ArenaRegion {
     pub descriptor: BufferDescriptor,
     gate: LifecycleGate,
-    data: RwLock<Vec<u8>>,
+    data: RwLock<ArenaBacking>,
 }
 
 impl ArenaRegion {
@@ -251,9 +582,20 @@ impl ArenaRegion {
         self.gate.revoke_and_drain();
     }
 
+    /// Zero-copy read borrow of the mapped region slice while holding the linearized lifecycle gate.
+    pub fn with_read_slice<F, R>(&self, f: F) -> Result<R, ArenaError>
+    where
+        F: FnOnce(&[u8]) -> R,
+    {
+        let _guard = self.gate.try_enter()?;
+        let backing = self.data.read().map_err(|_| ArenaError::Revoked)?;
+        Ok(f(backing.as_slice()))
+    }
+
     pub fn write_at(&self, offset: usize, src: &[u8]) -> Result<usize, ArenaError> {
         let _guard = self.gate.try_enter()?;
-        let mut buf = self.data.write().map_err(|_| ArenaError::Revoked)?;
+        let mut backing = self.data.write().map_err(|_| ArenaError::Revoked)?;
+        let buf = backing.as_mut_slice();
         let end = offset.checked_add(src.len()).ok_or(ArenaError::OutOfBounds)?;
         if end > buf.len() {
             return Err(ArenaError::OutOfBounds);
@@ -264,7 +606,8 @@ impl ArenaRegion {
 
     pub fn read_at(&self, offset: usize, dst: &mut [u8]) -> Result<usize, ArenaError> {
         let _guard = self.gate.try_enter()?;
-        let buf = self.data.read().map_err(|_| ArenaError::Revoked)?;
+        let backing = self.data.read().map_err(|_| ArenaError::Revoked)?;
+        let buf = backing.as_slice();
         let end = offset.checked_add(dst.len()).ok_or(ArenaError::OutOfBounds)?;
         if end > buf.len() {
             return Err(ArenaError::OutOfBounds);
@@ -513,7 +856,10 @@ impl NexusSharedArena {
     }
 
     /// Allocate a flat `ArenaRegion` owned by `owner_id`.
-    /// Rejects `TransportMode::SharedMemory` explicitly until genuine imported shared-memory mapping is implemented.
+    /// - `TransportMode::PortableCopy`: fast in-process heap buffer.
+    /// - `TransportMode::SharedMemory`: real OS-backed shared-memory segment (`shm_open`+`mmap` on
+    ///   Unix, `CreateFileMappingW`+`MapViewOfFile` on Windows) selectively used where cross-process
+    ///   IPC eliminates copies!
     pub fn alloc_buffer(
         &self,
         owner_id: impl Into<String>,
@@ -521,9 +867,6 @@ impl NexusSharedArena {
         capacity: usize,
         transport: TransportMode,
     ) -> Result<BufferLease, ArenaError> {
-        if transport == TransportMode::SharedMemory {
-            return Err(ArenaError::UnsupportedTransport);
-        }
         if capacity == 0 || capacity > (64 * 1024 * 1024) {
             return Err(ArenaError::InvalidCapacity);
         }
@@ -531,6 +874,22 @@ impl NexusSharedArena {
         let generation = 1u32;
         let handle = SharedBufferHandle { id, generation };
         let owner = owner_id.into();
+
+        let (backing, shm_name) = match transport {
+            TransportMode::PortableCopy => (ArenaBacking::Heap(vec![0u8; capacity]), None),
+            TransportMode::SharedMemory => {
+                let tag = format!(
+                    "{}_{}_{}",
+                    std::process::id(),
+                    id,
+                    uuid::Uuid::new_v4().simple()
+                );
+                let mapping = OsSharedMemoryMapping::create(&tag, capacity)?;
+                let name = mapping.name().to_string();
+                (ArenaBacking::OsShared(mapping), Some(name))
+            }
+        };
+
         let region = Arc::new(ArenaRegion {
             descriptor: BufferDescriptor {
                 handle,
@@ -538,9 +897,10 @@ impl NexusSharedArena {
                 label: label.into(),
                 capacity,
                 transport,
+                shm_name: shm_name.clone(),
             },
             gate: LifecycleGate::new(),
-            data: RwLock::new(vec![0u8; capacity]),
+            data: RwLock::new(backing),
         });
         let mut map = self.buffers.write().map_err(|_| ArenaError::Revoked)?;
         map.insert(
@@ -554,6 +914,7 @@ impl NexusSharedArena {
             handle,
             owner_id: owner,
             capacity,
+            shm_name,
         })
     }
 
@@ -757,14 +1118,22 @@ mod tests {
         assert_ne!(owner_a, owner_b);
 
         // SharedMemory MUST fail explicitly as UnsupportedTransport until real shared mapping is wired
+        // Ring SharedMemory remains explicitly gated as UnsupportedTransport until atomic IPC ring
+        // headers are implemented; flat buffer SharedMemory now uses real OS kernel shared memory!
         assert_eq!(
             arena.alloc_ring(&owner_a, "nope", 16, TransportMode::SharedMemory).err(),
             Some(ArenaError::UnsupportedTransport)
         );
-        assert_eq!(
-            arena.alloc_buffer(&owner_a, "nope", 16, TransportMode::SharedMemory).err(),
-            Some(ArenaError::UnsupportedTransport)
-        );
+        let shm_lease = arena
+            .alloc_buffer(&owner_a, "ipc.shared", 4096, TransportMode::SharedMemory)
+            .expect("OS shared memory buffer allocation must succeed");
+        let shm_name = shm_lease.shm_name.clone().expect("shm_name present");
+        let shm_reg = arena.get_buffer(shm_lease.handle, Some(&owner_a)).unwrap();
+        shm_reg.write_at(0, b"OS-SHARED-ZCZS-PAYLOAD").unwrap();
+        let attached = OsSharedMemoryMapping::attach(&shm_name, 4096).unwrap();
+        assert_eq!(&attached.as_slice()[..22], b"OS-SHARED-ZCZS-PAYLOAD");
+        drop(attached);
+        assert_eq!(arena.revoke_owner(&owner_a), 1);
 
         let stream_a = arena
             .alloc_ring(&owner_a, "imu.stream", 16, TransportMode::PortableCopy)
