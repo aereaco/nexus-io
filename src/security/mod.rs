@@ -16,15 +16,21 @@
 //! - Fail-closed freshness check for sensitive/mutating operations: a partitioned node that
 //!   cannot prove its replicated key/revocation state is fresh rejects sensitive mutations (`503`).
 
+pub mod crypto;
+
+pub use crypto::{
+    build_rustls_provider_for_profile, AeadAlgorithm, CachedVerifyingKey, ClusterCryptoPolicy,
+    CryptoProfile, KemAlgorithm, SignatureAlgorithm,
+};
+
 use anyhow::{anyhow, Context, Result};
-use nexus_db::auth::{ed25519_generate_keypair, ed25519_sign, ed25519_verify};
 use redb::{Database as RedbDatabase, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as Sha2Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 // =============================================================================
@@ -44,12 +50,14 @@ pub const SYS_SECURITY_META: TableDefinition<&str, &[u8]> =
     TableDefinition::new("sys_security_meta");
 
 const META_FRESHNESS_KEY: &str = "freshness";
+const META_CRYPTO_POLICY_KEY: &str = "crypto_policy";
 
 /// HTTP headers used for authenticated `/api/v1/*` requests.
 pub const HEADER_NEXUS_KEY_ID: &str = "x-nexus-key-id";
 pub const HEADER_NEXUS_TIMESTAMP: &str = "x-nexus-timestamp";
 pub const HEADER_NEXUS_NONCE: &str = "x-nexus-nonce";
 pub const HEADER_NEXUS_SIGNATURE: &str = "x-nexus-signature";
+pub const HEADER_NEXUS_SIG_ALG: &str = "x-nexus-sig-alg";
 
 /// Default allowed clock skew for signed API requests (`+/- 60s`).
 pub const DEFAULT_API_CLOCK_SKEW_MS: u64 = 60_000;
@@ -170,6 +178,8 @@ pub struct KeyRegistryEntry {
     pub key_id: String,
     pub principal_kind: PrincipalKind,
     pub org_id: String,
+    #[serde(default)]
+    pub sig_alg: SignatureAlgorithm,
     pub pubkey_b64: String,
     pub pubkey_fingerprint: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -193,6 +203,11 @@ pub struct KeyRegistryEntry {
 }
 
 impl KeyRegistryEntry {
+    pub fn with_sig_alg(mut self, sig_alg: SignatureAlgorithm) -> Self {
+        self.sig_alg = sig_alg;
+        self
+    }
+
     pub fn new_node(
         key_id: impl Into<String>,
         org_id: impl Into<String>,
@@ -204,6 +219,7 @@ impl KeyRegistryEntry {
             key_id: key_id.into(),
             principal_kind: PrincipalKind::Node,
             org_id: org_id.into(),
+            sig_alg: SignatureAlgorithm::Ed25519,
             pubkey_b64: pk,
             pubkey_fingerprint: fp,
             operator_role: None,
@@ -240,6 +256,7 @@ impl KeyRegistryEntry {
             key_id: key_id.into(),
             principal_kind: PrincipalKind::Operator,
             org_id: org_id.into(),
+            sig_alg: SignatureAlgorithm::Ed25519,
             pubkey_b64: pk,
             pubkey_fingerprint: fp,
             operator_role: Some(role),
@@ -266,6 +283,7 @@ impl KeyRegistryEntry {
             key_id: key_id.into(),
             principal_kind: PrincipalKind::ArtifactSigner,
             org_id: org_id.into(),
+            sig_alg: SignatureAlgorithm::Ed25519,
             pubkey_b64: pk,
             pubkey_fingerprint: fp,
             operator_role: None,
@@ -301,6 +319,8 @@ pub struct NodeLocalIdentity {
     pub org_id: String,
     pub mesh_addr: String,
     pub api_addr: String,
+    #[serde(default)]
+    pub sig_alg: SignatureAlgorithm,
     pub ed25519_pubkey: String,
     pub ed25519_privkey: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -314,6 +334,8 @@ pub struct NodePublicDescriptor {
     pub org_id: String,
     pub mesh_addr: String,
     pub api_addr: String,
+    #[serde(default)]
+    pub sig_alg: SignatureAlgorithm,
     pub ed25519_pubkey: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub iroh_endpoint_id: Option<String>,
@@ -326,6 +348,8 @@ pub struct OperatorLocalIdentity {
     pub key_id: String,
     pub org_id: String,
     pub role: OperatorRole,
+    #[serde(default)]
+    pub sig_alg: SignatureAlgorithm,
     pub ed25519_pubkey: String,
     pub ed25519_privkey: String,
 }
@@ -335,6 +359,8 @@ pub struct OperatorPublicDescriptor {
     pub key_id: String,
     pub org_id: String,
     pub role: OperatorRole,
+    #[serde(default)]
+    pub sig_alg: SignatureAlgorithm,
     pub ed25519_pubkey: String,
 }
 
@@ -345,6 +371,8 @@ pub struct ArtifactSignerLocalIdentity {
     pub key_id: String,
     pub org_id: String,
     pub scope: ArtifactSignerScope,
+    #[serde(default)]
+    pub sig_alg: SignatureAlgorithm,
     pub ed25519_pubkey: String,
     pub ed25519_privkey: String,
 }
@@ -354,6 +382,8 @@ pub struct ArtifactSignerPublicDescriptor {
     pub key_id: String,
     pub org_id: String,
     pub scope: ArtifactSignerScope,
+    #[serde(default)]
+    pub sig_alg: SignatureAlgorithm,
     pub ed25519_pubkey: String,
 }
 
@@ -608,7 +638,29 @@ pub fn init_node_identity(
     api_addr: &str,
     pub_out: Option<&Path>,
 ) -> Result<(NodeLocalIdentity, NodePublicDescriptor)> {
-    let (sk, pk) = ed25519_generate_keypair();
+    init_node_identity_with_alg(
+        data_dir,
+        node_id,
+        org_id,
+        mesh_addr,
+        api_addr,
+        pub_out,
+        SignatureAlgorithm::Ed25519,
+    )
+}
+
+/// Generate a per-node local identity using an explicit agile signature algorithm (Ed25519,
+/// LAMPS Composite ML-DSA-65+Ed25519, ML-DSA-65, or ML-DSA-87).
+pub fn init_node_identity_with_alg(
+    data_dir: &Path,
+    node_id: &str,
+    org_id: &str,
+    mesh_addr: &str,
+    api_addr: &str,
+    pub_out: Option<&Path>,
+    sig_alg: SignatureAlgorithm,
+) -> Result<(NodeLocalIdentity, NodePublicDescriptor)> {
+    let (sk, pk) = crypto::generate_signing_keypair(sig_alg)?;
     let identity_id = format!("id-{}", node_id);
     let local = NodeLocalIdentity {
         api_version: "nexus.io/v1".to_string(),
@@ -618,6 +670,7 @@ pub fn init_node_identity(
         org_id: org_id.to_string(),
         mesh_addr: mesh_addr.to_string(),
         api_addr: api_addr.to_string(),
+        sig_alg,
         ed25519_pubkey: pk.clone(),
         ed25519_privkey: sk,
         iroh_endpoint_id: None,
@@ -628,6 +681,7 @@ pub fn init_node_identity(
         org_id: org_id.to_string(),
         mesh_addr: mesh_addr.to_string(),
         api_addr: api_addr.to_string(),
+        sig_alg,
         ed25519_pubkey: pk,
         iroh_endpoint_id: None,
     };
@@ -646,13 +700,33 @@ pub fn init_operator_identity(
     org_id: &str,
     role: OperatorRole,
 ) -> Result<(OperatorLocalIdentity, OperatorPublicDescriptor)> {
-    let (sk, pk) = ed25519_generate_keypair();
+    init_operator_identity_with_alg(
+        key_out,
+        pub_out,
+        key_id,
+        org_id,
+        role,
+        SignatureAlgorithm::Ed25519,
+    )
+}
+
+/// Generate an operator local secret keypair using an explicit agile signature algorithm.
+pub fn init_operator_identity_with_alg(
+    key_out: &Path,
+    pub_out: Option<&Path>,
+    key_id: &str,
+    org_id: &str,
+    role: OperatorRole,
+    sig_alg: SignatureAlgorithm,
+) -> Result<(OperatorLocalIdentity, OperatorPublicDescriptor)> {
+    let (sk, pk) = crypto::generate_signing_keypair(sig_alg)?;
     let local = OperatorLocalIdentity {
         api_version: "nexus.io/v1".to_string(),
         principal_kind: PrincipalKind::Operator,
         key_id: key_id.to_string(),
         org_id: org_id.to_string(),
         role,
+        sig_alg,
         ed25519_pubkey: pk.clone(),
         ed25519_privkey: sk,
     };
@@ -660,6 +734,7 @@ pub fn init_operator_identity(
         key_id: key_id.to_string(),
         org_id: org_id.to_string(),
         role,
+        sig_alg,
         ed25519_pubkey: pk,
     };
     write_secret_json_file(key_out, &local)?;
@@ -677,13 +752,33 @@ pub fn init_artifact_signer_identity(
     org_id: &str,
     scope: ArtifactSignerScope,
 ) -> Result<(ArtifactSignerLocalIdentity, ArtifactSignerPublicDescriptor)> {
-    let (sk, pk) = ed25519_generate_keypair();
+    init_artifact_signer_identity_with_alg(
+        key_out,
+        pub_out,
+        key_id,
+        org_id,
+        scope,
+        SignatureAlgorithm::Ed25519,
+    )
+}
+
+/// Generate a scoped artifact signer identity using an explicit agile signature algorithm.
+pub fn init_artifact_signer_identity_with_alg(
+    key_out: &Path,
+    pub_out: Option<&Path>,
+    key_id: &str,
+    org_id: &str,
+    scope: ArtifactSignerScope,
+    sig_alg: SignatureAlgorithm,
+) -> Result<(ArtifactSignerLocalIdentity, ArtifactSignerPublicDescriptor)> {
+    let (sk, pk) = crypto::generate_signing_keypair(sig_alg)?;
     let local = ArtifactSignerLocalIdentity {
         api_version: "nexus.io/v1".to_string(),
         principal_kind: PrincipalKind::ArtifactSigner,
         key_id: key_id.to_string(),
         org_id: org_id.to_string(),
         scope: scope.clone(),
+        sig_alg,
         ed25519_pubkey: pk.clone(),
         ed25519_privkey: sk,
     };
@@ -691,6 +786,7 @@ pub fn init_artifact_signer_identity(
         key_id: key_id.to_string(),
         org_id: org_id.to_string(),
         scope,
+        sig_alg,
         ed25519_pubkey: pk,
     };
     write_secret_json_file(key_out, &local)?;
@@ -710,6 +806,7 @@ pub struct ApiSignatureHeaders {
     pub timestamp_ms: u64,
     pub nonce: String,
     pub signature: String,
+    pub sig_alg: SignatureAlgorithm,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -808,6 +905,51 @@ pub fn canonical_api_signing_payload(
     .into_bytes()
 }
 
+/// Algorithm-bound canonical signing payload:
+/// - For legacy `Ed25519`, preserves exact `NEXUS-API-v1` framing for migration compatibility.
+/// - For all hybrid/PQ algorithms (`CompositeMlDsa65Ed25519`, `MlDsa65`, `MlDsa87`, `SlhDsa*`),
+///   uses `NEXUS-API-v2` with `sig_alg` bound directly into the signed transcript so an attacker
+///   cannot strip or downgrade the algorithm header.
+#[allow(clippy::too_many_arguments)]
+pub fn canonical_api_signing_payload_for_alg(
+    alg: SignatureAlgorithm,
+    method: &str,
+    path: &str,
+    query: &str,
+    body: &[u8],
+    key_id: &str,
+    timestamp_ms: u64,
+    nonce: &str,
+) -> Vec<u8> {
+    if alg == SignatureAlgorithm::Ed25519 {
+        return canonical_api_signing_payload(
+            method,
+            path,
+            query,
+            body,
+            key_id,
+            timestamp_ms,
+            nonce,
+        );
+    }
+    let method_upper = method.trim().to_ascii_uppercase();
+    let canonical_path = if path.is_empty() { "/" } else { path };
+    let canonical_query = query.trim_start_matches('?');
+    let body_hash = sha256_hex(body);
+    format!(
+        "NEXUS-API-v2\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        alg.as_str(),
+        method_upper,
+        canonical_path,
+        canonical_query,
+        body_hash,
+        key_id,
+        timestamp_ms,
+        nonce
+    )
+    .into_bytes()
+}
+
 /// Sign an outgoing `/api/v1/*` HTTP request using an operator's Ed25519 private key.
 pub fn sign_api_request(
     key_id: &str,
@@ -817,9 +959,31 @@ pub fn sign_api_request(
     query: &str,
     body: &[u8],
 ) -> Result<ApiSignatureHeaders> {
+    sign_api_request_with_alg(
+        SignatureAlgorithm::Ed25519,
+        key_id,
+        privkey_b64,
+        method,
+        path,
+        query,
+        body,
+    )
+}
+
+/// Sign an outgoing `/api/v1/*` or `/mesh/v1/*` request using an explicit agile signature algorithm.
+pub fn sign_api_request_with_alg(
+    sig_alg: SignatureAlgorithm,
+    key_id: &str,
+    privkey_b64: &str,
+    method: &str,
+    path: &str,
+    query: &str,
+    body: &[u8],
+) -> Result<ApiSignatureHeaders> {
     let timestamp_ms = now_ms();
     let nonce = uuid::Uuid::new_v4().to_string();
-    sign_api_request_with_params(
+    sign_api_request_with_params_and_alg(
+        sig_alg,
         key_id,
         privkey_b64,
         method,
@@ -843,7 +1007,33 @@ pub fn sign_api_request_with_params(
     timestamp_ms: u64,
     nonce: &str,
 ) -> Result<ApiSignatureHeaders> {
-    let payload = canonical_api_signing_payload(
+    sign_api_request_with_params_and_alg(
+        SignatureAlgorithm::Ed25519,
+        key_id,
+        privkey_b64,
+        method,
+        path,
+        query,
+        body,
+        timestamp_ms,
+        nonce,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn sign_api_request_with_params_and_alg(
+    sig_alg: SignatureAlgorithm,
+    key_id: &str,
+    privkey_b64: &str,
+    method: &str,
+    path: &str,
+    query: &str,
+    body: &[u8],
+    timestamp_ms: u64,
+    nonce: &str,
+) -> Result<ApiSignatureHeaders> {
+    let payload = canonical_api_signing_payload_for_alg(
+        sig_alg,
         method,
         path,
         query,
@@ -852,13 +1042,14 @@ pub fn sign_api_request_with_params(
         timestamp_ms,
         nonce,
     );
-    let signature = ed25519_sign(privkey_b64, &payload)
-        .map_err(|e| anyhow!("Failed signing API request: {}", e))?;
+    let signature = crypto::sign_message(sig_alg, privkey_b64, &payload)
+        .map_err(|e| anyhow!("Failed signing API request with {}: {}", sig_alg.as_str(), e))?;
     Ok(ApiSignatureHeaders {
         key_id: key_id.to_string(),
         timestamp_ms,
         nonce: nonce.to_string(),
         signature,
+        sig_alg,
     })
 }
 
@@ -954,12 +1145,56 @@ pub fn sync_replicated_key_registry_in_txn(
     Ok(())
 }
 
+/// Atomically persist `ClusterCryptoPolicy` inside an existing `redb::WriteTransaction`.
+pub fn sync_crypto_policy_in_txn(
+    wt: &redb::WriteTransaction,
+    policy: &ClusterCryptoPolicy,
+) -> Result<()> {
+    let mut meta = wt.open_table(SYS_SECURITY_META)?;
+    let bytes = serde_json::to_vec(policy)?;
+    meta.insert(META_CRYPTO_POLICY_KEY, bytes.as_slice())?;
+    Ok(())
+}
+
+fn read_crypto_policy_in_table(
+    meta: &impl ReadableTable<&'static str, &'static [u8]>,
+) -> Result<ClusterCryptoPolicy> {
+    match meta.get(META_CRYPTO_POLICY_KEY)? {
+        Some(g) => Ok(serde_json::from_slice(g.value())?),
+        None => Ok(ClusterCryptoPolicy::default()),
+    }
+}
+
+fn verify_with_cached_key(
+    cache: &RwLock<HashMap<(String, String), Arc<CachedVerifyingKey>>>,
+    entry: &KeyRegistryEntry,
+    payload: &[u8],
+    sig_b64: &str,
+) -> Result<()> {
+    let ck = (entry.key_id.clone(), entry.pubkey_fingerprint.clone());
+    let key = {
+        let guard = cache.read().unwrap_or_else(|e| e.into_inner());
+        guard.get(&ck).cloned()
+    };
+    let key = match key {
+        Some(k) => k,
+        None => {
+            let parsed = Arc::new(CachedVerifyingKey::parse(entry.sig_alg, &entry.pubkey_b64)?);
+            let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
+            guard.insert(ck, parsed.clone());
+            parsed
+        }
+    };
+    key.verify_b64(payload, sig_b64)
+}
+
 #[derive(Clone)]
 pub struct DurableSecurityStore {
     db: Arc<RedbDatabase>,
     clock_skew_ms: u64,
     replay_retention_ms: u64,
     nonce_writes_since_prune: Arc<AtomicU64>,
+    key_cache: Arc<RwLock<HashMap<(String, String), Arc<CachedVerifyingKey>>>>,
 }
 
 impl DurableSecurityStore {
@@ -970,6 +1205,7 @@ impl DurableSecurityStore {
             clock_skew_ms: DEFAULT_API_CLOCK_SKEW_MS,
             replay_retention_ms: DEFAULT_REPLAY_RETENTION_MS,
             nonce_writes_since_prune: Arc::new(AtomicU64::new(0)),
+            key_cache: Arc::new(RwLock::new(HashMap::new())),
         })
     }
 
@@ -984,7 +1220,31 @@ impl DurableSecurityStore {
             clock_skew_ms,
             replay_retention_ms: replay_retention_ms.max(clock_skew_ms.saturating_mul(2)),
             nonce_writes_since_prune: Arc::new(AtomicU64::new(0)),
+            key_cache: Arc::new(RwLock::new(HashMap::new())),
         })
+    }
+
+    pub async fn read_crypto_policy(&self) -> Result<ClusterCryptoPolicy> {
+        let db = self.db.clone();
+        tokio::task::spawn_blocking(move || -> Result<ClusterCryptoPolicy> {
+            let rt = db.begin_read()?;
+            let meta = rt.open_table(SYS_SECURITY_META)?;
+            read_crypto_policy_in_table(&meta)
+        })
+        .await
+        .map_err(|e| anyhow!("spawn_blocking join error: {}", e))?
+    }
+
+    pub async fn set_crypto_policy(&self, policy: ClusterCryptoPolicy) -> Result<()> {
+        let db = self.db.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let wt = db.begin_write()?;
+            sync_crypto_policy_in_txn(&wt, &policy)?;
+            wt.commit()?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| anyhow!("spawn_blocking join error: {}", e))?
     }
 
     pub fn db(&self) -> &Arc<RedbDatabase> {
@@ -1229,13 +1489,15 @@ impl DurableSecurityStore {
         allow_any_registry_dev: bool,
     ) -> Result<crate::artifact::ArtifactTrustPolicy> {
         let keys = self.list_keys().await?;
+        let crypto_policy = self.read_crypto_policy().await.unwrap_or_default();
         let mut trusted_signer_pubkeys = BTreeMap::new();
         let mut scoped_signers = BTreeMap::new();
         for k in keys {
             if k.principal_kind != PrincipalKind::ArtifactSigner {
                 continue;
             }
-            let revoked = k.status == KeyLifecycleStatus::Revoked;
+            let policy_allowed = crypto_policy.profile.allows_signature(k.sig_alg);
+            let revoked = k.status == KeyLifecycleStatus::Revoked || !policy_allowed;
             if !revoked {
                 trusted_signer_pubkeys.insert(k.key_id.clone(), k.pubkey_b64.clone());
             }
@@ -1243,6 +1505,7 @@ impl DurableSecurityStore {
                 k.key_id.clone(),
                 crate::artifact::ScopedArtifactSigner {
                     pubkey_b64: k.pubkey_b64,
+                    sig_alg: k.sig_alg,
                     scope: k.artifact_scope.unwrap_or_default(),
                     revoked,
                 },
@@ -1320,7 +1583,8 @@ impl DurableSecurityStore {
             )));
         }
 
-        let payload = canonical_api_signing_payload(
+        let payload = canonical_api_signing_payload_for_alg(
+            headers.sig_alg,
             method,
             path,
             query,
@@ -1331,6 +1595,7 @@ impl DurableSecurityStore {
         );
 
         let db = self.db.clone();
+        let key_cache = self.key_cache.clone();
         let headers_cloned = headers.clone();
         let retention_ms = self.replay_retention_ms;
         let should_prune = self
@@ -1346,11 +1611,14 @@ impl DurableSecurityStore {
                     .map_err(|e| ApiAuthError::Internal(e.to_string()))?;
 
                 let principal = {
+                    let meta = wt
+                        .open_table(SYS_SECURITY_META)
+                        .map_err(|e| ApiAuthError::Internal(e.to_string()))?;
+                    let crypto_policy = read_crypto_policy_in_table(&meta)
+                        .map_err(|e| ApiAuthError::Internal(e.to_string()))?;
+
                     // 1. Freshness gate check BEFORE honoring sensitive/mutating calls!
                     if require_fresh_quorum {
-                        let meta = wt
-                            .open_table(SYS_SECURITY_META)
-                            .map_err(|e| ApiAuthError::Internal(e.to_string()))?;
                         let fresh: SecurityFreshnessState = match meta
                             .get(META_FRESHNESS_KEY)
                             .map_err(|e| ApiAuthError::Internal(e.to_string()))?
@@ -1411,10 +1679,36 @@ impl DurableSecurityStore {
                         )));
                     }
 
-                    // 5. Verify Ed25519 signature over canonical request bytes.
-                    if !ed25519_verify(&entry.pubkey_b64, &payload, &headers_cloned.signature) {
+                    // 4b. Anti-downgrade: header algorithm must match registered key algorithm AND satisfy ClusterCryptoPolicy!
+                    if headers_cloned.sig_alg != entry.sig_alg {
                         return Err(ApiAuthError::Unauthorized(format!(
-                            "Invalid Ed25519 signature for operator key '{}'",
+                            "Signature algorithm mismatch for key '{}': request declared '{}', registry binds '{}'",
+                            entry.key_id,
+                            headers_cloned.sig_alg.as_str(),
+                            entry.sig_alg.as_str()
+                        )));
+                    }
+                    if !crypto_policy.profile.allows_signature(entry.sig_alg) {
+                        return Err(ApiAuthError::Unauthorized(format!(
+                            "Operator key '{}' uses '{}' which is disallowed by active cluster crypto profile '{}'",
+                            entry.key_id,
+                            entry.sig_alg.as_str(),
+                            crypto_policy.profile.as_str()
+                        )));
+                    }
+
+                    // 5. Verify agile signature over canonical request bytes via cached key.
+                    if verify_with_cached_key(
+                        &key_cache,
+                        &entry,
+                        &payload,
+                        &headers_cloned.signature,
+                    )
+                    .is_err()
+                    {
+                        return Err(ApiAuthError::Unauthorized(format!(
+                            "Invalid {} signature for operator key '{}'",
+                            entry.sig_alg.as_str(),
                             entry.key_id
                         )));
                     }
@@ -1526,7 +1820,8 @@ impl DurableSecurityStore {
                 skew, self.clock_skew_ms
             )));
         }
-        let payload = canonical_api_signing_payload(
+        let payload = canonical_api_signing_payload_for_alg(
+            headers.sig_alg,
             method,
             path,
             query,
@@ -1536,6 +1831,7 @@ impl DurableSecurityStore {
             &headers.nonce,
         );
         let db = self.db.clone();
+        let key_cache = self.key_cache.clone();
         let headers_cloned = headers.clone();
         let retention_ms = self.replay_retention_ms;
         tokio::task::spawn_blocking(move || -> std::result::Result<String, ApiAuthError> {
@@ -1543,6 +1839,12 @@ impl DurableSecurityStore {
                 .begin_write()
                 .map_err(|e| ApiAuthError::Internal(e.to_string()))?;
             let node_key_id = {
+                let meta = wt
+                    .open_table(SYS_SECURITY_META)
+                    .map_err(|e| ApiAuthError::Internal(e.to_string()))?;
+                let crypto_policy = read_crypto_policy_in_table(&meta)
+                    .map_err(|e| ApiAuthError::Internal(e.to_string()))?;
+
                 let key_table = wt
                     .open_table(SYS_KEY_REGISTRY)
                     .map_err(|e| ApiAuthError::Internal(e.to_string()))?;
@@ -1571,9 +1873,33 @@ impl DurableSecurityStore {
                         entry.key_id
                     )));
                 }
-                if !ed25519_verify(&entry.pubkey_b64, &payload, &headers_cloned.signature) {
+                if headers_cloned.sig_alg != entry.sig_alg {
                     return Err(ApiAuthError::Unauthorized(format!(
-                        "Invalid Ed25519 signature for node '{}'",
+                        "Node key '{}' algorithm mismatch: request '{}', registry '{}'",
+                        entry.key_id,
+                        headers_cloned.sig_alg.as_str(),
+                        entry.sig_alg.as_str()
+                    )));
+                }
+                if !crypto_policy.profile.allows_signature(entry.sig_alg) {
+                    return Err(ApiAuthError::Unauthorized(format!(
+                        "Node key '{}' uses '{}' disallowed by active cluster crypto profile '{}'",
+                        entry.key_id,
+                        entry.sig_alg.as_str(),
+                        crypto_policy.profile.as_str()
+                    )));
+                }
+                if verify_with_cached_key(
+                    &key_cache,
+                    &entry,
+                    &payload,
+                    &headers_cloned.signature,
+                )
+                .is_err()
+                {
+                    return Err(ApiAuthError::Unauthorized(format!(
+                        "Invalid {} signature for node '{}'",
+                        entry.sig_alg.as_str(),
                         entry.key_id
                     )));
                 }
@@ -1680,12 +2006,14 @@ impl DurableSecurityStore {
             }
 
             for cand in candidates {
-                if ed25519_verify(&cand.pubkey_b64, &payload_vec, &sig) {
+                if crypto::verify_message(cand.sig_alg, &cand.pubkey_b64, &payload_vec, &sig)
+                    .is_ok()
+                {
                     return Ok(cand);
                 }
             }
             Err(ApiAuthError::Unauthorized(format!(
-                "Invalid or revoked Ed25519 signature for node '{}'",
+                "Invalid or revoked signature for node '{}'",
                 nid
             )))
         })

@@ -2,7 +2,21 @@ use anyhow::{anyhow, Result};
 
 use crate::value::Value;
 
-/// Pure-Rust FIPS 180-4 SHA-256 implementation (zero extra crate dependencies).
+/// FIPS 180-4 SHA-256 hex digest delegating to audited `sha2::Sha256` whenever `auth` is enabled.
+#[cfg(feature = "auth")]
+pub fn sha256_hex(data: &[u8]) -> String {
+    use sha2::{Digest as _, Sha256};
+    let digest = Sha256::digest(data);
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        hex.push_str(&format!("{:02x}", b));
+    }
+    hex
+}
+
+/// Fallback SHA-256 implementation used ONLY when `nexus-db` is built with `--no-default-features`
+/// without `auth` (`dep:sha2`).
+#[cfg(not(feature = "auth"))]
 pub fn sha256_hex(data: &[u8]) -> String {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,

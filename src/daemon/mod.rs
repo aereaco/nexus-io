@@ -81,12 +81,14 @@ use crate::mesh::resources::{
 use crate::mesh::transport::{FreshnessCheckFn, ServerTransportLimits};
 use crate::registry::REGISTRY_BUCKET;
 use crate::security::{
-    assert_no_private_key_fields, ensure_security_tables, now_ms, write_public_json_file,
-    ApiAuthError, ApiSignatureHeaders, ArtifactSignerPublicDescriptor, ArtifactSignerScope,
+    assert_no_private_key_fields, build_rustls_provider_for_profile, ensure_security_tables,
+    now_ms, write_public_json_file, ApiAuthError, ApiSignatureHeaders,
+    ArtifactSignerPublicDescriptor, ArtifactSignerScope, ClusterCryptoPolicy, CryptoProfile,
     DurableSecurityStore, KeyLifecycleStatus, KeyRegistryEntry, NodeLocalIdentity,
     NodePublicDescriptor, OperatorLocalIdentity, OperatorPublicDescriptor, OperatorRole,
-    PrincipalKind, VerifiedOperatorPrincipal, DEFAULT_SENSITIVE_OP_MAX_STALE_MS,
-    HEADER_NEXUS_KEY_ID, HEADER_NEXUS_NONCE, HEADER_NEXUS_SIGNATURE, HEADER_NEXUS_TIMESTAMP,
+    PrincipalKind, SignatureAlgorithm, VerifiedOperatorPrincipal,
+    DEFAULT_SENSITIVE_OP_MAX_STALE_MS, HEADER_NEXUS_KEY_ID, HEADER_NEXUS_NONCE,
+    HEADER_NEXUS_SIGNATURE, HEADER_NEXUS_SIG_ALG, HEADER_NEXUS_TIMESTAMP,
 };
 use crate::storage::{BlobBridge, CasStore};
 
@@ -207,6 +209,7 @@ pub fn init_cluster_bootstrap_from_public(
             key_id: signing_admin.key_id.clone(),
             org_id: signing_admin.org_id.clone(),
             role: signing_admin.role,
+            sig_alg: signing_admin.sig_alg,
             ed25519_pubkey: signing_admin.ed25519_pubkey.clone(),
         },
     );
@@ -520,6 +523,8 @@ pub struct EnrollKeyRequest {
     pub org_id: String,
     pub pubkey_b64: String,
     #[serde(default)]
+    pub sig_alg: SignatureAlgorithm,
+    #[serde(default)]
     pub operator_role: Option<OperatorRole>,
     #[serde(default)]
     pub artifact_scope: Option<ArtifactSignerScope>,
@@ -535,11 +540,18 @@ pub struct RotateKeyRequest {
     pub new_key_id: String,
     pub new_pubkey_b64: String,
     #[serde(default)]
+    pub new_sig_alg: Option<SignatureAlgorithm>,
+    #[serde(default)]
     pub new_operator_role: Option<OperatorRole>,
     #[serde(default)]
     pub new_artifact_scope: Option<ArtifactSignerScope>,
     #[serde(default)]
     pub new_iroh_endpoint_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateCryptoPolicyRequest {
+    pub profile: CryptoProfile,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1172,11 +1184,23 @@ pub(crate) fn extract_sig_headers(req: &Request) -> std::result::Result<ApiSigna
     })?;
     let nonce = hdr(HEADER_NEXUS_NONCE)?;
     let signature = hdr(HEADER_NEXUS_SIGNATURE)?;
+    let sig_alg = match req
+        .headers()
+        .get(HEADER_NEXUS_SIG_ALG)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => SignatureAlgorithm::parse(raw)
+            .map_err(|e| ApiAuthError::Unauthorized(e.to_string()))?,
+        None => SignatureAlgorithm::Ed25519,
+    };
     Ok(ApiSignatureHeaders {
         key_id,
         timestamp_ms,
         nonce,
         signature,
+        sig_alg,
     })
 }
 
@@ -1560,6 +1584,99 @@ async fn api_dispatch_intents(req: &mut Request, depot: &mut Depot, res: &mut Re
 }
 
 #[handler]
+async fn api_get_crypto_policy(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    if authenticate_operator(req, &st, OperatorRole::ReadOnly, false, res)
+        .await
+        .is_none()
+    {
+        return;
+    }
+    match st.security.read_crypto_policy().await {
+        Ok(policy) => res.render(Json(serde_json::json!({
+            "ok": true,
+            "policy": policy,
+            "supported_profiles": [
+                "migration_hybrid",
+                "hybrid_pq_standard",
+                "pq_only_standard",
+                "pq_high_assurance"
+            ],
+            "supported_sig_algs": [
+                "ed25519",
+                "composite-mldsa65-ed25519",
+                "ml-dsa-65",
+                "ml-dsa-87"
+            ],
+            "supported_kem_algs": [
+                "x-wing-768",
+                "ml-kem-768",
+                "ml-kem-1024"
+            ],
+            "tls_kx_profile": "X25519MLKEM768 / SECP256R1MLKEM768 (FIPS 203)"
+        }))),
+        Err(e) => {
+            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+        }
+    }
+}
+
+#[handler]
+async fn api_set_crypto_policy(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    match maybe_forward_mutation_to_leader(req, &st, res).await {
+        Ok(Some(())) => return,
+        Ok(None) => {}
+        Err(err) => {
+            render_auth_error(res, err);
+            return;
+        }
+    }
+    let Some((principal, raw_body)) =
+        authenticate_operator(req, &st, OperatorRole::ClusterAdmin, true, res).await
+    else {
+        return;
+    };
+    let payload: UpdateCryptoPolicyRequest = match serde_json::from_slice(&raw_body) {
+        Ok(p) => p,
+        Err(e) => {
+            res.status_code(StatusCode::BAD_REQUEST);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+            return;
+        }
+    };
+    let policy = ClusterCryptoPolicy::for_profile(payload.profile, principal.key_id, now_ms());
+    match st
+        .openraft
+        .raft
+        .client_write(NexusRaftCommand::SetClusterCryptoPolicy {
+            policy: policy.clone(),
+        })
+        .await
+    {
+        Ok(wr) => match wr.data {
+            NexusRaftResponse::CryptoPolicyUpdated {
+                policy,
+                committed_index,
+            } => res.render(Json(serde_json::json!({
+                "ok": true,
+                "policy": policy,
+                "committed_index": committed_index
+            }))),
+            other => {
+                res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+                res.render(Json(serde_json::json!({ "error": format!("{:?}", other) })));
+            }
+        },
+        Err(e) => {
+            res.status_code(StatusCode::SERVICE_UNAVAILABLE);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+        }
+    }
+}
+
+#[handler]
 async fn api_list_keys(req: &mut Request, depot: &mut Depot, res: &mut Response) {
     let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
     if authenticate_operator(req, &st, OperatorRole::ReadOnly, false, res)
@@ -1604,6 +1721,7 @@ async fn api_enroll_key(req: &mut Request, depot: &mut Depot, res: &mut Response
     let entry = match payload.principal_kind {
         PrincipalKind::Node => {
             KeyRegistryEntry::new_node(payload.key_id, payload.org_id, payload.pubkey_b64)
+                .with_sig_alg(payload.sig_alg)
                 .with_node_transport(payload.raft_node_id, payload.iroh_endpoint_id)
         }
         PrincipalKind::Operator => {
@@ -1615,6 +1733,7 @@ async fn api_enroll_key(req: &mut Request, depot: &mut Depot, res: &mut Response
                 return;
             };
             KeyRegistryEntry::new_operator(payload.key_id, payload.org_id, payload.pubkey_b64, role)
+                .with_sig_alg(payload.sig_alg)
         }
         PrincipalKind::ArtifactSigner => {
             let Some(scope) = payload.artifact_scope else {
@@ -1630,6 +1749,7 @@ async fn api_enroll_key(req: &mut Request, depot: &mut Depot, res: &mut Response
                 payload.pubkey_b64,
                 scope,
             )
+            .with_sig_alg(payload.sig_alg)
         }
     };
 
@@ -1707,12 +1827,14 @@ async fn api_rotate_key(req: &mut Request, depot: &mut Depot, res: &mut Response
             return;
         }
     };
+    let target_alg = payload.new_sig_alg.unwrap_or(existing.sig_alg);
     let new_entry = match existing.principal_kind {
         PrincipalKind::Node => KeyRegistryEntry::new_node(
             payload.new_key_id.clone(),
             existing.org_id.clone(),
             payload.new_pubkey_b64.clone(),
         )
+        .with_sig_alg(target_alg)
         .with_node_transport(
             existing.raft_node_id,
             payload
@@ -1728,7 +1850,8 @@ async fn api_rotate_key(req: &mut Request, depot: &mut Depot, res: &mut Response
                 .new_operator_role
                 .or(existing.operator_role)
                 .unwrap_or(OperatorRole::ReadOnly),
-        ),
+        )
+        .with_sig_alg(target_alg),
         PrincipalKind::ArtifactSigner => KeyRegistryEntry::new_artifact_signer(
             payload.new_key_id.clone(),
             existing.org_id.clone(),
@@ -1737,7 +1860,8 @@ async fn api_rotate_key(req: &mut Request, depot: &mut Depot, res: &mut Response
                 .new_artifact_scope
                 .or(existing.artifact_scope)
                 .unwrap_or_default(),
-        ),
+        )
+        .with_sig_alg(target_alg),
     };
 
     // Commit strictly through OpenRaft!
@@ -3222,6 +3346,11 @@ pub fn build_daemon_router(state: Arc<DaemonState>) -> Router {
         .push(Router::with_path("/api/v1/keys/enroll").post(api_enroll_key))
         .push(Router::with_path("/api/v1/keys/rotate").post(api_rotate_key))
         .push(Router::with_path("/api/v1/keys/revoke").post(api_revoke_key))
+        .push(
+            Router::with_path("/api/v1/cluster/crypto")
+                .get(api_get_crypto_policy)
+                .post(api_set_crypto_policy),
+        )
         .push(Router::with_path("/api/v1/artifacts/publish").post(api_publish_artifact))
         .push(Router::with_path("/api/v1/cells/deploy").post(api_deploy_cell))
         .push(
@@ -3358,12 +3487,15 @@ fn build_bootstrap_key_entries(cluster: &ClusterBootstrapFile) -> Vec<KeyRegistr
         );
     }
     for op in cluster.operators.values() {
-        entries.push(KeyRegistryEntry::new_operator(
-            op.key_id.clone(),
-            op.org_id.clone(),
-            op.ed25519_pubkey.clone(),
-            op.role,
-        ));
+        entries.push(
+            KeyRegistryEntry::new_operator(
+                op.key_id.clone(),
+                op.org_id.clone(),
+                op.ed25519_pubkey.clone(),
+                op.role,
+            )
+            .with_sig_alg(op.sig_alg),
+        );
     }
     if !cluster.operators.contains_key(&cluster.operator_id) {
         entries.push(KeyRegistryEntry::new_operator(
@@ -3374,12 +3506,15 @@ fn build_bootstrap_key_entries(cluster: &ClusterBootstrapFile) -> Vec<KeyRegistr
         ));
     }
     for sp in cluster.artifact_signers.values() {
-        entries.push(KeyRegistryEntry::new_artifact_signer(
-            sp.key_id.clone(),
-            sp.org_id.clone(),
-            sp.ed25519_pubkey.clone(),
-            sp.scope.clone(),
-        ));
+        entries.push(
+            KeyRegistryEntry::new_artifact_signer(
+                sp.key_id.clone(),
+                sp.org_id.clone(),
+                sp.ed25519_pubkey.clone(),
+                sp.scope.clone(),
+            )
+            .with_sig_alg(sp.sig_alg),
+        );
     }
     entries
 }
@@ -3813,6 +3948,8 @@ pub async fn spawn_node_daemon(cfg: NodeDaemonConfig) -> Result<SpawnedDaemonHan
     let (server_handle, http_task) = if let (Some(cert_pem), Some(key_pem)) =
         (cfg.tls_cert_pem, cfg.tls_key_pem)
     {
+        // Enforce PQ hybrid TLS 1.3 KX (`X25519MLKEM768` / `SECP256R1MLKEM768`) on daemon HTTPS server!
+        let _ = build_rustls_provider_for_profile(CryptoProfile::HybridPqStandard).install_default();
         use salvo::conn::rustls::{Keycert, RustlsConfig};
         let tls_cfg = RustlsConfig::new(Keycert::new().cert(cert_pem).key(key_pem));
         let acceptor = salvo::conn::TcpListener::new(state.api_addr.clone())

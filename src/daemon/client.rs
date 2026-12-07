@@ -14,8 +14,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::security::{
-    sign_api_request, ApiSignatureHeaders, HEADER_NEXUS_KEY_ID, HEADER_NEXUS_NONCE,
-    HEADER_NEXUS_SIGNATURE, HEADER_NEXUS_TIMESTAMP,
+    build_rustls_provider_for_profile, sign_api_request, sign_api_request_with_alg,
+    ApiSignatureHeaders, CryptoProfile, SignatureAlgorithm, HEADER_NEXUS_KEY_ID,
+    HEADER_NEXUS_NONCE, HEADER_NEXUS_SIGNATURE, HEADER_NEXUS_SIG_ALG, HEADER_NEXUS_TIMESTAMP,
 };
 
 /// Optional TLS client verification config for `https://` daemon URLs.
@@ -82,6 +83,43 @@ pub async fn daemon_api_json_signed(
 ) -> Result<(u16, serde_json::Value)> {
     daemon_api_json_signed_tls(method, base_url, path_and_query, body, key_id, privkey_b64, None)
         .await
+}
+
+/// Send an agile-signed (Ed25519, Composite ML-DSA-65+Ed25519, ML-DSA-65/87) JSON request over HTTPS or HTTP.
+#[allow(clippy::too_many_arguments)]
+pub async fn daemon_api_json_signed_with_alg_tls(
+    method: &str,
+    base_url: &str,
+    path_and_query: &str,
+    body: Option<&serde_json::Value>,
+    sig_alg: SignatureAlgorithm,
+    key_id: &str,
+    privkey_b64: &str,
+    tls: Option<&DaemonTlsClientConfig>,
+) -> Result<(u16, serde_json::Value)> {
+    let body_bytes = match body {
+        Some(v) => serde_json::to_vec(v)?,
+        None => Vec::new(),
+    };
+    let (canonical_path, canonical_query) = split_path_query(path_and_query);
+    let headers = sign_api_request_with_alg(
+        sig_alg,
+        key_id,
+        privkey_b64,
+        method,
+        canonical_path,
+        canonical_query,
+        &body_bytes,
+    )?;
+    daemon_api_raw_with_headers_tls(
+        method,
+        base_url,
+        path_and_query,
+        &body_bytes,
+        Some(&headers),
+        tls,
+    )
+    .await
 }
 
 /// Send an Ed25519-signed request over HTTPS (with explicit pinned CA/cert PEM) or HTTP.
@@ -217,7 +255,7 @@ pub async fn daemon_api_raw_bytes_tls(
     );
     if let Some(h) = auth_headers {
         req.push_str(&format!(
-            "{}: {}\r\n{}: {}\r\n{}: {}\r\n{}: {}\r\n",
+            "{}: {}\r\n{}: {}\r\n{}: {}\r\n{}: {}\r\n{}: {}\r\n",
             HEADER_NEXUS_KEY_ID,
             h.key_id,
             HEADER_NEXUS_TIMESTAMP,
@@ -225,7 +263,9 @@ pub async fn daemon_api_raw_bytes_tls(
             HEADER_NEXUS_NONCE,
             h.nonce,
             HEADER_NEXUS_SIGNATURE,
-            h.signature
+            h.signature,
+            HEADER_NEXUS_SIG_ALG,
+            h.sig_alg.as_str()
         ));
     }
     for (k, v) in extra_headers {
@@ -264,7 +304,12 @@ pub async fn daemon_api_raw_bytes_tls(
                 .add(rustls::pki_types::CertificateDer::from(der))
                 .context("Failed adding trusted CA certificate to TLS RootCertStore")?;
         }
-        let client_cfg = rustls::ClientConfig::builder()
+        let provider = Arc::new(build_rustls_provider_for_profile(
+            CryptoProfile::HybridPqStandard,
+        ));
+        let client_cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .context("Failed configuring PQ TLS 1.3 protocol versions")?
             .with_root_certificates(root_store)
             .with_no_client_auth();
         let connector = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));

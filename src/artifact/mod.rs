@@ -18,7 +18,6 @@ pub mod registry;
 
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
-use nexus_db::auth::{ed25519_sign, ed25519_verify};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as Sha2Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -351,11 +350,14 @@ impl ArtifactKind {
 // 3. IAM Provenance Signature & Trust Policy
 // =============================================================================
 
-/// Ed25519 provenance signature envelope verified against Nexus IAM / operator trust roots.
+/// Agile provenance signature envelope (Ed25519, LAMPS Composite ML-DSA-65+Ed25519, ML-DSA-65/87)
+/// verified against Nexus IAM / operator trust roots.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtifactSignatureEnvelope {
     pub key_id: String,
     pub org_id: String,
+    #[serde(default)]
+    pub sig_alg: crate::security::SignatureAlgorithm,
     pub signer_pubkey_hex: String,
     /// Canonical OCI manifest digest (`sha256:<hex>` or `blake3:<hex>`).
     pub manifest_digest: String,
@@ -377,7 +379,46 @@ impl ArtifactSignatureEnvelope {
         .into_bytes()
     }
 
+    pub fn canonical_payload_for_alg(
+        sig_alg: crate::security::SignatureAlgorithm,
+        manifest_digest: &str,
+        org_id: &str,
+        key_id: &str,
+        signed_at_ms: u64,
+    ) -> Vec<u8> {
+        if sig_alg == crate::security::SignatureAlgorithm::Ed25519 {
+            return Self::canonical_payload(manifest_digest, org_id, key_id, signed_at_ms);
+        }
+        format!(
+            "NEXUS-ARTIFACT-SIG-v2\n{}\n{}\n{}\n{}\n{}",
+            sig_alg.as_str(),
+            manifest_digest,
+            org_id,
+            key_id,
+            signed_at_ms
+        )
+        .into_bytes()
+    }
+
     pub fn sign(
+        key_id: impl Into<String>,
+        org_id: impl Into<String>,
+        signer_pubkey_hex: impl Into<String>,
+        signer_privkey_hex: &str,
+        manifest_digest: &ArtifactDigest,
+    ) -> Result<Self> {
+        Self::sign_with_alg(
+            crate::security::SignatureAlgorithm::Ed25519,
+            key_id,
+            org_id,
+            signer_pubkey_hex,
+            signer_privkey_hex,
+            manifest_digest,
+        )
+    }
+
+    pub fn sign_with_alg(
+        sig_alg: crate::security::SignatureAlgorithm,
         key_id: impl Into<String>,
         org_id: impl Into<String>,
         signer_pubkey_hex: impl Into<String>,
@@ -389,12 +430,20 @@ impl ArtifactSignatureEnvelope {
         let signer_pubkey_hex = signer_pubkey_hex.into();
         let digest_str = manifest_digest.to_string();
         let signed_at_ms = now_ms();
-        let payload = Self::canonical_payload(&digest_str, &org_id, &key_id, signed_at_ms);
-        let signature_hex = ed25519_sign(signer_privkey_hex, &payload)
-            .map_err(|e| anyhow!("Failed to sign artifact provenance envelope: {}", e))?;
+        let payload = Self::canonical_payload_for_alg(
+            sig_alg,
+            &digest_str,
+            &org_id,
+            &key_id,
+            signed_at_ms,
+        );
+        let signature_hex =
+            crate::security::crypto::sign_message(sig_alg, signer_privkey_hex, &payload)
+                .map_err(|e| anyhow!("Failed to sign artifact provenance envelope: {}", e))?;
         Ok(Self {
             key_id,
             org_id,
+            sig_alg,
             signer_pubkey_hex,
             manifest_digest: digest_str,
             signed_at_ms,
@@ -428,24 +477,37 @@ impl ArtifactSignatureEnvelope {
                 self.key_id
             );
         }
-        let payload = Self::canonical_payload(
+        let payload = Self::canonical_payload_for_alg(
+            self.sig_alg,
             &self.manifest_digest,
             &self.org_id,
             &self.key_id,
             self.signed_at_ms,
         );
-        if !ed25519_verify(trusted_pk, &payload, &self.signature_hex) {
-            anyhow::bail!("Artifact Ed25519 provenance signature invalid");
-        }
+        crate::security::crypto::verify_message(
+            self.sig_alg,
+            trusted_pk,
+            &payload,
+            &self.signature_hex,
+        )
+        .map_err(|e| {
+            anyhow!(
+                "Artifact {} provenance signature invalid: {}",
+                self.sig_alg.as_str(),
+                e
+            )
+        })?;
         Ok(())
     }
 }
 
-/// Scoped artifact provenance signer bound to explicit `(allowed_orgs, allowed_artifact_types)`
-/// and revocation status (Workstream A).
+/// Scoped artifact provenance signer bound to explicit `(allowed_orgs, allowed_artifact_types)`,
+/// agile signature algorithm, and revocation status.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScopedArtifactSigner {
     pub pubkey_b64: String,
+    #[serde(default)]
+    pub sig_alg: crate::security::SignatureAlgorithm,
     pub scope: crate::security::ArtifactSignerScope,
     #[serde(default)]
     pub revoked: bool,
@@ -530,8 +592,16 @@ impl ArtifactTrustPolicy {
                     })?;
                     if signer.revoked {
                         anyhow::bail!(
-                            "Artifact signer key_id '{}' is REVOKED and cannot verify artifacts",
+                            "Artifact signer key_id '{}' is REVOKED or disallowed by active crypto policy and cannot verify artifacts",
                             env.key_id
+                        );
+                    }
+                    if env.sig_alg != signer.sig_alg {
+                        anyhow::bail!(
+                            "Artifact signer '{}' algorithm mismatch: envelope declares '{}', registry binds '{}'",
+                            env.key_id,
+                            env.sig_alg.as_str(),
+                            signer.sig_alg.as_str()
                         );
                     }
                     if !signer.scope.allows(&env.org_id, artifact_type) {

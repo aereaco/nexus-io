@@ -44,8 +44,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::security::{
-    now_ms as security_now_ms, sync_replicated_key_registry_in_txn, KeyAuditEvent,
-    KeyLifecycleStatus, KeyRegistryEntry, PrincipalKind,
+    now_ms as security_now_ms, sync_crypto_policy_in_txn, sync_replicated_key_registry_in_txn,
+    ClusterCryptoPolicy, KeyAuditEvent, KeyLifecycleStatus, KeyRegistryEntry, PrincipalKind,
 };
 
 const RAFT_META: TableDefinition<&str, &[u8]> = TableDefinition::new("openraft_meta");
@@ -520,6 +520,10 @@ pub enum NexusRaftCommand {
         is_green: bool,
         timestamp_ms: u64,
     },
+    /// Workstream 0: Commit cluster-wide post-quantum security profile & downgrade policy.
+    SetClusterCryptoPolicy {
+        policy: ClusterCryptoPolicy,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -598,6 +602,10 @@ pub enum NexusRaftResponse {
         vpr_rate_milli: u64,
         deduplicated: bool,
     },
+    CryptoPolicyUpdated {
+        policy: ClusterCryptoPolicy,
+        committed_index: u64,
+    },
     Rejected {
         reason: String,
     },
@@ -614,6 +622,9 @@ pub struct NexusAppliedState {
     /// Single authoritative replicated key registry (Nodes, Operators, scoped ArtifactSigners).
     #[serde(default)]
     pub key_registry: BTreeMap<String, KeyRegistryEntry>,
+    /// Workstream 0: Authoritative cluster-wide post-quantum cryptographic profile & policy.
+    #[serde(default)]
+    pub crypto_policy: ClusterCryptoPolicy,
     /// Single authoritative replicated desired deployment map (`"{cell_id}:{replica_id}"`).
     #[serde(default)]
     pub deployments: BTreeMap<String, DurableDeploymentState>,
@@ -1334,6 +1345,13 @@ impl NexusAppliedState {
                 self.recorded_econ_tx_ids.insert(tx_id.clone());
                 self.economic_ledger.push(entry);
                 resp
+            }
+            NexusRaftCommand::SetClusterCryptoPolicy { policy } => {
+                self.crypto_policy = policy.clone();
+                NexusRaftResponse::CryptoPolicyUpdated {
+                    policy: policy.clone(),
+                    committed_index: log_index,
+                }
             }
         }
     }
@@ -2129,6 +2147,7 @@ impl RaftStateMachine<NexusRaftTypeConfig> for RedbRaftStateMachine {
         } else {
             None
         };
+        let crypto_policy_snapshot = app_state.crypto_policy.clone();
         let db = self.db.clone();
         tokio::task::spawn_blocking(move || -> std::result::Result<(), StorageError<u64>> {
             let wt = db.begin_write().map_err(storage_write_err)?;
@@ -2146,6 +2165,8 @@ impl RaftStateMachine<NexusRaftTypeConfig> for RedbRaftStateMachine {
                 sync_replicated_key_registry_in_txn(&wt, reg, applied_idx)
                     .map_err(storage_write_err)?;
             }
+            sync_crypto_policy_in_txn(&wt, &crypto_policy_snapshot)
+                .map_err(storage_write_err)?;
             wt.commit().map_err(storage_write_err)?;
             Ok(())
         })
@@ -2188,6 +2209,7 @@ impl RaftStateMachine<NexusRaftTypeConfig> for RedbRaftStateMachine {
         } else {
             None
         };
+        let crypto_policy_snapshot = verified.state.crypto_policy.clone();
 
         // ATOMIC install: crash before commit leaves prior state intact!
         let db = self.db.clone();
@@ -2211,6 +2233,8 @@ impl RaftStateMachine<NexusRaftTypeConfig> for RedbRaftStateMachine {
                 sync_replicated_key_registry_in_txn(&wt, reg, applied_idx)
                     .map_err(storage_write_err)?;
             }
+            sync_crypto_policy_in_txn(&wt, &crypto_policy_snapshot)
+                .map_err(storage_write_err)?;
             wt.commit().map_err(storage_write_err)?;
             Ok(())
         })
