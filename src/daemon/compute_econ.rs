@@ -120,10 +120,17 @@ pub async fn select_ranked_nodes_4d(
     compute_req.min_cpu = compute_req.min_cpu.max(query.min_cpu);
     compute_req.min_vram_mb = compute_req.min_vram_mb.max(query.min_vram_mb);
 
+    let drained_nodes = st
+        .openraft
+        .state_machine
+        .read_applied_state()
+        .map(|(_, s)| s.drained_nodes)
+        .unwrap_or_default();
+
     let mut grid: HashMap<String, NodeResources> = HashMap::new();
     let mut eligible_caps: Vec<NodeCapabilitiesResponse> = Vec::new();
     for cap in live_caps {
-        if query.exclude_nodes.contains(&cap.node_id) {
+        if query.exclude_nodes.contains(&cap.node_id) || drained_nodes.contains(&cap.node_id) {
             continue;
         }
         if let Some(bk) = query.backend {

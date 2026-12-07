@@ -24,6 +24,7 @@
 
 pub mod client;
 pub mod compute_econ;
+pub mod econ_ops;
 pub mod fabric;
 pub mod host_guard;
 pub mod idp_plane;
@@ -3474,6 +3475,7 @@ pub fn build_daemon_router(state: Arc<DaemonState>) -> Router {
         .push(Router::with_path("/api/v1/healing/events").get(fabric::api_healing_events))
         .push(Router::with_path("/api/v1/cluster/join").post(fabric::api_cluster_join))
         .push(Router::with_path("/api/v1/cluster/members").get(fabric::api_cluster_members))
+        .push(Router::with_path("/api/v1/cluster/drain").post(econ_ops::api_cluster_drain))
         // Slice 1: Distributed Object Storage Mesh (`/api/v1/storage/...` + S3 `/s3/...`)
         .push(Router::with_path("/api/v1/storage/{bucket}").get(fabric::api_storage_list))
         .push(
@@ -3536,9 +3538,32 @@ pub fn build_daemon_router(state: Arc<DaemonState>) -> Router {
             Router::with_path("/api/v1/compute/enforcement")
                 .get(compute_econ::api_compute_enforcement),
         )
-        // Slice 4: Live Economic Kernel (`VPR` + `RLP` + `GCI` + Micro-ZA Balances & Ledger)
+        // Slice 4 & Workstream 7: Live Economic Kernel, Evidence, Disputes, Slashes & Signed Settlements
         .push(Router::with_path("/api/v1/economy/balances").get(compute_econ::api_economy_balances))
         .push(Router::with_path("/api/v1/economy/ledger").get(compute_econ::api_economy_ledger))
+        .push(
+            Router::with_path("/api/v1/economy/challenges/run")
+                .post(econ_ops::api_economy_run_challenge),
+        )
+        .push(
+            Router::with_path("/api/v1/economy/attestations")
+                .get(econ_ops::api_economy_list_attestations)
+                .post(econ_ops::api_economy_submit_attestation),
+        )
+        .push(
+            Router::with_path("/api/v1/economy/disputes")
+                .get(econ_ops::api_economy_list_disputes)
+                .post(econ_ops::api_economy_open_dispute),
+        )
+        .push(
+            Router::with_path("/api/v1/economy/disputes/{dispute_id}/appeal")
+                .post(econ_ops::api_economy_appeal_dispute),
+        )
+        .push(
+            Router::with_path("/api/v1/economy/disputes/{dispute_id}/resolve")
+                .post(econ_ops::api_economy_resolve_dispute),
+        )
+        .push(Router::with_path("/api/v1/economy/settle").post(econ_ops::api_economy_settle))
         // Internal node-authenticated `/mesh/v1/...` fabric endpoints
         .push(Router::with_path("/mesh/v1/capabilities").get(mesh_node_capabilities))
         .push(
@@ -3557,6 +3582,10 @@ pub fn build_daemon_router(state: Arc<DaemonState>) -> Router {
             Router::with_path("/mesh/v1/blobs/{bucket}/{cid}")
                 .put(fabric::mesh_blob_put)
                 .get(fabric::mesh_blob_get),
+        )
+        .push(
+            Router::with_path("/mesh/v1/blobs/{bucket}/{cid}/prove")
+                .get(econ_ops::mesh_blob_prove),
         )
         .push(
             Router::with_path("/mesh/v1/apps/{cell_id}")
@@ -3828,45 +3857,60 @@ pub async fn spawn_node_daemon(cfg: NodeDaemonConfig) -> Result<SpawnedDaemonHan
         }
     }
 
-    // Background OpenRaft cluster bootstrap (on node with lowest raft_node_id only):
-    // - On virgin cluster boot, initializes OpenRaft membership & commits all initial keys via
-    //   `NexusRaftCommand::EnrollKey` so every node shares ONE committed replicated key registry.
-    // - On restart, `is_initialized()` is already true and this task exits immediately!
+    // Background OpenRaft cluster bootstrap:
+    // - Only `min_raft_id` calls `initialize(boot_nodes)` on virgin cluster boot so peers don't race.
+    // - Whichever node wins initial leadership commits any missing bootstrap keys via idempotent
+    //   `NexusRaftCommand::EnrollKey`, preventing empty `key_registry` when a non-min node wins election!
     let min_raft_id = raft_members_by_id.keys().copied().min().unwrap_or(1);
     let boot_raft = openraft.raft.clone();
+    let boot_sm = openraft.state_machine.clone();
     let boot_node_id = node_entry.raft_node_id;
     let boot_nodes = initial_raft_nodes.clone();
     let boot_keys = bootstrap_keys.clone();
     let bootstrap_task = tokio::spawn(async move {
-        if boot_node_id != min_raft_id {
-            return;
+        if boot_node_id == min_raft_id {
+            // Wait briefly for peer nodes to bind their Raft listeners on multi-node startup.
+            for _ in 0..60 {
+                if boot_raft.is_initialized().await.unwrap_or(false) {
+                    break;
+                }
+                match boot_raft.initialize(boot_nodes.clone()).await {
+                    Ok(()) => break,
+                    Err(_) => tokio::time::sleep(Duration::from_millis(150)).await,
+                }
+            }
         }
-        // Wait briefly for peer nodes to bind their Raft listeners on multi-node startup.
-        for _ in 0..60 {
-            if boot_raft.is_initialized().await.unwrap_or(false) {
+        // Whichever node becomes leader commits any missing bootstrap keys into OpenRaft!
+        for _ in 0..150 {
+            let existing = boot_sm
+                .read_applied_state()
+                .map(|(_, s)| s.key_registry.len())
+                .unwrap_or(0);
+            if existing >= boot_keys.len() {
                 break;
             }
-            match boot_raft.initialize(boot_nodes.clone()).await {
-                Ok(()) => break,
-                Err(_) => tokio::time::sleep(Duration::from_millis(150)).await,
-            }
-        }
-        // Wait until a leader is elected, then if we are the leader and haven't committed keys yet,
-        // commit every bootstrap key through OpenRaft!
-        for _ in 0..100 {
             let m = boot_raft.metrics().borrow().clone();
             if m.state == openraft::ServerState::Leader {
+                let mut all_ok = true;
                 for entry in &boot_keys {
-                    let _ = boot_raft
-                        .client_write(NexusRaftCommand::EnrollKey {
-                            entry: entry.clone(),
-                        })
-                        .await;
+                    let already_present = boot_sm
+                        .read_applied_state()
+                        .is_ok_and(|(_, s)| s.key_registry.contains_key(&entry.key_id));
+                    if !already_present {
+                        if boot_raft
+                            .client_write(NexusRaftCommand::EnrollKey {
+                                entry: entry.clone(),
+                            })
+                            .await
+                            .is_err()
+                        {
+                            all_ok = false;
+                        }
+                    }
                 }
-                break;
-            }
-            if m.current_leader.is_some() {
-                break;
+                if all_ok {
+                    break;
+                }
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }

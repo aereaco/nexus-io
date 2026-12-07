@@ -11,6 +11,7 @@ pub mod iam;
 pub mod js;
 pub mod mesh;
 pub mod observability;
+pub mod ops;
 pub mod registry;
 pub mod runtime;
 pub mod security;

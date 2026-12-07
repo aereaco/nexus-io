@@ -775,6 +775,63 @@ pub fn sync_system_tables_to_nexus_db(st: &Arc<DaemonState>) {
             ],
         );
     }
+
+    // 6. `sys_disputes`, `sys_slashes`, `sys_settlements` (Workstream 7)
+    for d in applied.disputes.values() {
+        let _ = db.query_scoped(
+            "nexus",
+            "system",
+            "UPSERT type::record('sys_disputes', $id) SET
+                dispute_id = $id,
+                node_id = $node,
+                escrow_micro_za = $escrow,
+                state = $state,
+                reason = $reason;",
+            vec![
+                ("id".into(), DbValue::String(d.dispute_id.clone())),
+                ("node".into(), DbValue::String(d.node_id.clone())),
+                ("escrow".into(), DbValue::Int(d.escrow_micro_za as i64)),
+                ("state".into(), DbValue::String(format!("{:?}", d.state))),
+                ("reason".into(), DbValue::String(d.reason.clone())),
+            ],
+        );
+    }
+    for s in &applied.slashes {
+        let _ = db.query_scoped(
+            "nexus",
+            "system",
+            "UPSERT type::record('sys_slashes', $id) SET
+                slash_id = $id,
+                dispute_id = $disp,
+                node_id = $node,
+                slashed_micro_za = $amt,
+                reason = $reason;",
+            vec![
+                ("id".into(), DbValue::String(s.slash_id.clone())),
+                ("disp".into(), DbValue::String(s.dispute_id.clone())),
+                ("node".into(), DbValue::String(s.node_id.clone())),
+                ("amt".into(), DbValue::Int(s.slashed_micro_za as i64)),
+                ("reason".into(), DbValue::String(s.reason.clone())),
+            ],
+        );
+    }
+    for r in &applied.settlements {
+        let _ = db.query_scoped(
+            "nexus",
+            "system",
+            "UPSERT type::record('sys_settlements', $id) SET
+                epoch_id = $id,
+                total_settled_micro_za = $tot,
+                receipt_digest = $dig,
+                signer_key_id = $signer;",
+            vec![
+                ("id".into(), DbValue::String(r.epoch_id.clone())),
+                ("tot".into(), DbValue::Int(r.total_settled_micro_za as i64)),
+                ("dig".into(), DbValue::String(r.receipt_digest.clone())),
+                ("signer".into(), DbValue::String(r.signer_key_id.clone())),
+            ],
+        );
+    }
 }
 
 // =============================================================================

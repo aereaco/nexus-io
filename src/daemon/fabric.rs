@@ -1041,8 +1041,10 @@ pub async fn poll_peer_health_and_heal_once(st: &Arc<DaemonState>) -> Result<usi
     }
 
     // 2b. Synchronize follower Nexus-DB WAL/snapshot & update `nexus::system` infrastructure tables!
+    // Offload synchronous `redb` commits to Tokio's blocking pool so OpenRaft heartbeats never starve!
     let _ = sync_follower_nexus_db_once(st).await;
-    sync_system_tables_to_nexus_db(st);
+    let st_sync = st.clone();
+    let _ = tokio::task::spawn_blocking(move || sync_system_tables_to_nexus_db(&st_sync)).await;
 
     // 3. Autonomous Healing (ONLY on FreshLeader!)
     let freshness = st.openraft.check_freshness(st.freshness_max_stale_ms).await;
@@ -1198,7 +1200,7 @@ pub async fn poll_peer_health_and_heal_once(st: &Arc<DaemonState>) -> Result<usi
 }
 
 /// Ensure `target_api_addr` has the verified artifact before launching a rescheduled workload.
-async fn replicate_artifact_for_reschedule(
+pub(crate) async fn replicate_artifact_for_reschedule(
     st: &Arc<DaemonState>,
     workload_id: &str,
     artifact_cid: &str,

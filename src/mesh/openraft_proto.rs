@@ -551,6 +551,45 @@ pub enum NexusRaftCommand {
     UpdateOverlayPeer {
         peer: OverlayPeerMetadata,
     },
+    /// Workstream 7: Record signed node evidence (explicitly classified as signed claim vs PoS proof).
+    RecordNodeAttestation {
+        evidence: NodeAttestationEvidence,
+    },
+    /// Workstream 7: Record randomized storage proof-of-possession challenge window outcome.
+    RecordStorageChallenge {
+        record: StorageChallengeWindowRecord,
+    },
+    /// Workstream 7: Open a reversible economic dispute holding funds in escrow before any slash.
+    OpenEconomicDispute {
+        dispute_id: String,
+        node_id: String,
+        reason: String,
+        escrow_micro_za: u64,
+        failed_challenge_ids: Vec<String>,
+        timestamp_ms: u64,
+    },
+    /// Workstream 7: Submit appeal counter-evidence for an escrowed dispute.
+    SubmitDisputeAppeal {
+        dispute_id: String,
+        appeal_evidence: String,
+        timestamp_ms: u64,
+    },
+    /// Workstream 7: Resolve an escrowed dispute (`slash=false` refunds escrow; `slash=true` finalizes slash).
+    ResolveEconomicDispute {
+        dispute_id: String,
+        slash: bool,
+        resolution_note: String,
+        timestamp_ms: u64,
+    },
+    /// Workstream 7: Commit a signed epoch economic settlement receipt.
+    CommitEpochSettlement {
+        receipt: EpochSettlementReceipt,
+    },
+    /// Workstream 7: Mark or unmark a node as draining (excluded from new scheduling).
+    SetNodeDraining {
+        node_id: String,
+        draining: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -637,9 +676,138 @@ pub enum NexusRaftResponse {
         node_id: String,
         committed_index: u64,
     },
+    NodeAttestationRecorded {
+        attestation_id: String,
+        committed_index: u64,
+    },
+    StorageChallengeRecorded {
+        challenge_id: String,
+        passed: bool,
+        committed_index: u64,
+    },
+    DisputeOpened {
+        dispute_id: String,
+        escrow_micro_za: u64,
+        committed_index: u64,
+    },
+    DisputeAppealed {
+        dispute_id: String,
+        committed_index: u64,
+    },
+    DisputeResolved {
+        dispute_id: String,
+        state: DisputeState,
+        slash_id: Option<String>,
+        committed_index: u64,
+    },
+    EpochSettlementCommitted {
+        epoch_id: String,
+        receipt_digest: String,
+        committed_index: u64,
+    },
+    NodeDrainUpdated {
+        node_id: String,
+        draining: bool,
+        committed_index: u64,
+    },
     Rejected {
         reason: String,
     },
+}
+
+/// Workstream 7: Honest epistemic classification of economic evidence.
+/// Strictly separates node-signed claims from independently challenged storage proofs!
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceClassification {
+    /// Cryptographically signed statement by a node key (proves authorship, NOT physical truth).
+    SignedNodeClaim,
+    /// Randomized nonce storage proof-of-possession verified against a known CAS CID.
+    VerifiedStorageChallengeProof,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeAttestationEvidence {
+    pub attestation_id: String,
+    pub node_id: String,
+    pub classification: EvidenceClassification,
+    pub claim_kind: String,
+    pub claim_payload_json: String,
+    pub sig_alg: crate::security::SignatureAlgorithm,
+    pub signature_b64: String,
+    pub verified_signature: bool,
+    pub epistemology_note: String,
+    pub timestamp_ms: u64,
+    pub committed_index: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageChallengeWindowRecord {
+    pub challenge_id: String,
+    pub node_id: String,
+    pub bucket: String,
+    pub cid: String,
+    pub nonce: String,
+    pub passed: bool,
+    pub expected_proof_hex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_proof_hex: Option<String>,
+    pub challenge_window_index: u64,
+    pub timestamp_ms: u64,
+    pub committed_index: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DisputeState {
+    Escrowed,
+    Appealed,
+    DismissedRefunded,
+    SlashedFinalized,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EconomicDisputeRecord {
+    pub dispute_id: String,
+    pub node_id: String,
+    pub reason: String,
+    pub escrow_micro_za: u64,
+    pub failed_challenge_ids: Vec<String>,
+    pub state: DisputeState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub appeal_evidence: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution_note: Option<String>,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+    pub committed_index: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EconomicSlashRecord {
+    pub slash_id: String,
+    pub dispute_id: String,
+    pub node_id: String,
+    pub slashed_micro_za: u64,
+    pub reason: String,
+    pub timestamp_ms: u64,
+    pub committed_index: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EpochSettlementReceipt {
+    pub epoch_id: String,
+    pub settled_at_ms: u64,
+    pub total_settled_micro_za: u64,
+    pub account_payouts_micro_za: BTreeMap<String, i64>,
+    pub ledger_tx_count: u64,
+    pub disputes_open: u64,
+    pub slashes_finalized: u64,
+    pub receipt_digest: String,
+    pub signer_key_id: String,
+    pub sig_alg: crate::security::SignatureAlgorithm,
+    pub signature_b64: String,
+    pub committed_index: u64,
 }
 
 /// Workstream 4: Replicated WireGuard PQ overlay & STUN/NAT peer endpoint metadata committed
@@ -713,6 +881,24 @@ pub struct NexusAppliedState {
     /// Workstream 4: Replicated WireGuard PQ overlay & STUN/NAT peer directory (`node_id -> metadata`).
     #[serde(default)]
     pub overlay_peers: BTreeMap<String, OverlayPeerMetadata>,
+    /// Workstream 7: Replicated signed node evidence claims.
+    #[serde(default)]
+    pub node_attestations: Vec<NodeAttestationEvidence>,
+    /// Workstream 7: Replicated randomized storage proof-of-possession challenge outcomes.
+    #[serde(default)]
+    pub storage_challenges: Vec<StorageChallengeWindowRecord>,
+    /// Workstream 7: Reversible escrow disputes (`dispute_id -> record`).
+    #[serde(default)]
+    pub disputes: BTreeMap<String, EconomicDisputeRecord>,
+    /// Workstream 7: Irreversible finalized slashes (only created after dispute resolution).
+    #[serde(default)]
+    pub slashes: Vec<EconomicSlashRecord>,
+    /// Workstream 7: Signed epoch settlement receipts.
+    #[serde(default)]
+    pub settlements: Vec<EpochSettlementReceipt>,
+    /// Workstream 7: Nodes marked draining (excluded from new workload placements).
+    #[serde(default)]
+    pub drained_nodes: BTreeSet<String>,
 }
 
 impl NexusAppliedState {
@@ -1416,6 +1602,174 @@ impl NexusAppliedState {
                     .insert(peer.node_id.clone(), peer.clone());
                 NexusRaftResponse::OverlayPeerUpdated {
                     node_id: peer.node_id.clone(),
+                    committed_index: log_index,
+                }
+            }
+            NexusRaftCommand::RecordNodeAttestation { evidence } => {
+                let mut ev = evidence.clone();
+                ev.committed_index = log_index;
+                let id = ev.attestation_id.clone();
+                self.node_attestations.push(ev);
+                NexusRaftResponse::NodeAttestationRecorded {
+                    attestation_id: id,
+                    committed_index: log_index,
+                }
+            }
+            NexusRaftCommand::RecordStorageChallenge { record } => {
+                let mut rec = record.clone();
+                rec.committed_index = log_index;
+                let cid = rec.challenge_id.clone();
+                let passed = rec.passed;
+                self.storage_challenges.push(rec);
+                NexusRaftResponse::StorageChallengeRecorded {
+                    challenge_id: cid,
+                    passed,
+                    committed_index: log_index,
+                }
+            }
+            NexusRaftCommand::OpenEconomicDispute {
+                dispute_id,
+                node_id,
+                reason,
+                escrow_micro_za,
+                failed_challenge_ids,
+                timestamp_ms,
+            } => {
+                if self.disputes.contains_key(dispute_id) {
+                    return NexusRaftResponse::Rejected {
+                        reason: format!("Dispute '{}' already exists", dispute_id),
+                    };
+                }
+                // Reversibly move `escrow_micro_za` from `node:{node_id}` into `escrow:dispute:{dispute_id}`!
+                let node_acct = format!("node:{}", node_id);
+                let escrow_acct = format!("escrow:dispute:{}", dispute_id);
+                *self.za_balances_micro.entry(node_acct).or_insert(0) -= *escrow_micro_za as i64;
+                *self.za_balances_micro.entry(escrow_acct).or_insert(0) += *escrow_micro_za as i64;
+
+                self.disputes.insert(
+                    dispute_id.clone(),
+                    EconomicDisputeRecord {
+                        dispute_id: dispute_id.clone(),
+                        node_id: node_id.clone(),
+                        reason: reason.clone(),
+                        escrow_micro_za: *escrow_micro_za,
+                        failed_challenge_ids: failed_challenge_ids.clone(),
+                        state: DisputeState::Escrowed,
+                        appeal_evidence: None,
+                        resolution_note: None,
+                        created_at_ms: *timestamp_ms,
+                        updated_at_ms: *timestamp_ms,
+                        committed_index: log_index,
+                    },
+                );
+                NexusRaftResponse::DisputeOpened {
+                    dispute_id: dispute_id.clone(),
+                    escrow_micro_za: *escrow_micro_za,
+                    committed_index: log_index,
+                }
+            }
+            NexusRaftCommand::SubmitDisputeAppeal {
+                dispute_id,
+                appeal_evidence,
+                timestamp_ms,
+            } => {
+                let Some(d) = self.disputes.get_mut(dispute_id) else {
+                    return NexusRaftResponse::Rejected {
+                        reason: format!("Dispute '{}' not found", dispute_id),
+                    };
+                };
+                if !matches!(d.state, DisputeState::Escrowed | DisputeState::Appealed) {
+                    return NexusRaftResponse::Rejected {
+                        reason: format!("Dispute '{}' is already finalized ({:?})", dispute_id, d.state),
+                    };
+                }
+                d.state = DisputeState::Appealed;
+                d.appeal_evidence = Some(appeal_evidence.clone());
+                d.updated_at_ms = *timestamp_ms;
+                NexusRaftResponse::DisputeAppealed {
+                    dispute_id: dispute_id.clone(),
+                    committed_index: log_index,
+                }
+            }
+            NexusRaftCommand::ResolveEconomicDispute {
+                dispute_id,
+                slash,
+                resolution_note,
+                timestamp_ms,
+            } => {
+                let Some(d) = self.disputes.get_mut(dispute_id) else {
+                    return NexusRaftResponse::Rejected {
+                        reason: format!("Dispute '{}' not found", dispute_id),
+                    };
+                };
+                if !matches!(d.state, DisputeState::Escrowed | DisputeState::Appealed) {
+                    return NexusRaftResponse::Rejected {
+                        reason: format!("Dispute '{}' is already resolved ({:?})", dispute_id, d.state),
+                    };
+                }
+                let escrow_amt = d.escrow_micro_za;
+                let target_node = d.node_id.clone();
+                let dispute_reason = d.reason.clone();
+                let escrow_acct = format!("escrow:dispute:{}", dispute_id);
+                let (new_state, slash_id) = if *slash {
+                    let sid = format!("slash-{}-idx{}", dispute_id, log_index);
+                    d.state = DisputeState::SlashedFinalized;
+                    d.resolution_note = Some(resolution_note.clone());
+                    d.updated_at_ms = *timestamp_ms;
+                    *self.za_balances_micro.entry(escrow_acct).or_insert(0) -= escrow_amt as i64;
+                    *self
+                        .za_balances_micro
+                        .entry(PLATFORM_ACCOUNT_ID.to_string())
+                        .or_insert(0) += escrow_amt as i64;
+                    self.slashes.push(EconomicSlashRecord {
+                        slash_id: sid.clone(),
+                        dispute_id: dispute_id.clone(),
+                        node_id: target_node,
+                        slashed_micro_za: escrow_amt,
+                        reason: format!("{}: {}", dispute_reason, resolution_note),
+                        timestamp_ms: *timestamp_ms,
+                        committed_index: log_index,
+                    });
+                    (DisputeState::SlashedFinalized, Some(sid))
+                } else {
+                    d.state = DisputeState::DismissedRefunded;
+                    d.resolution_note = Some(resolution_note.clone());
+                    d.updated_at_ms = *timestamp_ms;
+                    *self.za_balances_micro.entry(escrow_acct).or_insert(0) -= escrow_amt as i64;
+                    *self
+                        .za_balances_micro
+                        .entry(format!("node:{}", target_node))
+                        .or_insert(0) += escrow_amt as i64;
+                    (DisputeState::DismissedRefunded, None)
+                };
+                NexusRaftResponse::DisputeResolved {
+                    dispute_id: dispute_id.clone(),
+                    state: new_state,
+                    slash_id,
+                    committed_index: log_index,
+                }
+            }
+            NexusRaftCommand::CommitEpochSettlement { receipt } => {
+                let mut r = receipt.clone();
+                r.committed_index = log_index;
+                let eid = r.epoch_id.clone();
+                let dig = r.receipt_digest.clone();
+                self.settlements.push(r);
+                NexusRaftResponse::EpochSettlementCommitted {
+                    epoch_id: eid,
+                    receipt_digest: dig,
+                    committed_index: log_index,
+                }
+            }
+            NexusRaftCommand::SetNodeDraining { node_id, draining } => {
+                if *draining {
+                    self.drained_nodes.insert(node_id.clone());
+                } else {
+                    self.drained_nodes.remove(node_id);
+                }
+                NexusRaftResponse::NodeDrainUpdated {
+                    node_id: node_id.clone(),
+                    draining: *draining,
                     committed_index: log_index,
                 }
             }
