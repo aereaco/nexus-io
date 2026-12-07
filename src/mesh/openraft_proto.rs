@@ -102,6 +102,12 @@ pub struct DurableReservationEntry {
     pub state: DispatchIntentState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_attestation_digest: Option<String>,
+    /// Authoritative OpenRaft log index at which this reservation command committed.
+    #[serde(default)]
+    pub committed_at_index: u64,
+    /// Real wall-clock timestamp (ms since Unix epoch) recorded when this reservation committed.
+    #[serde(default)]
+    pub created_at_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,6 +146,10 @@ pub struct DurableIntentSpec {
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub lease_ttl_ms: u64,
+    /// Deterministic proposal timestamp (ms since Unix epoch) stamped by the leader before Raft
+    /// replication so every state-machine replica applies identical `created_at_ms`!
+    #[serde(default)]
+    pub created_at_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -296,6 +306,7 @@ impl NexusAppliedState {
     #[allow(clippy::too_many_arguments)]
     fn apply_schedule_and_reserve(
         &mut self,
+        log_index: u64,
         request_id: &str,
         workload_id: &str,
         cell_id: &str,
@@ -355,6 +366,8 @@ impl NexusAppliedState {
         .to_hex()
         .to_string();
         let intent_id = format!("intent-{}-e{}", workload_id, next_epoch);
+        // Strictly deterministic across all Raft replicas: never read local wall-clock inside apply!
+        let committed_ts = maybe_spec.map(|s| s.created_at_ms).unwrap_or(0);
 
         self.reservations.insert(
             resource_key.to_string(),
@@ -371,6 +384,8 @@ impl NexusAppliedState {
                 fencing_epoch: next_epoch,
                 state: DispatchIntentState::Proposed,
                 stop_attestation_digest: None,
+                committed_at_index: log_index,
+                created_at_ms: committed_ts,
             },
         );
         self.dispatch_intents.insert(
@@ -413,6 +428,7 @@ impl NexusAppliedState {
                 ram_mb,
                 backend_tag,
             } => self.apply_schedule_and_reserve(
+                log_index,
                 request_id,
                 workload_id,
                 cell_id,
@@ -426,6 +442,7 @@ impl NexusAppliedState {
             ),
             NexusRaftCommand::ScheduleAndReserveWorkloadWithSpec { request_id, spec } => self
                 .apply_schedule_and_reserve(
+                    log_index,
                     request_id,
                     &spec.workload_id,
                     &spec.cell_id,
@@ -514,6 +531,12 @@ impl NexusAppliedState {
                             workload_id,
                             expected_fencing_epoch
                         ),
+                    };
+                }
+                if res.state == DispatchIntentState::Released {
+                    return NexusRaftResponse::Released {
+                        workload_id: workload_id.clone(),
+                        released: false,
                     };
                 }
                 res.state = DispatchIntentState::Released;
@@ -1217,6 +1240,18 @@ impl RedbRaftStateMachine {
     }
 
     pub fn read_applied_state(&self) -> Result<(Option<LogId<u64>>, NexusAppliedState)> {
+        let (last_applied, _, app_state) = self.read_applied_state_with_membership()?;
+        Ok((last_applied, app_state))
+    }
+
+    /// Read `(last_applied, last_membership, app_state)` atomically in one `redb` read snapshot.
+    pub fn read_applied_state_with_membership(
+        &self,
+    ) -> Result<(
+        Option<LogId<u64>>,
+        StoredMembership<u64, NexusRaftNode>,
+        NexusAppliedState,
+    )> {
         let rt = self.db.begin_read()?;
         let meta = rt.open_table(SM_META)?;
         let st = rt.open_table(SM_STATE)?;
@@ -1224,11 +1259,15 @@ impl RedbRaftStateMachine {
             Some(g) => serde_json::from_slice(g.value())?,
             None => None,
         };
+        let last_membership = match meta.get("last_membership")? {
+            Some(g) => serde_json::from_slice(g.value())?,
+            None => StoredMembership::default(),
+        };
         let app_state = match st.get("app_state")? {
             Some(g) => serde_json::from_slice(g.value())?,
             None => NexusAppliedState::default(),
         };
-        Ok((last_applied, app_state))
+        Ok((last_applied, last_membership, app_state))
     }
 
     /// Rebuild authorized peer pubkeys (AND Iroh EndpointIds when `storage-p2p` is active)

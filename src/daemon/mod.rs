@@ -26,7 +26,7 @@ pub mod client;
 pub mod host_guard;
 
 pub use host_guard::{
-    build_openraft_fenced_lease, ensure_host_guard_tables, OpenRaftHostGuard, OpenRaftHostHold,
+    build_openraft_execution_auth, ensure_host_guard_tables, OpenRaftHostGuard, OpenRaftHostHold,
     OpenRaftHostStopAttestation, SYS_HOST_OWNERSHIP,
 };
 
@@ -1712,12 +1712,124 @@ async fn api_publish_artifact(req: &mut Request, depot: &mut Depot, res: &mut Re
     handle_publish_artifact_body(&st, &raw_body, res).await;
 }
 
+/// Qualification #1: Verify that an authenticated node peer (`caller_key_id`) is the current
+/// authoritative OpenRaft leader, bound strictly against BOTH committed OpenRaft membership AND
+/// the replicated non-revoked `key_registry` (`SYS_KEY_REGISTRY`). Never trusts `current_leader`
+/// metrics alone — rejects missing, stale, non-voter, or inconsistent identity mappings with `403`.
+async fn verify_caller_is_current_raft_leader(
+    st: &Arc<DaemonState>,
+    caller_key_id: &str,
+) -> std::result::Result<u64, ApiAuthError> {
+    let freshness = st
+        .openraft
+        .check_freshness(st.freshness_max_stale_ms)
+        .await
+        .map_err(ApiAuthError::StaleAuthorizationState)?;
+
+    let leader_raft_id = match freshness {
+        QuorumFreshnessStatus::FreshLeader { .. } => st.raft_node_id,
+        QuorumFreshnessStatus::FreshFollower { leader_id, .. } => leader_id,
+    };
+
+    let (_, committed_membership, app_state) = st
+        .openraft
+        .state_machine
+        .read_applied_state_with_membership()
+        .map_err(|e| ApiAuthError::Internal(e.to_string()))?;
+
+    // 1. Leader Raft ID MUST be an active voter in committed OpenRaft membership!
+    let is_committed_voter = committed_membership
+        .voter_ids()
+        .any(|id| id == leader_raft_id);
+    if !is_committed_voter {
+        return Err(ApiAuthError::Forbidden(format!(
+            "Observed Raft leader {} is not a committed voter in membership",
+            leader_raft_id
+        )));
+    }
+    let Some(leader_raft_node) = committed_membership
+        .membership()
+        .get_node(&leader_raft_id)
+    else {
+        return Err(ApiAuthError::Forbidden(format!(
+            "Observed Raft leader {} missing node metadata in committed membership",
+            leader_raft_id
+        )));
+    };
+
+    // 2. Verify `caller_key_id` against BOTH replicated OpenRaft `key_registry` and `SYS_KEY_REGISTRY`!
+    let replicated_entry = app_state.key_registry.get(caller_key_id).ok_or_else(|| {
+        ApiAuthError::Forbidden(format!(
+            "Caller '{}' not present in committed OpenRaft key_registry",
+            caller_key_id
+        ))
+    })?;
+    let store_entry = st
+        .security
+        .get_key(caller_key_id)
+        .await
+        .map_err(|e| ApiAuthError::Internal(e.to_string()))?
+        .ok_or_else(|| {
+            ApiAuthError::Forbidden(format!(
+                "Caller '{}' missing from committed SYS_KEY_REGISTRY",
+                caller_key_id
+            ))
+        })?;
+    if replicated_entry.pubkey_b64 != store_entry.pubkey_b64
+        || replicated_entry.raft_node_id != store_entry.raft_node_id
+        || replicated_entry.status != store_entry.status
+    {
+        return Err(ApiAuthError::Forbidden(format!(
+            "Inconsistent key_registry vs SYS_KEY_REGISTRY mapping for caller '{}'",
+            caller_key_id
+        )));
+    }
+    if replicated_entry.principal_kind != PrincipalKind::Node
+        || !replicated_entry.is_usable()
+        || app_state.revoked_keys.contains_key(caller_key_id)
+    {
+        return Err(ApiAuthError::Forbidden(format!(
+            "Caller '{}' is not an active/usable Node principal",
+            caller_key_id
+        )));
+    }
+
+    // 3. Strictly bind caller's `raft_node_id` to `leader_raft_id` AND verify no cross-node identity clash!
+    let Some(caller_raft_id) = replicated_entry.raft_node_id else {
+        return Err(ApiAuthError::Forbidden(format!(
+            "Node key '{}' lacks committed raft_node_id binding — failing closed",
+            caller_key_id
+        )));
+    };
+    if caller_raft_id != leader_raft_id {
+        return Err(ApiAuthError::Forbidden(format!(
+            "Mutating host RPC requires current OpenRaft leader (raft_id={}, node='{}'); caller '{}' is bound to raft_id={}",
+            leader_raft_id, leader_raft_node.node_id_str, caller_key_id, caller_raft_id
+        )));
+    }
+    // Reject inconsistent mappings where `caller_key_id` equals a *different* member's `node_id_str`!
+    for (other_rid, other_node) in committed_membership.nodes() {
+        if *other_rid != leader_raft_id && other_node.node_id_str == caller_key_id {
+            return Err(ApiAuthError::Forbidden(format!(
+                "Inconsistent identity mapping: caller '{}' matches non-leader member raft_id={}",
+                caller_key_id, other_rid
+            )));
+        }
+    }
+
+    Ok(leader_raft_id)
+}
+
 #[handler]
 async fn mesh_replicate_artifact(req: &mut Request, depot: &mut Depot, res: &mut Response) {
     let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
-    let Some((_, raw_body)) = authenticate_node_peer(req, &st, true, res).await else {
+    let Some((caller_key_id, raw_body)) = authenticate_node_peer(req, &st, true, res).await else {
         return;
     };
+    if let Err(err) = verify_caller_is_current_raft_leader(&st, &caller_key_id).await {
+        render_auth_error(res, err);
+        return;
+    }
     handle_publish_artifact_body(&st, &raw_body, res).await;
 }
 
@@ -1757,9 +1869,13 @@ async fn wait_local_applied_at_least(st: &Arc<DaemonState>, min_index: u64) -> R
 #[handler]
 async fn mesh_workload_hold(req: &mut Request, depot: &mut Depot, res: &mut Response) {
     let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
-    let Some((_, raw_body)) = authenticate_node_peer(req, &st, true, res).await else {
+    let Some((caller_key_id, raw_body)) = authenticate_node_peer(req, &st, true, res).await else {
         return;
     };
+    if let Err(err) = verify_caller_is_current_raft_leader(&st, &caller_key_id).await {
+        render_auth_error(res, err);
+        return;
+    }
     let payload: MeshWorkloadHoldRequest = match serde_json::from_slice(&raw_body) {
         Ok(p) => p,
         Err(e) => {
@@ -1802,9 +1918,13 @@ async fn mesh_workload_hold(req: &mut Request, depot: &mut Depot, res: &mut Resp
 #[handler]
 async fn mesh_workload_launch(req: &mut Request, depot: &mut Depot, res: &mut Response) {
     let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
-    let Some((_, raw_body)) = authenticate_node_peer(req, &st, true, res).await else {
+    let Some((caller_key_id, raw_body)) = authenticate_node_peer(req, &st, true, res).await else {
         return;
     };
+    if let Err(err) = verify_caller_is_current_raft_leader(&st, &caller_key_id).await {
+        render_auth_error(res, err);
+        return;
+    }
     let payload: MeshWorkloadLaunchRequest = match serde_json::from_slice(&raw_body) {
         Ok(p) => p,
         Err(e) => {
@@ -1818,7 +1938,6 @@ async fn mesh_workload_launch(req: &mut Request, depot: &mut Depot, res: &mut Re
         res.render(Json(serde_json::json!({ "error": e.to_string() })));
         return;
     }
-    let m = st.openraft.raft.metrics().borrow().clone();
     let applied = match st.openraft.state_machine.read_applied_state() {
         Ok((_, a)) => a,
         Err(e) => {
@@ -1834,8 +1953,6 @@ async fn mesh_workload_launch(req: &mut Request, depot: &mut Depot, res: &mut Re
             &payload.intent_id,
             payload.expected_fencing_epoch,
             &applied,
-            m.current_term,
-            m.last_applied.map(|l| l.index).unwrap_or(1),
             &st.execution,
             &st.cas,
         )
@@ -1856,6 +1973,7 @@ async fn mesh_workload_launch(req: &mut Request, depot: &mut Depot, res: &mut Re
 #[handler]
 async fn mesh_workload_inspect(req: &mut Request, depot: &mut Depot, res: &mut Response) {
     let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    // Inspect is read-only and intentionally authorized separately for any enrolled non-revoked node.
     if authenticate_node_peer(req, &st, false, res).await.is_none() {
         return;
     }
@@ -1884,9 +2002,13 @@ async fn mesh_workload_inspect(req: &mut Request, depot: &mut Depot, res: &mut R
 #[handler]
 async fn mesh_workload_terminate(req: &mut Request, depot: &mut Depot, res: &mut Response) {
     let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
-    let Some((_, raw_body)) = authenticate_node_peer(req, &st, true, res).await else {
+    let Some((caller_key_id, raw_body)) = authenticate_node_peer(req, &st, true, res).await else {
         return;
     };
+    if let Err(err) = verify_caller_is_current_raft_leader(&st, &caller_key_id).await {
+        render_auth_error(res, err);
+        return;
+    }
     let payload: MeshWorkloadTerminateRequest = match serde_json::from_slice(&raw_body) {
         Ok(p) => p,
         Err(e) => {
@@ -1895,7 +2017,6 @@ async fn mesh_workload_terminate(req: &mut Request, depot: &mut Depot, res: &mut
             return;
         }
     };
-    let m = st.openraft.raft.metrics().borrow().clone();
     let applied = match st.openraft.state_machine.read_applied_state() {
         Ok((_, a)) => a,
         Err(e) => {
@@ -1928,11 +2049,13 @@ async fn mesh_workload_terminate(req: &mut Request, depot: &mut Depot, res: &mut
         })));
         return;
     };
-    let reservation_key = applied
-        .reservations
-        .get(&intent.resource_key)
-        .map(|r| r.reservation_key.clone())
-        .unwrap_or_default();
+    let Some(reservation) = applied.reservations.get(&intent.resource_key) else {
+        res.status_code(StatusCode::NOT_FOUND);
+        res.render(Json(serde_json::json!({
+            "error": format!("Committed reservation '{}' not found on host", intent.resource_key)
+        })));
+        return;
+    };
 
     match st
         .host_guard
@@ -1942,10 +2065,8 @@ async fn mesh_workload_terminate(req: &mut Request, depot: &mut Depot, res: &mut
             &st.current_node_key_id(),
             &st.current_privkey(),
             intent,
+            reservation,
             spec,
-            &reservation_key,
-            m.current_term,
-            m.last_applied.map(|l| l.index).unwrap_or(1),
         )
         .await
     {
@@ -2105,7 +2226,7 @@ pub async fn reconcile_dispatch_intents_once(st: &Arc<DaemonState>) -> Result<us
                     .as_str()
                     .map(|s| s.to_string())
                     .unwrap_or_else(|| {
-                        format!("raft-lease-{}-e{}", intent.workload_id, intent.fencing_epoch)
+                        format!("raft-auth-{}-e{}", intent.workload_id, intent.fencing_epoch)
                     });
                 let committed = st
                     .openraft
@@ -2229,7 +2350,7 @@ async fn deploy_cell_orchestrated(
                         .get(&dep_key)
                         .map(|d| d.lease_id.clone())
                         .unwrap_or_else(|| {
-                            format!("raft-lease-{}-e{}", intent.workload_id, fencing_epoch)
+                            format!("raft-auth-{}-e{}", intent.workload_id, fencing_epoch)
                         });
                     let artifact_cid = cur
                         .intent_specs
@@ -2352,6 +2473,7 @@ async fn deploy_cell_orchestrated(
         args: req.args,
         env: req.env,
         lease_ttl_ms: req.lease_ttl_ms,
+        created_at_ms: now_ms(),
     };
     let raft_res = st
         .openraft
@@ -2421,7 +2543,7 @@ async fn deploy_cell_orchestrated(
         _ => None,
     };
 
-    let lease_id = format!("raft-lease-{}-e{}", workload_id, fencing_epoch);
+    let lease_id = format!("raft-auth-{}-e{}", workload_id, fencing_epoch);
     Ok(serde_json::json!({
         "ok": true,
         "deduplicated": deduplicated,
@@ -2657,8 +2779,9 @@ async fn api_terminate_cell(req: &mut Request, depot: &mut Depot, res: &mut Resp
 
     let stop_digest = stop_attestation.digest();
 
-    // Commit ConfirmRelease (`Committed -> Released`) + RemoveDeployment in OpenRaft!
-    let rel_res = st
+    // P1 #3: Explicitly verify the state-machine `NexusRaftResponse` from `ConfirmRelease`
+    // BEFORE removing the deployment record or reporting `capacity_reclaimed: true`!
+    let rel_wr = match st
         .openraft
         .raft
         .client_write(NexusRaftCommand::ConfirmRelease {
@@ -2667,22 +2790,97 @@ async fn api_terminate_cell(req: &mut Request, depot: &mut Depot, res: &mut Resp
             expected_fencing_epoch: dep.fencing_epoch,
             stop_attestation_digest: stop_digest.clone(),
         })
-        .await;
-    if let Err(e) = rel_res {
-        res.status_code(StatusCode::SERVICE_UNAVAILABLE);
-        res.render(Json(serde_json::json!({
-            "error": format!("OpenRaft ConfirmRelease failed: {}", e)
-        })));
-        return;
+        .await
+    {
+        Ok(wr) => wr,
+        Err(e) => {
+            res.status_code(StatusCode::SERVICE_UNAVAILABLE);
+            res.render(Json(serde_json::json!({
+                "ok": false,
+                "capacity_reclaimed": false,
+                "error": format!("OpenRaft ConfirmRelease failed: {}", e)
+            })));
+            return;
+        }
+    };
+    match rel_wr.data {
+        NexusRaftResponse::Released { released: true, .. } => {}
+        NexusRaftResponse::Released {
+            released: false, ..
+        } => {
+            res.status_code(StatusCode::CONFLICT);
+            res.render(Json(serde_json::json!({
+                "ok": false,
+                "capacity_reclaimed": false,
+                "error": format!(
+                    "OpenRaft ConfirmRelease reported released=false for '{}' (epoch={}); deployment record preserved",
+                    dep.workload_id, dep.fencing_epoch
+                )
+            })));
+            return;
+        }
+        NexusRaftResponse::Rejected { reason } => {
+            res.status_code(StatusCode::CONFLICT);
+            res.render(Json(serde_json::json!({
+                "ok": false,
+                "capacity_reclaimed": false,
+                "error": format!("OpenRaft ConfirmRelease rejected: {}", reason)
+            })));
+            return;
+        }
+        other => {
+            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+            res.render(Json(serde_json::json!({
+                "ok": false,
+                "capacity_reclaimed": false,
+                "error": format!("Unexpected OpenRaft ConfirmRelease response: {:?}", other)
+            })));
+            return;
+        }
     }
-    let _ = st
+
+    // Explicitly verify `RemoveDeployment` result as well!
+    let rm_wr = match st
         .openraft
         .raft
         .client_write(NexusRaftCommand::RemoveDeployment {
             cell_id: cell_id.clone(),
             replica_id: replica_id.clone(),
         })
-        .await;
+        .await
+    {
+        Ok(wr) => wr,
+        Err(e) => {
+            res.status_code(StatusCode::SERVICE_UNAVAILABLE);
+            res.render(Json(serde_json::json!({
+                "ok": false,
+                "error": format!("OpenRaft RemoveDeployment failed: {}", e)
+            })));
+            return;
+        }
+    };
+    match rm_wr.data {
+        NexusRaftResponse::DeploymentRemoved { removed: true, .. } => {}
+        NexusRaftResponse::DeploymentRemoved { removed: false, .. } => {
+            res.status_code(StatusCode::CONFLICT);
+            res.render(Json(serde_json::json!({
+                "ok": false,
+                "error": format!(
+                    "Deployment ({}, {}) was already removed concurrently",
+                    cell_id, replica_id
+                )
+            })));
+            return;
+        }
+        other => {
+            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+            res.render(Json(serde_json::json!({
+                "ok": false,
+                "error": format!("Unexpected OpenRaft RemoveDeployment response: {:?}", other)
+            })));
+            return;
+        }
+    }
 
     res.render(Json(serde_json::json!({
         "ok": true,

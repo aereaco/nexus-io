@@ -1026,8 +1026,9 @@ async fn dispatch_workload_request_authenticated(
                     }
                 },
             };
-            // 3. Launch via backend-neutral ExecutionManager (idempotent by lease_digest).
-            match exec_mgr.launch(&spec, &lease, &artifact_bytes).await {
+            // 3. Launch via backend-neutral ExecutionManager using legacy-isolated FencedLease adapter.
+            let legacy_auth = crate::execution::ExecutionAuthorization::from_legacy_fenced_lease(&lease);
+            match exec_mgr.launch(&spec, &legacy_auth, &artifact_bytes).await {
                 Ok(report) => WireResponse::WorkloadOk { report },
                 Err(e) => WireResponse::Err {
                     message: e.to_string(),

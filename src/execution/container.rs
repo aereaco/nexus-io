@@ -29,11 +29,10 @@ use crate::artifact::{
     OCI_IMAGE_MANIFEST_MEDIA_TYPE,
 };
 use crate::execution::{
-    BackendKind, CellExecutionSpec, EnforcementLevel, EnforcementProfile, ExecutionBackend,
-    ExecutionBackendDescriptor, ExecutionInstanceReport, ExecutionStatus, LifecycleOp,
-    EXECUTION_CONTRACT_VERSION,
+    BackendKind, CellExecutionSpec, EnforcementLevel, EnforcementProfile, ExecutionAuthorization,
+    ExecutionBackend, ExecutionBackendDescriptor, ExecutionInstanceReport, ExecutionStatus,
+    LifecycleOp, EXECUTION_CONTRACT_VERSION,
 };
-use crate::mesh::consensus::FencedLease;
 
 pub const CONTAINER_SUPPORTED_MEDIA_TYPES: &[&str] = &[
     OCI_IMAGE_MANIFEST_MEDIA_TYPE,
@@ -192,7 +191,7 @@ fn first_line(s: &str) -> String {
 /// reflecting CPU, memory, environment, entrypoint/args, and Linux namespace isolation.
 pub fn build_oci_runtime_spec(
     spec: &CellExecutionSpec,
-    lease: &FencedLease,
+    auth: &ExecutionAuthorization,
 ) -> serde_json::Value {
     let mut args = Vec::new();
     if let Some(ep) = &spec.entrypoint {
@@ -212,8 +211,8 @@ pub fn build_oci_runtime_spec(
         .collect();
     env.push(format!("NEXUS_CELL_ID={}", spec.cell_id));
     env.push(format!("NEXUS_REPLICA_ID={}", spec.replica_id));
-    env.push(format!("NEXUS_LEASE_ID={}", lease.lease_id));
-    env.push(format!("NEXUS_FENCING_EPOCH={}", lease.fencing_epoch));
+    env.push(format!("NEXUS_LEASE_ID={}", auth.authorization_id));
+    env.push(format!("NEXUS_FENCING_EPOCH={}", auth.fencing_epoch));
 
     let cpu_period: u64 = 100_000;
     let cpu_quota: u64 = (spec.cpu_cores.max(1) as u64) * cpu_period;
@@ -270,9 +269,9 @@ pub fn build_oci_runtime_spec(
         "annotations": {
             "io.nexus.cell_id": spec.cell_id,
             "io.nexus.replica_id": spec.replica_id,
-            "io.nexus.lease_id": lease.lease_id,
-            "io.nexus.lease_digest": lease.canonical_digest(),
-            "io.nexus.fencing_epoch": lease.fencing_epoch.to_string(),
+            "io.nexus.lease_id": auth.authorization_id,
+            "io.nexus.lease_digest": auth.canonical_digest(),
+            "io.nexus.fencing_epoch": auth.fencing_epoch.to_string(),
             "io.nexus.artifact_cid": spec.artifact_cid
         },
         "linux": linux
@@ -391,7 +390,7 @@ impl ContainerExecutionBackend {
     async fn stage_bundle(
         &self,
         spec: &CellExecutionSpec,
-        lease: &FencedLease,
+        auth: &ExecutionAuthorization,
         artifact_bytes: &[u8],
         bundle_dir: &Path,
     ) -> Result<(Option<ArtifactDigest>, Option<String>)> {
@@ -401,7 +400,7 @@ impl ContainerExecutionBackend {
         tokio::fs::create_dir_all(&layers_dir).await?;
 
         // Write OCI Runtime Specification v1.0.2 config.json.
-        let oci_spec = build_oci_runtime_spec(spec, lease);
+        let oci_spec = build_oci_runtime_spec(spec, auth);
         tokio::fs::write(
             bundle_dir.join("config.json"),
             serde_json::to_vec_pretty(&oci_spec)?,
@@ -615,7 +614,7 @@ impl ExecutionBackend for ContainerExecutionBackend {
     fn launch<'a>(
         &'a self,
         spec: &'a CellExecutionSpec,
-        lease: &'a FencedLease,
+        auth: &'a ExecutionAuthorization,
         artifact_bytes: &'a [u8],
     ) -> Pin<Box<dyn Future<Output = Result<ExecutionInstanceReport>> + Send + 'a>> {
         Box::pin(async move {
@@ -625,7 +624,7 @@ impl ExecutionBackend for ContainerExecutionBackend {
                     spec.backend
                 );
             }
-            let lease_digest = lease.canonical_digest();
+            let lease_digest = auth.canonical_digest();
             let key = (spec.cell_id.clone(), spec.replica_id.clone());
 
             // Idempotency invariant: same (cell_id, replica_id, lease_digest) returns existing report.
@@ -637,7 +636,7 @@ impl ExecutionBackend for ContainerExecutionBackend {
                     }
                     if existing.report.status == ExecutionStatus::Running {
                         anyhow::bail!(
-                            "Container instance for ({}, {}) is still running under lease '{}'; terminate before re-launching",
+                            "Container instance for ({}, {}) is still running under authorization '{}'; terminate before re-launching",
                             spec.cell_id,
                             spec.replica_id,
                             existing.report.lease_id
@@ -654,7 +653,7 @@ impl ExecutionBackend for ContainerExecutionBackend {
             );
             let bundle_dir = self.work_root.join(&container_name);
             let (pinned_artifact, engine_image_ref) = self
-                .stage_bundle(spec, lease, artifact_bytes, &bundle_dir)
+                .stage_bundle(spec, auth, artifact_bytes, &bundle_dir)
                 .await?;
 
             let mut child_pid = None;
@@ -787,9 +786,9 @@ impl ExecutionBackend for ContainerExecutionBackend {
                 resource_key: spec.resource_key.clone(),
                 backend: BackendKind::Container,
                 status: ExecutionStatus::Running,
-                lease_id: lease.lease_id.clone(),
+                lease_id: auth.authorization_id.clone(),
                 lease_digest,
-                fencing_epoch: lease.fencing_epoch,
+                fencing_epoch: auth.fencing_epoch,
                 started_at_ms: now_ms(),
                 stopped_at_ms: None,
                 exit_code,

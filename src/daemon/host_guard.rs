@@ -1,28 +1,30 @@
 //! Workstream C — OpenRaft-Authoritative Host Guard, Fencing, Capacity Holds, Stop Attestations,
-//! and Freshness-Gated Framed Host Listener (ZERO `VoterNode` / `CoordinationGroup` Dependency).
+//! and Freshness-Gated Framed Host Listener (ZERO `VoterNode` / `CoordinationGroup` / `FencedLease`).
 //!
 //! Durability & Ownership Contract (all stored in `<data_dir>/state.db` with explicit tables):
 //! - `sys_host_fences`: `resource_key -> highest_accepted_fencing_epoch` (strictly monotonic).
 //! - `sys_host_holds`: `workload_id -> OpenRaftHostHold` (persisted active capacity holds).
-//! - `sys_host_op_dedup`: `op_id -> JSON` (idempotent replay cache for host RPCs).
-//! - `sys_host_ownership`: `"{cell_id}:{replica_id}" -> HostOwnershipRecord` (B4 4-state ownership).
+//! - `sys_host_op_dedup`: `op_id -> JSON` (idempotent replay cache for host holds & stop attestations).
+//! - `sys_host_ownership`: `"{cell_id}:{replica_id}" -> HostOwnershipRecord` (persisted ONLY after
+//!   a concrete backend launch succeeds and post-launch fence verification passes atomically!).
 
 use anyhow::{anyhow, Result};
 use nexus_db::auth::{ed25519_sign, ed25519_verify};
 use redb::{Database as RedbDatabase, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 
 use crate::daemon::HostOwnershipRecord;
 use crate::execution::{
-    BackendKind, CellExecutionSpec, ExecutionInstanceReport, ExecutionManager, ExecutionStatus,
+    BackendKind, CellExecutionSpec, ExecutionAuthorization, ExecutionInstanceReport,
+    ExecutionManager, ExecutionStatus,
 };
-use crate::mesh::consensus::{ConsensusMode, FencedLease, LeaseResourceSpec, QuorumCertificate};
 use crate::mesh::openraft_proto::{
-    DispatchIntentState, DurableDispatchIntent, DurableIntentSpec, NexusAppliedState,
+    DispatchIntentState, DurableDispatchIntent, DurableIntentSpec, DurableReservationEntry,
+    NexusAppliedState,
 };
 use crate::mesh::resources::{NodeCapacityCeiling, NodeReservation};
 use crate::mesh::transport::{
@@ -89,6 +91,7 @@ pub struct OpenRaftHostStopAttestation {
 }
 
 impl OpenRaftHostStopAttestation {
+    #[allow(clippy::too_many_arguments)]
     pub fn canonical_payload(
         group_id: &str,
         node_id: &str,
@@ -199,75 +202,70 @@ impl OpenRaftHostStopAttestation {
     }
 }
 
-/// Deterministic `FencedLease` metadata bridge derived strictly from committed OpenRaft state
-/// (ZERO `VoterNode` / `CoordinationGroup`). Identical `(workload_id, fencing_epoch)` always
-/// yields identical `lease_id` and `canonical_digest()`, preserving backend launch idempotency
-/// across leader failover and retries!
-pub fn build_openraft_fenced_lease(
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedTerminationOutcome {
+    report: ExecutionInstanceReport,
+    attestation: OpenRaftHostStopAttestation,
+}
+
+/// Build an OpenRaft-derived `ExecutionAuthorization` strictly from the host's own locally applied
+/// committed reservation, dispatch intent, and durable spec (NEVER trusting caller-supplied term,
+/// log index, or synthetic legacy `QuorumCertificate`).
+pub fn build_openraft_execution_auth(
     group_id: &str,
     intent: &DurableDispatchIntent,
+    reservation: &DurableReservationEntry,
     spec: &DurableIntentSpec,
-    reservation_key: &str,
-    raft_term: u64,
-    raft_commit_index: u64,
-) -> Result<FencedLease> {
-    let backend = parse_backend_tag(&spec.backend_tag)?;
-    let mut backend_slots = BTreeMap::new();
-    backend_slots.insert(backend, 1);
-    let lease_id = format!("raft-lease-{}-e{}", intent.workload_id, intent.fencing_epoch);
-    let proposal_digest = blake3::hash(
-        format!(
-            "openraft:{}:{}:{}:{}:{}",
-            group_id,
+) -> Result<ExecutionAuthorization> {
+    if reservation.workload_id != intent.workload_id
+        || reservation.target_node_id != intent.target_node_id
+        || reservation.resource_key != intent.resource_key
+        || reservation.fencing_epoch != intent.fencing_epoch
+    {
+        anyhow::bail!(
+            "Committed reservation/intent mismatch for '{}' (res=({}, {}, e{}), intent=({}, {}, e{}))",
             intent.resource_key,
+            reservation.workload_id,
+            reservation.target_node_id,
+            reservation.fencing_epoch,
             intent.workload_id,
             intent.target_node_id,
             intent.fencing_epoch
-        )
-        .as_bytes(),
-    )
-    .to_hex()
-    .to_string();
-    let ttl = if spec.lease_ttl_ms == 0 {
-        120_000
-    } else {
-        spec.lease_ttl_ms
-    };
-    let issued_at = 1_000_000_000_000u64.saturating_add(intent.fencing_epoch);
-    Ok(FencedLease {
-        lease_id,
-        group_id: group_id.to_string(),
-        resource_key: intent.resource_key.clone(),
-        holder_node_id: intent.target_node_id.clone(),
-        workload_id: intent.workload_id.clone(),
-        fencing_epoch: intent.fencing_epoch,
-        issued_at_ms: issued_at,
-        expires_at_ms: issued_at.saturating_add(ttl),
-        requested_resources: Some(LeaseResourceSpec {
-            reservation_key: reservation_key.to_string(),
-            cpu_cores: spec.cpu_cores,
-            ram_mb: spec.ram_mb,
-            gpu_vram_mb: 0,
-            wasm_slots: if backend == BackendKind::Wasm { 1 } else { 0 },
-            backend_slots,
-        }),
-        qc: QuorumCertificate {
-            group_id: group_id.to_string(),
-            epoch: 1,
-            term: raft_term.max(1),
-            slot: raft_commit_index.max(1),
-            proposal_hash: proposal_digest,
-            mode: ConsensusMode::CftFastPath,
-            votes: Vec::new(),
-        },
-    })
+        );
+    }
+    if spec.workload_id != intent.workload_id
+        || spec.target_node_id != intent.target_node_id
+        || spec.resource_key != intent.resource_key
+    {
+        anyhow::bail!(
+            "DurableIntentSpec mismatch for intent '{}' (spec=({}, {}, {}), intent=({}, {}, {}))",
+            intent.intent_id,
+            spec.workload_id,
+            spec.target_node_id,
+            spec.resource_key,
+            intent.workload_id,
+            intent.target_node_id,
+            intent.resource_key
+        );
+    }
+    Ok(ExecutionAuthorization::from_committed_reservation(
+        group_id,
+        &intent.resource_key,
+        &intent.workload_id,
+        &intent.target_node_id,
+        intent.fencing_epoch,
+        &reservation.reservation_key,
+        reservation.committed_at_index,
+        reservation.created_at_ms,
+        spec.lease_ttl_ms,
+    ))
 }
 
 pub fn parse_backend_tag(raw: &str) -> Result<BackendKind> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "wasm" => Ok(BackendKind::Wasm),
         "container" | "oci" => Ok(BackendKind::Container),
-        "vm" | "qemu" | "kvm" => Ok(BackendKind::Vm),
+        "vm" | "kvm" | "qemu" => Ok(BackendKind::Vm),
         other => anyhow::bail!(
             "Unsupported backend '{}'; expected 'wasm', 'container', or 'vm'",
             other
@@ -276,11 +274,13 @@ pub fn parse_backend_tag(raw: &str) -> Result<BackendKind> {
 }
 
 /// OpenRaft-authoritative host guard enforcing monotonic fencing epochs, local capacity ceilings,
-/// durable ownership persistence, and backend-confirmed stop attestations directly in `state.db`.
+/// per-resource serialization + atomic post-launch TOCTOU epoch verification, persisted launch
+/// ownership, and backend-confirmed stop attestations directly in `state.db`.
 pub struct OpenRaftHostGuard {
     pub node_id: String,
     db: Arc<RedbDatabase>,
     pub ceiling: NodeCapacityCeiling,
+    resource_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl OpenRaftHostGuard {
@@ -294,7 +294,18 @@ impl OpenRaftHostGuard {
             node_id: node_id.into(),
             db,
             ceiling,
+            resource_locks: std::sync::Mutex::new(HashMap::new()),
         })
+    }
+
+    fn resource_lock(&self, resource_key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self
+            .resource_locks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        map.entry(resource_key.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 
     /// Current sum of all active host-local capacity holds persisted in `sys_host_holds`.
@@ -372,6 +383,10 @@ impl OpenRaftHostGuard {
                 res.fencing_epoch
             );
         }
+
+        let res_lock = self.resource_lock(&intent.resource_key);
+        let _res_guard = res_lock.lock().await;
+
         let backend = parse_backend_tag(&res.backend_tag)?;
         let mut backend_slots = BTreeMap::new();
         backend_slots.insert(backend, 1);
@@ -504,8 +519,14 @@ impl OpenRaftHostGuard {
         .map_err(|e| anyhow!("spawn_blocking join error: {}", e))?
     }
 
-    /// Verify monotonic fence + active hold + OpenRaft intent state, launch workload idempotently
-    /// via `ExecutionManager`, and atomically persist `HostOwnershipRecord` in `state.db`.
+    /// Validate committed `ExecutionAuthorization`, serialize per-resource access, verify fence &
+    /// active hold, invoke `ExecutionManager::launch`, and atomically re-verify the monotonic fence
+    /// & hold inside the post-launch `redb::WriteTransaction` BEFORE publishing ownership.
+    ///
+    /// **TOCTOU closure:** If a higher fencing epoch supersedes this launch while the backend is
+    /// activating asynchronously, ownership is NEVER published and the just-launched instance is
+    /// terminated immediately. If termination fails, an explicit `UNRESOLVED_SAFETY_CONDITION`
+    /// error is returned rather than reporting clean reclamation.
     #[allow(clippy::too_many_arguments)]
     pub async fn verify_and_launch(
         &self,
@@ -513,8 +534,6 @@ impl OpenRaftHostGuard {
         intent_id: &str,
         expected_fencing_epoch: u64,
         applied: &NexusAppliedState,
-        raft_term: u64,
-        raft_commit_index: u64,
         execution: &ExecutionManager,
         cas: &CasStore,
     ) -> Result<(ExecutionInstanceReport, String)> {
@@ -560,7 +579,15 @@ impl OpenRaftHostGuard {
             .ok_or_else(|| anyhow!("Committed reservation missing for '{}'", intent.resource_key))?
             .clone();
 
-        // Check fence + hold in `state.db` BEFORE invoking backend!
+        // Construct & validate OpenRaft-derived `ExecutionAuthorization` strictly from the host's
+        // committed reservation command (never trusting caller-supplied term/index!).
+        let auth = build_openraft_execution_auth(group_id, &intent, &res, &spec)?;
+        auth.validate_for_host(group_id, &self.node_id, now_ms())?;
+
+        let res_lock = self.resource_lock(&intent.resource_key);
+        let _res_guard = res_lock.lock().await;
+
+        // Pre-launch check of fence + active hold in `state.db`!
         let db = self.db.clone();
         let wl_id = intent.workload_id.clone();
         let res_key = intent.resource_key.clone();
@@ -618,14 +645,6 @@ impl OpenRaftHostGuard {
         };
 
         let backend = parse_backend_tag(&spec.backend_tag)?;
-        let lease = build_openraft_fenced_lease(
-            group_id,
-            &intent,
-            &spec,
-            &res.reservation_key,
-            raft_term,
-            raft_commit_index,
-        )?;
         let exec_spec = CellExecutionSpec {
             cell_id: spec.cell_id.clone(),
             replica_id: spec.replica_id.clone(),
@@ -647,9 +666,11 @@ impl OpenRaftHostGuard {
             env: spec.env.clone(),
         };
 
-        let report = execution.launch(&exec_spec, &lease, &artifact_bytes).await?;
+        let report = execution.launch(&exec_spec, &auth, &artifact_bytes).await?;
 
-        // Atomically mark hold launched & persist `HostOwnershipRecord` in `state.db`!
+        // Post-launch ATOMIC fence & hold verification + ownership publication!
+        // If a higher epoch arrived between pre-check and backend activation, abort WITHOUT
+        // publishing ownership and immediately terminate the just-launched instance!
         let db = self.db.clone();
         let ownership = HostOwnershipRecord {
             cell_id: spec.cell_id.clone(),
@@ -658,43 +679,111 @@ impl OpenRaftHostGuard {
             backend,
             resource_key: spec.resource_key.clone(),
             fencing_epoch: epoch,
-            lease_id: lease.lease_id.clone(),
+            lease_id: auth.authorization_id.clone(),
             artifact_cid: spec.artifact_cid.clone(),
             confirmed_terminated: false,
             stop_attestation_digest: None,
             updated_at_ms: now_ms(),
         };
         let wl_id2 = intent.workload_id.clone();
-        tokio::task::spawn_blocking(move || -> Result<()> {
-            let wt = db.begin_write()?;
-            {
-                let mut holds = wt.open_table(SYS_HOST_HOLDS)?;
-                let existing_hold = holds
-                    .get(wl_id2.as_str())?
-                    .map(|v| serde_json::from_slice::<OpenRaftHostHold>(v.value()))
-                    .transpose()?;
-                if let Some(mut h) = existing_hold {
-                    h.launched = true;
-                    let b = serde_json::to_vec(&h)?;
-                    holds.insert(wl_id2.as_str(), b.as_slice())?;
+        let res_key2 = intent.resource_key.clone();
+        let commit_res: std::result::Result<(), String> =
+            tokio::task::spawn_blocking(move || -> Result<std::result::Result<(), String>> {
+                let wt = db.begin_write()?;
+                let superseded_reason = {
+                    let fences = wt.open_table(SYS_HOST_FENCES)?;
+                    let current_fence = fences
+                        .get(res_key2.as_str())?
+                        .map(|g| g.value())
+                        .unwrap_or(0);
+                    if current_fence != epoch {
+                        Some(format!(
+                            "host fence {} superseded launch epoch {}",
+                            current_fence, epoch
+                        ))
+                    } else {
+                        let mut holds = wt.open_table(SYS_HOST_HOLDS)?;
+                        let existing_hold = holds
+                            .get(wl_id2.as_str())?
+                            .map(|v| serde_json::from_slice::<OpenRaftHostHold>(v.value()))
+                            .transpose()?;
+                        match existing_hold {
+                            Some(mut h) if h.fencing_epoch == epoch => {
+                                h.launched = true;
+                                let b = serde_json::to_vec(&h)?;
+                                holds.insert(wl_id2.as_str(), b.as_slice())?;
+                                let mut own_tbl = wt.open_table(SYS_HOST_OWNERSHIP)?;
+                                let ok = format!("{}:{}", ownership.cell_id, ownership.replica_id);
+                                let ob = serde_json::to_vec(&ownership)?;
+                                own_tbl.insert(ok.as_str(), ob.as_slice())?;
+                                None
+                            }
+                            Some(h) => Some(format!(
+                                "host hold epoch {} superseded launch epoch {}",
+                                h.fencing_epoch, epoch
+                            )),
+                            None => Some(format!(
+                                "host hold for '{}' removed before launch commit",
+                                wl_id2
+                            )),
+                        }
+                    }
+                };
+                if let Some(reason) = superseded_reason {
+                    drop(wt); // Abort transaction — ownership is NOT published!
+                    Ok(Err(reason))
+                } else {
+                    wt.commit()?;
+                    Ok(Ok(()))
                 }
-                let mut own_tbl = wt.open_table(SYS_HOST_OWNERSHIP)?;
-                let ok = format!("{}:{}", ownership.cell_id, ownership.replica_id);
-                let ob = serde_json::to_vec(&ownership)?;
-                own_tbl.insert(ok.as_str(), ob.as_slice())?;
-            }
-            wt.commit()?;
-            Ok(())
-        })
-        .await
-        .map_err(|e| anyhow!("spawn_blocking join error: {}", e))??;
+            })
+            .await
+            .map_err(|e| anyhow!("spawn_blocking join error: {}", e))??;
 
-        Ok((report, lease.lease_id))
+        if let Err(superseded_reason) = commit_res {
+            let auth_digest = auth.canonical_digest();
+            let term_res = match execution.get(backend) {
+                Some(b_impl) => match b_impl
+                    .terminate(
+                        &spec.cell_id,
+                        &spec.replica_id,
+                        &auth.authorization_id,
+                        &auth_digest,
+                        epoch,
+                    )
+                    .await
+                {
+                    Ok(_) => b_impl.confirm_stopped(
+                        &intent.resource_key,
+                        &intent.workload_id,
+                        &auth.authorization_id,
+                        &auth_digest,
+                        epoch,
+                    ),
+                    Err(e) => Err(e),
+                },
+                None => Err(anyhow!("Backend {:?} missing during superseded cleanup", backend)),
+            };
+            match term_res {
+                Ok(()) => anyhow::bail!(
+                    "Superseded during launch ({}); just-launched instance terminated cleanly without publishing ownership",
+                    superseded_reason
+                ),
+                Err(term_err) => anyhow::bail!(
+                    "UNRESOLVED_SAFETY_CONDITION: superseded launch ({}) could NOT be confirmed terminated ({}); ownership NOT published and capacity NOT reclaimed",
+                    superseded_reason,
+                    term_err
+                ),
+            }
+        }
+
+        Ok((report, auth.authorization_id))
     }
 
-    /// Terminate the workload on this host, verify stop with the backend, sign an
-    /// `OpenRaftHostStopAttestation`, and ONLY AFTER stop confirmation reclaim the capacity hold
-    /// and persist `confirmed_terminated: true` in `sys_host_ownership`!
+    /// Terminate the workload on this host, verify stop with the backend (or for in-process Wasm
+    /// absent after restart, strictly verify a matching persisted `HostOwnershipRecord` first!),
+    /// sign an `OpenRaftHostStopAttestation`, and ONLY AFTER stop confirmation reclaim the capacity
+    /// hold, persist `confirmed_terminated: true`, and cache the attestation for idempotent retries.
     #[allow(clippy::too_many_arguments)]
     pub async fn terminate_and_attest(
         &self,
@@ -703,10 +792,8 @@ impl OpenRaftHostGuard {
         node_key_id: &str,
         node_sk_b64: &str,
         intent: &DurableDispatchIntent,
+        reservation: &DurableReservationEntry,
         spec: &DurableIntentSpec,
-        reservation_key: &str,
-        raft_term: u64,
-        raft_commit_index: u64,
     ) -> Result<(ExecutionInstanceReport, OpenRaftHostStopAttestation)> {
         if intent.target_node_id != self.node_id {
             anyhow::bail!(
@@ -716,15 +803,8 @@ impl OpenRaftHostGuard {
             );
         }
         let backend = parse_backend_tag(&spec.backend_tag)?;
-        let lease = build_openraft_fenced_lease(
-            group_id,
-            intent,
-            spec,
-            reservation_key,
-            raft_term,
-            raft_commit_index,
-        )?;
-        let lease_digest = lease.canonical_digest();
+        let auth = build_openraft_execution_auth(group_id, intent, reservation, spec)?;
+        let auth_digest = auth.canonical_digest();
         let backend_impl = execution.get(backend).ok_or_else(|| {
             anyhow!(
                 "Execution backend {:?} is not mounted on host '{}'",
@@ -733,28 +813,108 @@ impl OpenRaftHostGuard {
             )
         })?;
 
+        let res_lock = self.resource_lock(&intent.resource_key);
+        let _res_guard = res_lock.lock().await;
+
+        let term_dedup_key = format!("term-attest:{}:e{}", intent.workload_id, intent.fencing_epoch);
+        let own_key = format!("{}:{}", spec.cell_id, spec.replica_id);
+
+        // 1. Check durable termination idempotency cache + persisted ownership record in `state.db`.
+        let db_read = self.db.clone();
+        let dedup_k = term_dedup_key.clone();
+        let own_k = own_key.clone();
+        let (cached_term, persisted_own): (
+            Option<CachedTerminationOutcome>,
+            Option<HostOwnershipRecord>,
+        ) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let rt = db_read.begin_read()?;
+            let dedup_tbl = rt.open_table(SYS_HOST_OP_DEDUP)?;
+            let cached = dedup_tbl
+                .get(dedup_k.as_str())?
+                .map(|v| serde_json::from_slice::<CachedTerminationOutcome>(v.value()))
+                .transpose()?;
+            let own_tbl = rt.open_table(SYS_HOST_OWNERSHIP)?;
+            let own = own_tbl
+                .get(own_k.as_str())?
+                .map(|v| serde_json::from_slice::<HostOwnershipRecord>(v.value()))
+                .transpose()?;
+            Ok((cached, own))
+        })
+        .await
+        .map_err(|e| anyhow!("spawn_blocking join error: {}", e))??;
+
+        // Idempotent replay for concurrent/retried termination of the EXACT same epoch!
+        if let (Some(cached), Some(own)) = (&cached_term, &persisted_own) {
+            if own.confirmed_terminated
+                && own.workload_id == intent.workload_id
+                && own.resource_key == intent.resource_key
+                && own.fencing_epoch == intent.fencing_epoch
+                && own.lease_id == auth.authorization_id
+                && own.backend == backend
+            {
+                return Ok((cached.report.clone(), cached.attestation.clone()));
+            }
+        }
+
+        // 2. Inspect live runtime instance on this host.
         let inspected = backend_impl.inspect(&spec.cell_id, &spec.replica_id).await?;
         let report = if inspected.is_some() {
             let r = backend_impl
                 .terminate(
                     &spec.cell_id,
                     &spec.replica_id,
-                    &lease.lease_id,
-                    &lease_digest,
+                    &auth.authorization_id,
+                    &auth_digest,
                     intent.fencing_epoch,
                 )
                 .await?;
             backend_impl.confirm_stopped(
                 &intent.resource_key,
                 &intent.workload_id,
-                &lease.lease_id,
-                &lease_digest,
+                &auth.authorization_id,
+                &auth_digest,
                 intent.fencing_epoch,
             )?;
             r
         } else if backend == BackendKind::Wasm {
-            // In-process Wasmtime cannot outlive a daemon OS process restart: verify persisted
-            // host ownership or hold matches, then attest verified absence in this fresh process!
+            // P1 #2: NEVER sign a post-restart Wasm stop attestation merely because inspect() == None!
+            // MUST prove via persisted `sys_host_ownership` (written ONLY after a concrete launch
+            // succeeded!) that THIS host previously launched this exact workload/cell/replica/
+            // resource_key/fencing_epoch/authorization!
+            let Some(own) = persisted_own else {
+                anyhow::bail!(
+                    "Refusing to sign post-restart Wasm stop attestation: no persisted launch ownership record exists for ({}, {}, workload='{}', epoch={})",
+                    spec.cell_id,
+                    spec.replica_id,
+                    intent.workload_id,
+                    intent.fencing_epoch
+                );
+            };
+            let ownership_matches = own.workload_id == intent.workload_id
+                && own.cell_id == spec.cell_id
+                && own.replica_id == spec.replica_id
+                && own.resource_key == intent.resource_key
+                && own.fencing_epoch == intent.fencing_epoch
+                && own.lease_id == auth.authorization_id
+                && own.backend == BackendKind::Wasm;
+            if !ownership_matches {
+                anyhow::bail!(
+                    "Refusing to sign post-restart Wasm stop attestation: persisted ownership ({}, {}, wl='{}', res='{}', epoch={}, auth='{}', backend={:?}) does not match termination target ({}, {}, wl='{}', res='{}', epoch={}, auth='{}')",
+                    own.cell_id,
+                    own.replica_id,
+                    own.workload_id,
+                    own.resource_key,
+                    own.fencing_epoch,
+                    own.lease_id,
+                    own.backend,
+                    spec.cell_id,
+                    spec.replica_id,
+                    intent.workload_id,
+                    intent.resource_key,
+                    intent.fencing_epoch,
+                    auth.authorization_id
+                );
+            }
             ExecutionInstanceReport {
                 cell_id: spec.cell_id.clone(),
                 replica_id: spec.replica_id.clone(),
@@ -766,15 +926,15 @@ impl OpenRaftHostGuard {
                 resource_key: intent.resource_key.clone(),
                 backend,
                 status: ExecutionStatus::Stopped,
-                lease_id: lease.lease_id.clone(),
-                lease_digest: lease_digest.clone(),
+                lease_id: auth.authorization_id.clone(),
+                lease_digest: auth_digest.clone(),
                 fencing_epoch: intent.fencing_epoch,
-                started_at_ms: 0,
+                started_at_ms: own.updated_at_ms,
                 stopped_at_ms: Some(now_ms()),
                 exit_code: None,
                 memory_used_bytes: 0,
                 message: Some(
-                    "Verified in-process Wasmtime instance absent after host restart".into(),
+                    "Verified persisted launch ownership and absence of in-process Wasmtime instance after host restart".into(),
                 ),
             }
         } else {
@@ -783,16 +943,16 @@ impl OpenRaftHostGuard {
                 .terminate(
                     &spec.cell_id,
                     &spec.replica_id,
-                    &lease.lease_id,
-                    &lease_digest,
+                    &auth.authorization_id,
+                    &auth_digest,
                     intent.fencing_epoch,
                 )
                 .await?;
             backend_impl.confirm_stopped(
                 &intent.resource_key,
                 &intent.workload_id,
-                &lease.lease_id,
-                &lease_digest,
+                &auth.authorization_id,
+                &auth_digest,
                 intent.fencing_epoch,
             )?;
             r
@@ -808,13 +968,14 @@ impl OpenRaftHostGuard {
             &spec.replica_id,
             &intent.resource_key,
             intent.fencing_epoch,
-            &lease.lease_id,
+            &auth.authorization_id,
             stopped_at,
             node_sk_b64,
         )?;
         let stop_digest = attestation.digest();
 
-        // Atomically reclaim local hold AND persist confirmed_terminated in `sys_host_ownership`!
+        // Atomically reclaim local hold, persist confirmed_terminated in `sys_host_ownership`,
+        // AND cache the signed stop attestation in `sys_host_op_dedup`!
         let db = self.db.clone();
         let wl_id = intent.workload_id.clone();
         let ownership = HostOwnershipRecord {
@@ -824,11 +985,15 @@ impl OpenRaftHostGuard {
             backend,
             resource_key: intent.resource_key.clone(),
             fencing_epoch: intent.fencing_epoch,
-            lease_id: lease.lease_id.clone(),
+            lease_id: auth.authorization_id.clone(),
             artifact_cid: spec.artifact_cid.clone(),
             confirmed_terminated: true,
             stop_attestation_digest: Some(stop_digest),
             updated_at_ms: stopped_at,
+        };
+        let cached_outcome = CachedTerminationOutcome {
+            report: report.clone(),
+            attestation: attestation.clone(),
         };
         tokio::task::spawn_blocking(move || -> Result<()> {
             let wt = db.begin_write()?;
@@ -836,9 +1001,11 @@ impl OpenRaftHostGuard {
                 let mut holds = wt.open_table(SYS_HOST_HOLDS)?;
                 let _ = holds.remove(wl_id.as_str())?;
                 let mut own_tbl = wt.open_table(SYS_HOST_OWNERSHIP)?;
-                let ok = format!("{}:{}", ownership.cell_id, ownership.replica_id);
                 let ob = serde_json::to_vec(&ownership)?;
-                own_tbl.insert(ok.as_str(), ob.as_slice())?;
+                own_tbl.insert(own_key.as_str(), ob.as_slice())?;
+                let mut dedup_tbl = wt.open_table(SYS_HOST_OP_DEDUP)?;
+                let cb = serde_json::to_vec(&cached_outcome)?;
+                dedup_tbl.insert(term_dedup_key.as_str(), cb.as_slice())?;
             }
             wt.commit()?;
             Ok(())

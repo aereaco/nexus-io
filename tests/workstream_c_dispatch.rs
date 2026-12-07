@@ -1051,6 +1051,7 @@ async fn wsc_3_full_multinode_openraft_tls_dispatch_lifecycle_dedup_and_stop_att
         args: vec![],
         env: BTreeMap::new(),
         lease_ttl_ms: 120_000,
+        created_at_ms: now_ms(),
     };
     let wr = daemons[current_leader]
         .state
@@ -1459,6 +1460,1074 @@ async fn wsc_4_real_multiprocess_tls_leader_kill_failover_and_recovery() {
     for mut c in children {
         let _ = c.kill();
         let _ = c.wait();
+    }
+    let _ = std::fs::remove_dir_all(&fx.dir);
+}
+
+// =============================================================================
+// TEST 5 (P1 #1 + Qualification #1): Non-Leader Enrolled Node Rejected (403) on
+//         Mutating Host Endpoints (`hold`, `launch`, `terminate`, `replicate`),
+//         While Read-Only `inspect` / `capabilities` Remain Separately Authorized!
+// =============================================================================
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn wsc_5_non_leader_enrolled_node_rejected_on_hold_launch_terminate_inspect_allowed() {
+    let fx = WscThreeNodeFixture::create("wsc5_leader_auth");
+    let tls_client = fx.tls_client();
+    let mut daemons = Vec::new();
+    for i in 0..3 {
+        daemons.push(
+            spawn_node_daemon(fx.tls_daemon_cfg(i, 30_000, false))
+                .await
+                .unwrap(),
+        );
+    }
+    let (leader_idx, follower_a_idx) = wait_cluster_ready(&daemons, 6).await;
+    let follower_b_idx = (0..3)
+        .find(|&i| i != leader_idx && i != follower_a_idx)
+        .unwrap();
+
+    let non_leader_id = fx.nodes_local[follower_a_idx].node_id.clone();
+    let non_leader_sk = fx.nodes_local[follower_a_idx].ed25519_privkey.clone();
+    let target_url = daemons[follower_b_idx].api_url.clone();
+
+    // 1. Valid non-leader enrolled node attempting `POST /mesh/v1/workloads/hold` -> 403!
+    let (st_hold, body_hold) = daemon_api_json_signed_tls(
+        "POST",
+        &target_url,
+        "/mesh/v1/workloads/hold",
+        Some(&serde_json::json!({
+            "intent_id": "intent-any-e1",
+            "expected_fencing_epoch": 1,
+            "op_id": "op-unauth-hold",
+            "min_raft_index": 1
+        })),
+        &non_leader_id,
+        &non_leader_sk,
+        Some(&tls_client),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        st_hold, 403,
+        "Non-leader enrolled node MUST be rejected (403) on /mesh/v1/workloads/hold: {}",
+        body_hold
+    );
+
+    // 2. Valid non-leader enrolled node attempting `POST /mesh/v1/workloads/launch` -> 403!
+    let (st_launch, body_launch) = daemon_api_json_signed_tls(
+        "POST",
+        &target_url,
+        "/mesh/v1/workloads/launch",
+        Some(&serde_json::json!({
+            "intent_id": "intent-any-e1",
+            "expected_fencing_epoch": 1,
+            "min_raft_index": 1
+        })),
+        &non_leader_id,
+        &non_leader_sk,
+        Some(&tls_client),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        st_launch, 403,
+        "Non-leader enrolled node MUST be rejected (403) on /mesh/v1/workloads/launch: {}",
+        body_launch
+    );
+
+    // 3. Valid non-leader enrolled node attempting `POST /mesh/v1/workloads/terminate` -> 403!
+    let (st_term, body_term) = daemon_api_json_signed_tls(
+        "POST",
+        &target_url,
+        "/mesh/v1/workloads/terminate",
+        Some(&serde_json::json!({
+            "intent_id": "intent-any-e1",
+            "expected_fencing_epoch": 1
+        })),
+        &non_leader_id,
+        &non_leader_sk,
+        Some(&tls_client),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        st_term, 403,
+        "Non-leader enrolled node MUST be rejected (403) on /mesh/v1/workloads/terminate: {}",
+        body_term
+    );
+
+    // 4. Valid non-leader enrolled node attempting `POST /mesh/v1/artifacts/replicate` -> 403!
+    let (st_rep, body_rep) = daemon_api_json_signed_tls(
+        "POST",
+        &target_url,
+        "/mesh/v1/artifacts/replicate",
+        Some(&serde_json::json!({
+            "backend": "wasm",
+            "data_b64": ""
+        })),
+        &non_leader_id,
+        &non_leader_sk,
+        Some(&tls_client),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        st_rep, 403,
+        "Non-leader enrolled node MUST be rejected (403) on /mesh/v1/artifacts/replicate: {}",
+        body_rep
+    );
+
+    // 5. Separately authorized read-only endpoints remain allowed for enrolled non-leader nodes!
+    let (st_cap, _) = daemon_api_json_signed_tls(
+        "GET",
+        &target_url,
+        "/mesh/v1/capabilities",
+        None,
+        &non_leader_id,
+        &non_leader_sk,
+        Some(&tls_client),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        st_cap, 200,
+        "Enrolled non-leader node MUST still be allowed on /mesh/v1/capabilities"
+    );
+
+    let (st_insp, _) = daemon_api_json_signed_tls(
+        "GET",
+        &target_url,
+        "/mesh/v1/workloads/inspect/wasm/nonexistent/r0",
+        None,
+        &non_leader_id,
+        &non_leader_sk,
+        Some(&tls_client),
+    )
+    .await
+    .unwrap();
+    assert!(
+        st_insp != 401 && st_insp != 403,
+        "Enrolled non-leader node MUST pass auth on /mesh/v1/workloads/inspect (got {})",
+        st_insp
+    );
+
+    // 6. Qualification #1: Enrolled Node key with MISSING `raft_node_id` binding MUST fail closed (403)!
+    let (rogue_sk, rogue_pk) = nexus_db::auth::ed25519_generate_keypair();
+    let (st_enr, body_enr) = daemon_api_json_signed_tls(
+        "POST",
+        &daemons[leader_idx].api_url,
+        "/api/v1/keys/enroll",
+        Some(&serde_json::json!({
+            "key_id": "node-unbound-rogue",
+            "principal_kind": "node",
+            "org_id": "org-aerea",
+            "pubkey_b64": rogue_pk
+        })),
+        &fx.admin.key_id,
+        &fx.admin.ed25519_privkey,
+        Some(&tls_client),
+    )
+    .await
+    .unwrap();
+    assert_eq!(st_enr, 200, "Enrolling unbound node key failed: {}", body_enr);
+    let enr_idx = body_enr["committed_index"].as_u64().unwrap();
+    let wait_s = tokio::time::Instant::now();
+    while wait_s.elapsed() < Duration::from_secs(5) {
+        if daemons[follower_b_idx]
+            .state
+            .openraft
+            .raft
+            .metrics()
+            .borrow()
+            .last_applied
+            .map(|l| l.index)
+            .unwrap_or(0)
+            >= enr_idx
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    let (st_unbound, body_unbound) = daemon_api_json_signed_tls(
+        "POST",
+        &target_url,
+        "/mesh/v1/workloads/terminate",
+        Some(&serde_json::json!({
+            "intent_id": "intent-any-e1",
+            "expected_fencing_epoch": 1
+        })),
+        "node-unbound-rogue",
+        &rogue_sk,
+        Some(&tls_client),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        st_unbound, 403,
+        "Node key lacking committed raft_node_id MUST be rejected (403): {}",
+        body_unbound
+    );
+
+    for d in daemons {
+        d.shutdown().await;
+    }
+    let _ = std::fs::remove_dir_all(&fx.dir);
+}
+
+// =============================================================================
+// TEST 6 (P1 #2 + P1 #3): Wasm Stop Attestation Requires Persisted Launch Ownership
+//         AND `api_terminate_cell` Strictly Checks `ConfirmRelease` State-Machine Result!
+// =============================================================================
+
+#[cfg(feature = "exec-wasm")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn wsc_6_wasm_stop_attestation_persisted_ownership_and_confirm_release_result_checks() {
+    use nexus_io::mesh::openraft_proto::{DurableIntentSpec, NexusRaftCommand, NexusRaftResponse};
+
+    let fx = WscThreeNodeFixture::create("wsc6_wasm_attest_confirm");
+    let tls_client = fx.tls_client();
+    let mut daemons = Vec::new();
+    for i in 0..3 {
+        daemons.push(
+            spawn_node_daemon(fx.tls_daemon_cfg(i, 30_000, i == 1))
+                .await
+                .unwrap(),
+        );
+    }
+    let (leader_idx, follower_idx) = wait_cluster_ready(&daemons, 6).await;
+
+    let wasm_dual = DualDigest::compute_bytes(VALID_DEMO_WASM);
+    let wasm_prov = ArtifactSignatureEnvelope::sign(
+        &fx.signer.key_id,
+        "org-aerea",
+        &fx.signer.ed25519_pubkey,
+        &fx.signer.ed25519_privkey,
+        &wasm_dual.oci_digest(),
+    )
+    .unwrap();
+
+    // 1. P1 #2 Case A — NEVER-LAUNCHED Wasm intent (even with committed reservation & host hold!):
+    //    `terminate_and_attest` MUST FAIL CLOSED and produce ZERO stop attestation!
+    let never_spec = DurableIntentSpec {
+        cell_id: "never-launched".into(),
+        replica_id: "r0".into(),
+        workload_id: "wl-never-launched-r0".into(),
+        target_node_id: "node-2".into(),
+        resource_key: "cell:never-launched:r0".into(),
+        backend_tag: "wasm".into(),
+        artifact_cid: "00".repeat(32), // Artifact intentionally absent so reconciler cannot launch it!
+        artifact_media_type: "application/wasm".into(),
+        cpu_cores: 1,
+        ram_mb: 128,
+        entrypoint: Some("run".into()),
+        args: vec![],
+        env: BTreeMap::new(),
+        lease_ttl_ms: 120_000,
+        created_at_ms: now_ms(),
+    };
+    let wr_never = daemons[leader_idx]
+        .state
+        .openraft
+        .raft
+        .client_write(NexusRaftCommand::ScheduleAndReserveWorkloadWithSpec {
+            request_id: "req-never-launched-1".into(),
+            spec: never_spec.clone(),
+        })
+        .await
+        .unwrap();
+    let never_intent_id = match wr_never.data {
+        NexusRaftResponse::Reserved { intent_id, .. } => intent_id,
+        other => panic!("Unexpected reserve response: {:?}", other),
+    };
+    // Wait for node-2 to apply the committed reservation.
+    let wait_s = tokio::time::Instant::now();
+    while wait_s.elapsed() < Duration::from_secs(5) {
+        if daemons[1]
+            .state
+            .openraft
+            .raft
+            .metrics()
+            .borrow()
+            .last_applied
+            .map(|l| l.index)
+            .unwrap_or(0)
+            >= wr_never.log_id.index
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    let (_, applied_n2) = daemons[1]
+        .state
+        .openraft
+        .state_machine
+        .read_applied_state()
+        .unwrap();
+    let never_intent = applied_n2
+        .dispatch_intents
+        .get(&never_intent_id)
+        .unwrap()
+        .clone();
+    let never_res = applied_n2
+        .reservations
+        .get(&never_intent.resource_key)
+        .unwrap()
+        .clone();
+    let _ = daemons[1]
+        .state
+        .host_guard
+        .hold_capacity(&never_intent_id, 1, &applied_n2, "op-hold-never")
+        .await
+        .unwrap();
+
+    // Calling `terminate_and_attest` on a held-but-NEVER-launched Wasm intent MUST fail closed!
+    let never_attest_res = daemons[1]
+        .state
+        .host_guard
+        .terminate_and_attest(
+            &daemons[1].state.execution,
+            &daemons[1].state.group_id,
+            &daemons[1].state.current_node_key_id(),
+            &daemons[1].state.current_privkey(),
+            &never_intent,
+            &never_res,
+            &never_spec,
+        )
+        .await;
+    assert!(
+        never_attest_res.is_err(),
+        "Never-launched Wasm intent MUST NOT produce a stop attestation! got {:?}",
+        never_attest_res
+    );
+    assert!(
+        never_attest_res
+            .unwrap_err()
+            .to_string()
+            .contains("no persisted launch ownership"),
+        "Expected missing persisted launch ownership error"
+    );
+
+    // 2. P1 #2 Case B — PREVIOUSLY LAUNCHED Wasm workload whose host restarts (`inspect() == None`):
+    //    Deploy cleanly onto node-2, restart node-2 from `state.db`, then terminate -> SUCCEEDS!
+    let (st_dep, body_dep) = daemon_api_json_signed_tls(
+        "POST",
+        &daemons[follower_idx].api_url,
+        "/api/v1/cells/deploy",
+        Some(&serde_json::json!({
+            "cell_id": "wsc6-restart-wasm",
+            "replica_id": "r0",
+            "backend": "wasm",
+            "artifact_b64": B64.encode(VALID_DEMO_WASM),
+            "artifact_provenance": wasm_prov.clone(),
+            "entrypoint": "run",
+            "cpu_cores": 1,
+            "ram_mb": 128,
+            "request_id": "req-wsc6-restart-1"
+        })),
+        &fx.deployer.key_id,
+        &fx.deployer.ed25519_privkey,
+        Some(&tls_client),
+    )
+    .await
+    .unwrap();
+    assert_eq!(st_dep, 200, "Deploy failed: {}", body_dep);
+
+    // Restart node-2 (index 1) from the exact same `state.db`!
+    let n2_old = daemons.remove(1);
+    n2_old.shutdown().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let n2_new = spawn_node_daemon(fx.tls_daemon_cfg(1, 30_000, true))
+        .await
+        .unwrap();
+    daemons.insert(1, n2_new);
+    let (leader_after, follower_after) = wait_cluster_ready(&daemons, 8).await;
+
+    // Confirm Wasmtime runtime in fresh node-2 has `inspect() == None`, yet persisted ownership exists!
+    assert!(daemons[1]
+        .state
+        .execution
+        .inspect(BackendKind::Wasm, "wsc6-restart-wasm", "r0")
+        .await
+        .unwrap()
+        .is_none());
+
+    let (st_term_ok, body_term_ok) = daemon_api_json_signed_tls(
+        "DELETE",
+        &daemons[follower_after].api_url,
+        "/api/v1/cells/wsc6-restart-wasm/r0",
+        None,
+        &fx.deployer.key_id,
+        &fx.deployer.ed25519_privkey,
+        Some(&tls_client),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        st_term_ok, 200,
+        "Previously launched Wasm workload absent after host restart MUST produce valid stop attestation: {}",
+        body_term_ok
+    );
+    assert_eq!(body_term_ok["capacity_reclaimed"], true);
+
+    // 3. P1 #3 — `ConfirmRelease` returning `Released { released: false }` MUST fail closed (`409`)
+    //    and PRESERVE the deployment record instead of reporting `capacity_reclaimed: true`!
+    let (st_dep2, body_dep2) = daemon_api_json_signed_tls(
+        "POST",
+        &daemons[leader_after].api_url,
+        "/api/v1/cells/deploy",
+        Some(&serde_json::json!({
+            "cell_id": "wsc6-confirm-check",
+            "replica_id": "r0",
+            "backend": "wasm",
+            "artifact_b64": B64.encode(VALID_DEMO_WASM),
+            "artifact_provenance": wasm_prov,
+            "entrypoint": "run",
+            "cpu_cores": 1,
+            "ram_mb": 128,
+            "request_id": "req-wsc6-confirm-1"
+        })),
+        &fx.deployer.key_id,
+        &fx.deployer.ed25519_privkey,
+        Some(&tls_client),
+    )
+    .await
+    .unwrap();
+    assert_eq!(st_dep2, 200, "Second deploy failed: {}", body_dep2);
+
+    // Pre-release the reservation directly in OpenRaft while leaving `deployments` intact, so
+    // `api_terminate_cell`'s `ConfirmRelease` returns `Released { released: false }`!
+    let pre_rel = daemons[leader_after]
+        .state
+        .openraft
+        .raft
+        .client_write(NexusRaftCommand::ConfirmRelease {
+            workload_id: "wl-wsc6-confirm-check-r0".into(),
+            resource_key: "cell:wsc6-confirm-check:r0".into(),
+            expected_fencing_epoch: 1,
+            stop_attestation_digest: "blake3:already-released-prior".into(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        pre_rel.data,
+        NexusRaftResponse::Released { released: true, .. }
+    ));
+
+    let (st_term_conflict, body_term_conflict) = daemon_api_json_signed_tls(
+        "DELETE",
+        &daemons[leader_after].api_url,
+        "/api/v1/cells/wsc6-confirm-check/r0",
+        None,
+        &fx.deployer.key_id,
+        &fx.deployer.ed25519_privkey,
+        Some(&tls_client),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        st_term_conflict, 409,
+        "ConfirmRelease returning released=false MUST return 409 Conflict: {}",
+        body_term_conflict
+    );
+    assert_eq!(body_term_conflict["capacity_reclaimed"], false);
+
+    // Deployment record MUST be preserved when ConfirmRelease did not return released=true!
+    let (_, applied_after_conflict) = daemons[leader_after]
+        .state
+        .openraft
+        .state_machine
+        .read_applied_state()
+        .unwrap();
+    assert!(
+        applied_after_conflict
+            .deployments
+            .contains_key("wsc6-confirm-check:r0"),
+        "Deployment record MUST be preserved when ConfirmRelease does not return released=true!"
+    );
+
+    for d in daemons {
+        d.shutdown().await;
+    }
+    let _ = std::fs::remove_dir_all(&fx.dir);
+}
+
+// =============================================================================
+// TEST 7 (P2 #4 + TOCTOU Qualification #3):
+//   - `ExecutionAuthorization` Bound to Committed Reservation + Strict Host Validation
+//   - Launch TOCTOU Closure: Higher Epoch Arriving During Backend Activation Aborts Ownership
+//     Publication & Terminates Superseded Instance (and Surfaces UNRESOLVED_SAFETY_CONDITION on Failure!)
+// =============================================================================
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wsc_7_execution_authorization_validation_and_toctou_superseded_launch_protection() {
+    use nexus_io::daemon::host_guard::{
+        build_openraft_execution_auth, OpenRaftHostGuard, SYS_HOST_FENCES, SYS_HOST_OWNERSHIP,
+    };
+    use nexus_io::execution::{
+        EnforcementProfile, ExecutionAuthorization, ExecutionBackend, ExecutionBackendDescriptor,
+        ExecutionInstanceReport, ExecutionManager, ExecutionStatus, LifecycleOp,
+        EXECUTION_CONTRACT_VERSION,
+    };
+    use nexus_io::mesh::openraft_proto::{
+        DurableDispatchIntent, DurableIntentSpec, DurableReservationEntry, NexusAppliedState,
+    };
+    use nexus_io::mesh::resources::NodeCapacityCeiling;
+    use nexus_io::registry::REGISTRY_BUCKET;
+    use redb::Database as RedbDatabase;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrd};
+
+    let dir = std::env::temp_dir().join(format!("nexus_wsc7_toctou_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let state_db = Arc::new(RedbDatabase::create(dir.join("state.db")).unwrap());
+    let cas_db = Arc::new(Database::open_mem());
+    let bridge = Arc::new(BlobBridge::new_in(cas_db, &dir.join("cas")).await.unwrap());
+    let cas = CasStore::new(bridge);
+    let art_cid = cas
+        .put_verified_blob(REGISTRY_BUCKET, "blobs/", bytes::Bytes::from_static(b"payload"))
+        .await
+        .unwrap();
+
+    // 1. Verify `ExecutionAuthorization` is bound to committed reservation & enforces validity window!
+    let now = now_ms();
+    let mut applied = NexusAppliedState::default();
+    let intent_id = "intent-wl-toctou-r0-e1".to_string();
+    let res_entry = DurableReservationEntry {
+        reservation_key: "res-key-committed-1".into(),
+        workload_id: "wl-toctou-r0".into(),
+        cell_id: "toctou".into(),
+        replica_id: "r0".into(),
+        target_node_id: "node-2".into(),
+        resource_key: "cell:toctou:r0".into(),
+        cpu_cores: 1,
+        ram_mb: 128,
+        backend_tag: "wasm".into(),
+        fencing_epoch: 1,
+        state: DispatchIntentState::Held,
+        stop_attestation_digest: None,
+        committed_at_index: 42,
+        created_at_ms: now,
+    };
+    let intent = DurableDispatchIntent {
+        intent_id: intent_id.clone(),
+        workload_id: "wl-toctou-r0".into(),
+        target_node_id: "node-2".into(),
+        resource_key: "cell:toctou:r0".into(),
+        fencing_epoch: 1,
+        state: DispatchIntentState::Held,
+        stop_attestation_digest: None,
+    };
+    let spec = DurableIntentSpec {
+        cell_id: "toctou".into(),
+        replica_id: "r0".into(),
+        workload_id: "wl-toctou-r0".into(),
+        target_node_id: "node-2".into(),
+        resource_key: "cell:toctou:r0".into(),
+        backend_tag: "wasm".into(),
+        artifact_cid: art_cid,
+        artifact_media_type: "application/wasm".into(),
+        cpu_cores: 1,
+        ram_mb: 128,
+        entrypoint: None,
+        args: vec![],
+        env: BTreeMap::new(),
+        lease_ttl_ms: 60_000,
+        created_at_ms: now,
+    };
+
+    let auth = build_openraft_execution_auth("pool:wsc7", &intent, &res_entry, &spec).unwrap();
+    assert_eq!(auth.committed_log_index, 42);
+    assert_eq!(auth.reservation_key, "res-key-committed-1");
+    assert!(auth.authorized_at_ms >= 1_700_000_000_000);
+    assert_eq!(auth.expires_at_ms, auth.authorized_at_ms + 60_000);
+    auth.validate_for_host("pool:wsc7", "node-2", now).unwrap();
+
+    // Expired, wrong-host, wrong-group, and missing-commit authorizations MUST fail closed!
+    assert!(auth
+        .validate_for_host("pool:wsc7", "node-2", auth.expires_at_ms + 1)
+        .is_err());
+    assert!(auth.validate_for_host("pool:other", "node-2", now).is_err());
+    assert!(auth.validate_for_host("pool:wsc7", "node-3", now).is_err());
+    let mut bad_commit = res_entry.clone();
+    bad_commit.committed_at_index = 0;
+    let bad_auth = build_openraft_execution_auth("pool:wsc7", &intent, &bad_commit, &spec).unwrap();
+    assert!(bad_auth
+        .validate_for_host("pool:wsc7", "node-2", now)
+        .is_err());
+
+    applied
+        .reservations
+        .insert(res_entry.resource_key.clone(), res_entry);
+    applied.dispatch_intents.insert(intent_id.clone(), intent);
+    applied.intent_specs.insert(intent_id.clone(), spec);
+
+    // 2. TOCTOU Test Backend that simulates a concurrent higher fencing epoch (`epoch=2`)
+    //    arriving in `SYS_HOST_FENCES` WHILE `backend.launch()` is executing!
+    struct SupersedingTestBackend {
+        db: Arc<RedbDatabase>,
+        resource_key: String,
+        fail_terminate: bool,
+        terminated: Arc<AtomicBool>,
+    }
+    impl ExecutionBackend for SupersedingTestBackend {
+        fn descriptor(&self) -> ExecutionBackendDescriptor {
+            ExecutionBackendDescriptor {
+                contract_version: EXECUTION_CONTRACT_VERSION,
+                backend: BackendKind::Wasm,
+                runtime_name: "toctou-test-backend".into(),
+                runtime_version: "1.0".into(),
+                supported_media_types: vec!["application/wasm".into()],
+                enforcement: EnforcementProfile::default(),
+                supported_ops: vec![LifecycleOp::Activate, LifecycleOp::Terminate],
+            }
+        }
+        fn launch<'a>(
+            &'a self,
+            spec: &'a CellExecutionSpec,
+            auth: &'a ExecutionAuthorization,
+            _artifact_bytes: &'a [u8],
+        ) -> Pin<Box<dyn Future<Output = anyhow::Result<ExecutionInstanceReport>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                // Inject a superseding fencing epoch=2 into `SYS_HOST_FENCES` mid-launch!
+                let wt = self.db.begin_write()?;
+                {
+                    let mut fences = wt.open_table(SYS_HOST_FENCES)?;
+                    fences.insert(self.resource_key.as_str(), auth.fencing_epoch + 1)?;
+                }
+                wt.commit()?;
+                Ok(ExecutionInstanceReport {
+                    cell_id: spec.cell_id.clone(),
+                    replica_id: spec.replica_id.clone(),
+                    instance_id: spec.instance_id.clone(),
+                    workload_id: spec.workload_id.clone(),
+                    resource_key: spec.resource_key.clone(),
+                    backend: BackendKind::Wasm,
+                    status: ExecutionStatus::Running,
+                    lease_id: auth.authorization_id.clone(),
+                    lease_digest: auth.canonical_digest(),
+                    fencing_epoch: auth.fencing_epoch,
+                    started_at_ms: now_ms(),
+                    stopped_at_ms: None,
+                    exit_code: None,
+                    memory_used_bytes: 0,
+                    message: None,
+                })
+            })
+        }
+        fn inspect<'a>(
+            &'a self,
+            _cell_id: &'a str,
+            _replica_id: &'a str,
+        ) -> Pin<Box<dyn Future<Output = anyhow::Result<Option<ExecutionInstanceReport>>> + Send + 'a>>
+        {
+            Box::pin(async move { Ok(None) })
+        }
+        fn terminate<'a>(
+            &'a self,
+            cell_id: &'a str,
+            replica_id: &'a str,
+            lease_id: &'a str,
+            lease_digest: &'a str,
+            fencing_epoch: u64,
+        ) -> Pin<Box<dyn Future<Output = anyhow::Result<ExecutionInstanceReport>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                if self.fail_terminate {
+                    anyhow::bail!("simulated backend terminate failure");
+                }
+                self.terminated.store(true, AtomicOrd::SeqCst);
+                Ok(ExecutionInstanceReport {
+                    cell_id: cell_id.into(),
+                    replica_id: replica_id.into(),
+                    instance_id: "inst".into(),
+                    workload_id: "wl-toctou-r0".into(),
+                    resource_key: self.resource_key.clone(),
+                    backend: BackendKind::Wasm,
+                    status: ExecutionStatus::Stopped,
+                    lease_id: lease_id.into(),
+                    lease_digest: lease_digest.into(),
+                    fencing_epoch,
+                    started_at_ms: 0,
+                    stopped_at_ms: Some(now_ms()),
+                    exit_code: None,
+                    memory_used_bytes: 0,
+                    message: None,
+                })
+            })
+        }
+        fn confirm_stopped(
+            &self,
+            _resource_key: &str,
+            _workload_id: &str,
+            _lease_id: &str,
+            _lease_digest: &str,
+            _fencing_epoch: u64,
+        ) -> anyhow::Result<()> {
+            if self.fail_terminate || !self.terminated.load(AtomicOrd::SeqCst) {
+                anyhow::bail!("instance not confirmed stopped");
+            }
+            Ok(())
+        }
+    }
+
+    let mut max_slots = BTreeMap::new();
+    max_slots.insert(BackendKind::Wasm, 4);
+    let host_guard = OpenRaftHostGuard::new(
+        "node-2",
+        state_db.clone(),
+        NodeCapacityCeiling {
+            max_cpu_cores: 4,
+            max_ram_mb: 4096,
+            max_gpu_vram_mb: 0,
+            max_wasm_slots: 4,
+            max_backend_slots: max_slots,
+        },
+    )
+    .unwrap();
+    host_guard
+        .hold_capacity(&intent_id, 1, &applied, "op-hold-toctou-1")
+        .await
+        .unwrap();
+
+    // Case B1: Superseded mid-launch -> backend terminated cleanly, ZERO ownership published!
+    let terminated_flag = Arc::new(AtomicBool::new(false));
+    let mut exec_mgr_clean = ExecutionManager::new();
+    exec_mgr_clean.register_backend(Arc::new(SupersedingTestBackend {
+        db: state_db.clone(),
+        resource_key: "cell:toctou:r0".into(),
+        fail_terminate: false,
+        terminated: terminated_flag.clone(),
+    }));
+    let clean_err = host_guard
+        .verify_and_launch("pool:wsc7", &intent_id, 1, &applied, &exec_mgr_clean, &cas)
+        .await
+        .err()
+        .expect("Superseded launch MUST fail!");
+    assert!(
+        clean_err.to_string().contains("Superseded during launch"),
+        "Expected superseded error, got: {}",
+        clean_err
+    );
+    assert!(
+        terminated_flag.load(AtomicOrd::SeqCst),
+        "Superseded just-launched instance MUST be terminated!"
+    );
+    // Ownership table MUST be empty!
+    {
+        let rt = state_db.begin_read().unwrap();
+        let own_tbl = rt.open_table(SYS_HOST_OWNERSHIP).unwrap();
+        assert!(
+            own_tbl.get("toctou:r0").unwrap().is_none(),
+            "Superseded launch MUST NOT publish host ownership!"
+        );
+    }
+
+    // Case B2: Reset fence to 1 and test when superseded cleanup termination FAILS ->
+    //          MUST surface explicit `UNRESOLVED_SAFETY_CONDITION` and publish ZERO ownership!
+    {
+        let wt = state_db.begin_write().unwrap();
+        {
+            let mut fences = wt.open_table(SYS_HOST_FENCES).unwrap();
+            fences.insert("cell:toctou:r0", 1u64).unwrap();
+        }
+        wt.commit().unwrap();
+    }
+    let mut exec_mgr_fail = ExecutionManager::new();
+    exec_mgr_fail.register_backend(Arc::new(SupersedingTestBackend {
+        db: state_db.clone(),
+        resource_key: "cell:toctou:r0".into(),
+        fail_terminate: true,
+        terminated: Arc::new(AtomicBool::new(false)),
+    }));
+    let unresolved_err = host_guard
+        .verify_and_launch("pool:wsc7", &intent_id, 1, &applied, &exec_mgr_fail, &cas)
+        .await
+        .err()
+        .expect("Failed superseded cleanup MUST fail!");
+    assert!(
+        unresolved_err
+            .to_string()
+            .contains("UNRESOLVED_SAFETY_CONDITION"),
+        "Failed superseded termination MUST surface UNRESOLVED_SAFETY_CONDITION, got: {}",
+        unresolved_err
+    );
+    {
+        let rt = state_db.begin_read().unwrap();
+        let own_tbl = rt.open_table(SYS_HOST_OWNERSHIP).unwrap();
+        assert!(
+            own_tbl.get("toctou:r0").unwrap().is_none(),
+            "Failed superseded cleanup MUST NOT publish host ownership!"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// =============================================================================
+// TEST 8: Concurrent Duplicate Launch & Termination Requests With Host Process Restart
+//         Between Launch and Termination!
+// =============================================================================
+
+#[cfg(feature = "exec-wasm")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn wsc_8_concurrent_duplicate_launch_and_terminate_across_host_restart() {
+    let fx = WscThreeNodeFixture::create("wsc8_concurrent_restart");
+    let tls_client = fx.tls_client();
+    let mut daemons = Vec::new();
+    for i in 0..3 {
+        daemons.push(
+            spawn_node_daemon(fx.tls_daemon_cfg(i, 30_000, i == 1))
+                .await
+                .unwrap(),
+        );
+    }
+    let (leader_idx, follower_idx) = wait_cluster_ready(&daemons, 6).await;
+
+    let wasm_dual = DualDigest::compute_bytes(VALID_DEMO_WASM);
+    let wasm_prov = ArtifactSignatureEnvelope::sign(
+        &fx.signer.key_id,
+        "org-aerea",
+        &fx.signer.ed25519_pubkey,
+        &fx.signer.ed25519_privkey,
+        &wasm_dual.oci_digest(),
+    )
+    .unwrap();
+
+    let deploy_body = serde_json::json!({
+        "cell_id": "wsc8-conc",
+        "replica_id": "r0",
+        "backend": "wasm",
+        "artifact_b64": B64.encode(VALID_DEMO_WASM),
+        "artifact_provenance": wasm_prov,
+        "entrypoint": "run",
+        "cpu_cores": 1,
+        "ram_mb": 128,
+        "request_id": "req-wsc8-concurrent-same-id"
+    });
+
+    // 1. Fire 3 CONCURRENT duplicate deploy requests with identical `request_id`!
+    let u_f = daemons[follower_idx].api_url.clone();
+    let u_l = daemons[leader_idx].api_url.clone();
+    let (r1, r2, r3) = tokio::join!(
+        daemon_api_json_signed_tls(
+            "POST",
+            &u_f,
+            "/api/v1/cells/deploy",
+            Some(&deploy_body),
+            &fx.deployer.key_id,
+            &fx.deployer.ed25519_privkey,
+            Some(&tls_client),
+        ),
+        daemon_api_json_signed_tls(
+            "POST",
+            &u_l,
+            "/api/v1/cells/deploy",
+            Some(&deploy_body),
+            &fx.deployer.key_id,
+            &fx.deployer.ed25519_privkey,
+            Some(&tls_client),
+        ),
+        daemon_api_json_signed_tls(
+            "POST",
+            &u_f,
+            "/api/v1/cells/deploy",
+            Some(&deploy_body),
+            &fx.deployer.key_id,
+            &fx.deployer.ed25519_privkey,
+            Some(&tls_client),
+        ),
+    );
+    let (s1, b1) = r1.unwrap();
+    let (s2, b2) = r2.unwrap();
+    let (s3, b3) = r3.unwrap();
+    assert_eq!(s1, 200, "Concurrent deploy #1 failed: {}", b1);
+    assert_eq!(s2, 200, "Concurrent deploy #2 failed: {}", b2);
+    assert_eq!(s3, 200, "Concurrent deploy #3 failed: {}", b3);
+    let intent_id = b1["intent_id"].as_str().unwrap().to_string();
+    assert_eq!(b2["intent_id"], intent_id);
+    assert_eq!(b3["intent_id"], intent_id);
+    assert_eq!(b1["fencing_epoch"], 1);
+    assert_eq!(b2["fencing_epoch"], 1);
+    assert_eq!(b3["fencing_epoch"], 1);
+
+    // 2. Fire 3 CONCURRENT duplicate leader-signed `/mesh/v1/workloads/launch` calls against node-2!
+    let leader_kid = daemons[leader_idx].state.current_node_key_id();
+    let leader_sk = daemons[leader_idx].state.current_privkey();
+    let n2_url = daemons[1].api_url.clone();
+    let min_idx = daemons[leader_idx]
+        .state
+        .openraft
+        .raft
+        .metrics()
+        .borrow()
+        .last_applied
+        .map(|l| l.index)
+        .unwrap_or(1);
+    let launch_payload = serde_json::json!({
+        "intent_id": intent_id,
+        "expected_fencing_epoch": 1,
+        "min_raft_index": min_idx
+    });
+    let (l1, l2, l3) = tokio::join!(
+        daemon_api_json_signed_tls(
+            "POST",
+            &n2_url,
+            "/mesh/v1/workloads/launch",
+            Some(&launch_payload),
+            &leader_kid,
+            &leader_sk,
+            Some(&tls_client),
+        ),
+        daemon_api_json_signed_tls(
+            "POST",
+            &n2_url,
+            "/mesh/v1/workloads/launch",
+            Some(&launch_payload),
+            &leader_kid,
+            &leader_sk,
+            Some(&tls_client),
+        ),
+        daemon_api_json_signed_tls(
+            "POST",
+            &n2_url,
+            "/mesh/v1/workloads/launch",
+            Some(&launch_payload),
+            &leader_kid,
+            &leader_sk,
+            Some(&tls_client),
+        ),
+    );
+    assert_eq!(l1.unwrap().0, 200);
+    assert_eq!(l2.unwrap().0, 200);
+    assert_eq!(l3.unwrap().0, 200);
+
+    // Strictly ONE capacity hold on node-2 (ZERO double-booking)!
+    let cap_before_restart = daemons[1]
+        .state
+        .host_guard
+        .reserved_capacity_now()
+        .await
+        .unwrap();
+    assert_eq!(cap_before_restart.cpu_cores, 1);
+    assert_eq!(cap_before_restart.ram_mb, 128);
+    assert_eq!(cap_before_restart.wasm_slots, 1);
+
+    // 3. RESTART node-2 between launch and termination!
+    let n2_old = daemons.remove(1);
+    n2_old.shutdown().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let n2_restarted = spawn_node_daemon(fx.tls_daemon_cfg(1, 30_000, true))
+        .await
+        .unwrap();
+    daemons.insert(1, n2_restarted);
+    let (leader_after, follower_after) = wait_cluster_ready(&daemons, min_idx).await;
+
+    // Persisted capacity hold survives node-2 restart BEFORE termination!
+    let cap_after_restart = daemons[1]
+        .state
+        .host_guard
+        .reserved_capacity_now()
+        .await
+        .unwrap();
+    assert_eq!(cap_after_restart.cpu_cores, 1);
+
+    // 4. Fire 3 CONCURRENT duplicate `DELETE /api/v1/cells/wsc8-conc/r0` requests after restart!
+    let ul2 = daemons[leader_after].api_url.clone();
+    let uf2 = daemons[follower_after].api_url.clone();
+    let (t1, t2, t3) = tokio::join!(
+        daemon_api_json_signed_tls(
+            "DELETE",
+            &ul2,
+            "/api/v1/cells/wsc8-conc/r0",
+            None,
+            &fx.deployer.key_id,
+            &fx.deployer.ed25519_privkey,
+            Some(&tls_client),
+        ),
+        daemon_api_json_signed_tls(
+            "DELETE",
+            &uf2,
+            "/api/v1/cells/wsc8-conc/r0",
+            None,
+            &fx.deployer.key_id,
+            &fx.deployer.ed25519_privkey,
+            Some(&tls_client),
+        ),
+        daemon_api_json_signed_tls(
+            "DELETE",
+            &ul2,
+            "/api/v1/cells/wsc8-conc/r0",
+            None,
+            &fx.deployer.key_id,
+            &fx.deployer.ed25519_privkey,
+            Some(&tls_client),
+        ),
+    );
+    let results = [t1.unwrap(), t2.unwrap(), t3.unwrap()];
+    let ok_count = results.iter().filter(|(s, _)| *s == 200).count();
+    let reclaimed_true_count = results
+        .iter()
+        .filter(|(_, b)| b["capacity_reclaimed"] == true)
+        .count();
+    assert_eq!(
+        ok_count, 1,
+        "EXACTLY ONE concurrent duplicate terminate must return 200 OK; got: {:?}",
+        results
+    );
+    assert_eq!(
+        reclaimed_true_count, 1,
+        "EXACTLY ONE concurrent duplicate terminate must report capacity_reclaimed=true; got: {:?}",
+        results
+    );
+    for (st, body) in &results {
+        if *st != 200 {
+            assert!(
+                *st == 404 || *st == 409,
+                "Duplicate concurrent terminate must return 404 or 409, got {} ({})",
+                st,
+                body
+            );
+        }
+    }
+
+    // 5. Verify final authoritative state: Released, capacity 0 on node-2, ConfirmedTermination!
+    let cap_final = daemons[1]
+        .state
+        .host_guard
+        .reserved_capacity_now()
+        .await
+        .unwrap();
+    assert_eq!(cap_final.cpu_cores, 0);
+    assert_eq!(cap_final.ram_mb, 0);
+    assert_eq!(cap_final.wasm_slots, 0);
+
+    let (_, final_applied) = daemons[leader_after]
+        .state
+        .openraft
+        .state_machine
+        .read_applied_state()
+        .unwrap();
+    assert_eq!(
+        final_applied.dispatch_intents[&intent_id].state,
+        DispatchIntentState::Released
+    );
+    assert!(final_applied.dispatch_intents[&intent_id]
+        .stop_attestation_digest
+        .is_some());
+    assert!(!final_applied.deployments.contains_key("wsc8-conc:r0"));
+
+    let rec_final = daemons[1].state.reconcile_local_workloads().await.unwrap();
+    let rec_e = rec_final.iter().find(|e| e.cell_id == "wsc8-conc").unwrap();
+    assert_eq!(
+        rec_e.classification,
+        ReconciliationClassification::ConfirmedTermination
+    );
+
+    for d in daemons {
+        d.shutdown().await;
     }
     let _ = std::fs::remove_dir_all(&fx.dir);
 }

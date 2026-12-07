@@ -16,11 +16,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use wasmtime::{Config, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
 
 use super::{
-    BackendKind, CellExecutionSpec, EnforcementLevel, EnforcementProfile, ExecutionBackend,
-    ExecutionBackendDescriptor, ExecutionInstanceReport, ExecutionStatus, LifecycleOp,
-    EXECUTION_CONTRACT_VERSION,
+    BackendKind, CellExecutionSpec, EnforcementLevel, EnforcementProfile, ExecutionAuthorization,
+    ExecutionBackend, ExecutionBackendDescriptor, ExecutionInstanceReport, ExecutionStatus,
+    LifecycleOp, EXECUTION_CONTRACT_VERSION,
 };
-use crate::mesh::consensus::FencedLease;
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -89,7 +88,7 @@ impl ExecutionBackend for WasmtimeExecutionBackend {
     fn launch<'a>(
         &'a self,
         spec: &'a CellExecutionSpec,
-        lease: &'a FencedLease,
+        auth: &'a ExecutionAuthorization,
         artifact_bytes: &'a [u8],
     ) -> Pin<Box<dyn Future<Output = Result<ExecutionInstanceReport>> + Send + 'a>> {
         Box::pin(async move {
@@ -100,9 +99,9 @@ impl ExecutionBackend for WasmtimeExecutionBackend {
                 );
             }
             let key = (spec.cell_id.clone(), spec.replica_id.clone());
-            let lease_digest = lease.canonical_digest();
+            let lease_digest = auth.canonical_digest();
 
-            // Idempotency check: exact retry for the same lease_digest returns existing report
+            // Idempotency check: exact retry for the same auth digest returns existing report
             // without creating a duplicate execution instance!
             {
                 let guard = self
@@ -111,14 +110,14 @@ impl ExecutionBackend for WasmtimeExecutionBackend {
                     .map_err(|_| anyhow!("WasmtimeExecutionBackend instance lock poisoned"))?;
                 if let Some(existing) = guard.get(&key) {
                     if existing.report.lease_digest == lease_digest
-                        && existing.report.lease_id == lease.lease_id
-                        && existing.report.fencing_epoch == lease.fencing_epoch
+                        && existing.report.lease_id == auth.authorization_id
+                        && existing.report.fencing_epoch == auth.fencing_epoch
                     {
                         return Ok(existing.report.clone());
                     }
                     if existing.report.status == ExecutionStatus::Running {
                         anyhow::bail!(
-                            "Cell ({}, {}) already has a Running instance under lease '{}' (epoch={})",
+                            "Cell ({}, {}) already has a Running instance under authorization '{}' (epoch={})",
                             spec.cell_id,
                             spec.replica_id,
                             existing.report.lease_id,
@@ -180,9 +179,9 @@ impl ExecutionBackend for WasmtimeExecutionBackend {
                 resource_key: spec.resource_key.clone(),
                 backend: BackendKind::Wasm,
                 status: ExecutionStatus::Running,
-                lease_id: lease.lease_id.clone(),
+                lease_id: auth.authorization_id.clone(),
                 lease_digest,
-                fencing_epoch: lease.fencing_epoch,
+                fencing_epoch: auth.fencing_epoch,
                 started_at_ms: now_ms(),
                 stopped_at_ms: None,
                 exit_code,

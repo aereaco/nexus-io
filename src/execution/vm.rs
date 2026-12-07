@@ -31,11 +31,10 @@ use crate::artifact::{
     NEXUS_VM_KERNEL_MEDIA_TYPE, OCI_IMAGE_MANIFEST_MEDIA_TYPE,
 };
 use crate::execution::{
-    BackendKind, CellExecutionSpec, EnforcementLevel, EnforcementProfile, ExecutionBackend,
-    ExecutionBackendDescriptor, ExecutionInstanceReport, ExecutionStatus, LifecycleOp,
-    EXECUTION_CONTRACT_VERSION,
+    BackendKind, CellExecutionSpec, EnforcementLevel, EnforcementProfile, ExecutionAuthorization,
+    ExecutionBackend, ExecutionBackendDescriptor, ExecutionInstanceReport, ExecutionStatus,
+    LifecycleOp, EXECUTION_CONTRACT_VERSION,
 };
-use crate::mesh::consensus::FencedLease;
 
 pub const VM_SUPPORTED_MEDIA_TYPES: &[&str] = &[
     NEXUS_VM_DISK_ARTIFACT_TYPE,
@@ -597,7 +596,7 @@ impl ExecutionBackend for QemuVmExecutionBackend {
     fn launch<'a>(
         &'a self,
         spec: &'a CellExecutionSpec,
-        lease: &'a FencedLease,
+        auth: &'a ExecutionAuthorization,
         artifact_bytes: &'a [u8],
     ) -> Pin<Box<dyn Future<Output = Result<ExecutionInstanceReport>> + Send + 'a>> {
         Box::pin(async move {
@@ -607,7 +606,7 @@ impl ExecutionBackend for QemuVmExecutionBackend {
                     spec.backend
                 );
             }
-            let lease_digest = lease.canonical_digest();
+            let lease_digest = auth.canonical_digest();
             let key = (spec.cell_id.clone(), spec.replica_id.clone());
 
             // Idempotency invariant: same (cell_id, replica_id, lease_digest) returns existing report.
@@ -688,9 +687,9 @@ impl ExecutionBackend for QemuVmExecutionBackend {
                 resource_key: spec.resource_key.clone(),
                 backend: BackendKind::Vm,
                 status: ExecutionStatus::Running,
-                lease_id: lease.lease_id.clone(),
+                lease_id: auth.authorization_id.clone(),
                 lease_digest,
-                fencing_epoch: lease.fencing_epoch,
+                fencing_epoch: auth.fencing_epoch,
                 started_at_ms: now_ms(),
                 stopped_at_ms: None,
                 exit_code: None,
