@@ -8,6 +8,7 @@
 
 use anyhow::{anyhow, Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use bytes::Bytes;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -129,7 +130,8 @@ pub async fn daemon_api_raw_with_headers(
         .await
 }
 
-/// Send an Ed25519-signed request with raw bytes (binary objects, L7 proxy, inference) over HTTPS or HTTP.
+/// Send an Ed25519-signed request with raw bytes (binary objects, L7 proxy, WAL replication, Wasm shards)
+/// returning a zero-copy `Bytes` slice directly over the received HTTP buffer!
 #[allow(clippy::too_many_arguments)]
 pub async fn daemon_api_bytes_signed_tls(
     method: &str,
@@ -141,7 +143,7 @@ pub async fn daemon_api_bytes_signed_tls(
     key_id: &str,
     privkey_b64: &str,
     tls: Option<&DaemonTlsClientConfig>,
-) -> Result<(u16, Vec<(String, String)>, Vec<u8>)> {
+) -> Result<(u16, Vec<(String, String)>, Bytes)> {
     let (canonical_path, canonical_query) = split_path_query(path_and_query);
     let headers = sign_api_request(
         key_id,
@@ -164,8 +166,8 @@ pub async fn daemon_api_bytes_signed_tls(
     .await
 }
 
-/// Send an HTTP/1.1 or HTTPS (TLS 1.3) request returning raw `(status_code, response_headers, body_bytes)`.
-/// Used for distributed binary blob transfers, cross-node L7 workload ingress proxying, and real HTTP inference.
+/// Send an HTTP/1.1 or HTTPS (TLS 1.3) request returning `(status_code, response_headers, Bytes)`.
+/// Transfers ownership of the read buffer into `Bytes` and slices past `\r\n\r\n` with ZERO body copy!
 #[allow(clippy::too_many_arguments)]
 pub async fn daemon_api_raw_bytes_tls(
     method: &str,
@@ -176,7 +178,7 @@ pub async fn daemon_api_raw_bytes_tls(
     auth_headers: Option<&ApiSignatureHeaders>,
     extra_headers: &[(String, String)],
     tls: Option<&DaemonTlsClientConfig>,
-) -> Result<(u16, Vec<(String, String)>, Vec<u8>)> {
+) -> Result<(u16, Vec<(String, String)>, Bytes)> {
     let raw_url = base_url.trim().trim_end_matches('/');
     let (use_tls, rest) = if let Some(r) = raw_url.strip_prefix("https://") {
         (true, r)
@@ -284,7 +286,7 @@ async fn exchange_http_bytes<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     head_bytes: &[u8],
     body_bytes: &[u8],
-) -> Result<(u16, Vec<(String, String)>, Vec<u8>)> {
+) -> Result<(u16, Vec<(String, String)>, Bytes)> {
     stream.write_all(head_bytes).await?;
     if !body_bytes.is_empty() {
         stream.write_all(body_bytes).await?;
@@ -297,35 +299,38 @@ async fn exchange_http_bytes<S: AsyncRead + AsyncWrite + Unpin>(
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
         .ok_or_else(|| anyhow!("Malformed HTTP response"))?;
-    let head = String::from_utf8_lossy(&raw[..sep]);
-    let mut lines = head.lines();
-    let status_line = lines.next().unwrap_or("");
-    let status_code: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(|| anyhow!("Malformed HTTP status line: {}", status_line))?;
+    let (status_code, resp_headers, is_chunked) = {
+        let head = String::from_utf8_lossy(&raw[..sep]);
+        let mut lines = head.lines();
+        let status_line = lines.next().unwrap_or("");
+        let status_code: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| anyhow!("Malformed HTTP status line: {}", status_line))?;
 
-    let mut resp_headers = Vec::new();
-    let mut is_chunked = false;
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            let key = k.trim().to_string();
-            let val = v.trim().to_string();
-            if key.eq_ignore_ascii_case("transfer-encoding")
-                && val.to_ascii_lowercase().contains("chunked")
-            {
-                is_chunked = true;
+        let mut resp_headers = Vec::new();
+        let mut is_chunked = false;
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                let key = k.trim().to_string();
+                let val = v.trim().to_string();
+                if key.eq_ignore_ascii_case("transfer-encoding")
+                    && val.to_ascii_lowercase().contains("chunked")
+                {
+                    is_chunked = true;
+                }
+                resp_headers.push((key, val));
             }
-            resp_headers.push((key, val));
         }
-    }
+        (status_code, resp_headers, is_chunked)
+    };
 
-    let body_slice = &raw[sep + 4..];
+    // Ownership transfer: move `raw` directly into `Bytes` and slice past `\r\n\r\n` with ZERO copy!
     let body_decoded = if is_chunked {
-        decode_chunked(body_slice)?
+        Bytes::from(decode_chunked(&raw[sep + 4..])?)
     } else {
-        body_slice.to_vec()
+        Bytes::from(raw).slice(sep + 4..)
     };
     Ok((status_code, resp_headers, body_decoded))
 }

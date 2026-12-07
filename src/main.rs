@@ -817,6 +817,59 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             return Ok(());
         }
+        "db" => {
+            let sub = args.get(2).map(|s| s.as_str()).unwrap_or("");
+            let api = parse_flag_value(&args[3..], "", "--api")
+                .unwrap_or_else(|| "http://127.0.0.1:8101".to_string());
+            let op = load_cli_operator_key(&args[3..])?;
+            let ns = parse_flag_value(&args[3..], "", "--ns").unwrap_or_else(|| "nexus".into());
+            let db = parse_flag_value(&args[3..], "", "--db").unwrap_or_else(|| "main".into());
+            let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+            match sub {
+                "query" | "sql" => {
+                    let surql = parse_flag_value(&args[3..], "-q", "--query").unwrap_or_else(|| {
+                        eprintln!("Missing required --query <surql>");
+                        std::process::exit(2);
+                    });
+                    let body = serde_json::json!({ "ns": ns, "db": db, "surql": surql });
+                    let (status, json) = rt.block_on(
+                        nexus_io::daemon::client::daemon_api_json_signed(
+                            "POST",
+                            &api,
+                            "/api/v1/db/query",
+                            Some(&body),
+                            &op.key_id,
+                            &op.ed25519_privkey,
+                        ),
+                    )?;
+                    println!("{}", serde_json::to_string_pretty(&json)?);
+                    if status != 200 {
+                        std::process::exit(1);
+                    }
+                }
+                "status" => {
+                    let (status, json) = rt.block_on(
+                        nexus_io::daemon::client::daemon_api_json_signed(
+                            "GET",
+                            &api,
+                            "/api/v1/db/status",
+                            None,
+                            &op.key_id,
+                            &op.ed25519_privkey,
+                        ),
+                    )?;
+                    println!("{}", serde_json::to_string_pretty(&json)?);
+                    if status != 200 {
+                        std::process::exit(1);
+                    }
+                }
+                _ => {
+                    eprintln!("Usage: nexus db <query|status> --api <url> --operator-key <op.key.json> [--ns nexus] [--db main] [--query <surql>]");
+                    std::process::exit(2);
+                }
+            }
+            return Ok(());
+        }
         "compute" => {
             let sub = args.get(2).map(|s| s.as_str()).unwrap_or("");
             let api = parse_flag_value(&args[3..], "", "--api")

@@ -31,15 +31,45 @@ struct LiveSub {
     tx: mpsc::Sender<LiveNotification>,
 }
 
+/// Captured mutation event emitted during staged leader execution for deterministic WAL replay.
+#[derive(Debug, Clone)]
+pub struct CapturedLiveEvent {
+    pub ns: String,
+    pub db: String,
+    pub table: String,
+    pub action: LiveAction,
+    pub result_bytes: Vec<u8>,
+}
+
 /// Zero-dependency in-process pub/sub broker for `LIVE SELECT [DIFF] ... [WHERE field = val]` and `KILL`.
 #[derive(Default)]
 pub struct LiveBroker {
     subs: Mutex<HashMap<String, LiveSub>>,
+    /// When `Some`, captures published events without notifying subscribers yet (used during
+    /// staged leader execution so events are only emitted after atomic WAL+data commit).
+    capture_buf: Mutex<Option<Vec<CapturedLiveEvent>>>,
 }
 
 impl LiveBroker {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Create a capture-only broker used while executing staged writes on `StagingOverlay`.
+    pub fn new_capturing() -> Self {
+        Self {
+            subs: Mutex::new(HashMap::new()),
+            capture_buf: Mutex::new(Some(Vec::new())),
+        }
+    }
+
+    /// Drain all captured mutation events in exact execution order.
+    pub fn take_captured(&self) -> Vec<CapturedLiveEvent> {
+        self.capture_buf
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .unwrap_or_default()
     }
 
     /// Register a new `LIVE SELECT` subscription on `(ns, db, table)`.
@@ -99,6 +129,19 @@ impl LiveBroker {
         before: Option<&Value>,
         result: &Value,
     ) {
+        if let Ok(mut cap) = self.capture_buf.lock() {
+            if let Some(ref mut buf) = *cap {
+                let result_bytes = crate::codec::encode_value(result);
+                buf.push(CapturedLiveEvent {
+                    ns: ns.to_string(),
+                    db: db.to_string(),
+                    table: table.to_string(),
+                    action,
+                    result_bytes,
+                });
+                return;
+            }
+        }
         let mut guard = self.subs.lock().unwrap();
         let mut dead = Vec::new();
         for (id, sub) in guard.iter() {

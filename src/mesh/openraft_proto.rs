@@ -192,16 +192,18 @@ pub struct DurableDeploymentState {
     pub developer_id: Option<String>,
 }
 
-/// Replicated application KV state entry (`/api/v1/data/{namespace}/{key}`).
+/// Lightweight control-plane directory entry for dynamically joined cluster members.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AppStateEntry {
-    pub namespace: String,
-    pub key: String,
-    pub value_b64: String,
-    pub content_type: String,
-    pub version: u64,
-    pub updated_at_ms: u64,
-    pub committed_index: u64,
+pub struct DynamicClusterNode {
+    pub node_id: String,
+    pub identity_id: String,
+    pub raft_node_id: u64,
+    pub mesh_addr: String,
+    pub raft_addr: String,
+    pub api_addr: String,
+    pub ed25519_pubkey: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iroh_endpoint_id: Option<String>,
 }
 
 /// Replicated distributed object metadata (`/api/v1/storage/{bucket}/{key}` & `/s3/{bucket}/{key}`).
@@ -473,18 +475,14 @@ pub enum NexusRaftCommand {
         cell_id: String,
         replica_id: String,
     },
-    /// Slice 1: Replicated application KV state PUT.
-    PutAppState {
-        namespace: String,
-        key: String,
-        value_b64: String,
-        content_type: String,
-        updated_at_ms: u64,
+    /// Control-plane pointer to a CAS-backed signed artifact bundle for autonomous healing.
+    RecordArtifactBackup {
+        workload_id: String,
+        backup_cid: String,
     },
-    /// Slice 1: Replicated application KV state DELETE.
-    DeleteAppState {
-        namespace: String,
-        key: String,
+    /// Control-plane registration of a dynamically joined cluster node directory entry.
+    RegisterClusterNode {
+        node: DynamicClusterNode,
     },
     /// Slice 1: Replicated distributed object storage metadata commit (HRW replica map + BLAKE3 CID).
     RecordObjectMetadata {
@@ -564,16 +562,13 @@ pub enum NexusRaftResponse {
         replica_id: String,
         removed: bool,
     },
-    AppStatePut {
-        namespace: String,
-        key: String,
-        version: u64,
-        committed_index: u64,
+    ArtifactBackupRecorded {
+        workload_id: String,
+        backup_cid: String,
     },
-    AppStateDeleted {
-        namespace: String,
-        key: String,
-        deleted: bool,
+    ClusterNodeRegistered {
+        node_id: String,
+        raft_node_id: u64,
     },
     ObjectRecorded {
         bucket: String,
@@ -629,9 +624,12 @@ pub struct NexusAppliedState {
     /// (after live migration / healing) still retain exact reservation provenance for clean teardown.
     #[serde(default)]
     pub reservations_by_intent: BTreeMap<String, DurableReservationEntry>,
-    /// Slice 1: Replicated application KV state (`"{namespace}/{key}"`).
+    /// Control-plane BLAKE3 CID pointers to CAS-replicated artifact backups for autonomous healing.
     #[serde(default)]
-    pub app_state: BTreeMap<String, AppStateEntry>,
+    pub artifact_backups: BTreeMap<String, String>,
+    /// Control-plane directory of dynamically joined cluster nodes.
+    #[serde(default)]
+    pub dynamic_cluster_nodes: BTreeMap<String, DynamicClusterNode>,
     /// Slice 1: Replicated distributed object storage metadata (`"{bucket}/{key}"`).
     #[serde(default)]
     pub storage_objects: BTreeMap<String, ReplicatedObjectMeta>,
@@ -1074,45 +1072,23 @@ impl NexusAppliedState {
                     removed,
                 }
             }
-            NexusRaftCommand::PutAppState {
-                namespace,
-                key,
-                value_b64,
-                content_type,
-                updated_at_ms,
+            NexusRaftCommand::RecordArtifactBackup {
+                workload_id,
+                backup_cid,
             } => {
-                let full_key = format!("{}/{}", namespace, key);
-                let next_ver = self
-                    .app_state
-                    .get(&full_key)
-                    .map(|e| e.version.saturating_add(1))
-                    .unwrap_or(1);
-                self.app_state.insert(
-                    full_key,
-                    AppStateEntry {
-                        namespace: namespace.clone(),
-                        key: key.clone(),
-                        value_b64: value_b64.clone(),
-                        content_type: content_type.clone(),
-                        version: next_ver,
-                        updated_at_ms: *updated_at_ms,
-                        committed_index: log_index,
-                    },
-                );
-                NexusRaftResponse::AppStatePut {
-                    namespace: namespace.clone(),
-                    key: key.clone(),
-                    version: next_ver,
-                    committed_index: log_index,
+                self.artifact_backups
+                    .insert(workload_id.clone(), backup_cid.clone());
+                NexusRaftResponse::ArtifactBackupRecorded {
+                    workload_id: workload_id.clone(),
+                    backup_cid: backup_cid.clone(),
                 }
             }
-            NexusRaftCommand::DeleteAppState { namespace, key } => {
-                let full_key = format!("{}/{}", namespace, key);
-                let deleted = self.app_state.remove(&full_key).is_some();
-                NexusRaftResponse::AppStateDeleted {
-                    namespace: namespace.clone(),
-                    key: key.clone(),
-                    deleted,
+            NexusRaftCommand::RegisterClusterNode { node } => {
+                self.dynamic_cluster_nodes
+                    .insert(node.node_id.clone(), node.clone());
+                NexusRaftResponse::ClusterNodeRegistered {
+                    node_id: node.node_id.clone(),
+                    raft_node_id: node.raft_node_id,
                 }
             }
             NexusRaftCommand::RecordObjectMetadata { meta } => {

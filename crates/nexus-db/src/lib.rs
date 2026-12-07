@@ -600,6 +600,263 @@ impl NexusDb {
         ctx.execute_all_detailed(&stmts)
     }
 
+    /// Returns `true` if any parsed SurrealQL statement mutates database state.
+    pub fn is_mutating_surql(surql: &str) -> Result<bool> {
+        let stmts = parse_surql(surql)?;
+        Ok(Self::needs_write_lock(&stmts))
+    }
+
+    /// Execute one or more SurrealQL statements on the authoritative primary:
+    /// - Pure reads execute directly against storage with zero WAL writes.
+    /// - Mutating statements stage against `StagingOverlay`, capture the exact deterministic
+    ///   binary `BatchOp` writeset + `LiveBroker` events, commit data + WAL frame atomically in
+    ///   ONE `redb` transaction stamped with `(term, lsn)`, emit local live notifications, and
+    ///   return `(outcomes, Some(binary_wal_frame))` for direct zero-copy replication to peers!
+    pub fn execute_wal_scoped_multi(
+        &self,
+        term: u64,
+        ns: &str,
+        db: &str,
+        surql: &str,
+        bindings: Vec<(String, Value)>,
+    ) -> Result<(Vec<StatementOutcome>, Option<Vec<u8>>)> {
+        let stmts = parse_surql(surql)?;
+        if !Self::needs_write_lock(&stmts) {
+            let outcomes = self.query_scoped_multi(ns, db, surql, bindings)?;
+            return Ok((outcomes, None));
+        }
+
+        let _write_guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (cur_term, cur_lsn) = self.storage.wal_head()?;
+        if term < cur_term {
+            anyhow::bail!(
+                "Refusing stale-term Nexus-DB write: term {} < local term {}",
+                term,
+                cur_term
+            );
+        }
+
+        let overlay = crate::storage::StagingOverlay::new(self.storage.as_ref());
+        let cap_live = LiveBroker::new_capturing();
+        let params: HashMap<String, Value> = bindings.into_iter().collect();
+        let mut ctx = ExecContext::new(
+            &overlay,
+            &cap_live,
+            sanitize_ident(ns),
+            sanitize_ident(db),
+            params,
+        );
+        #[cfg(feature = "ml")]
+        {
+            ctx.ml = Some(self.ml.as_ref());
+        }
+        if let Some(ref inv) = self.module_invoker {
+            ctx.module_invoker = Some(inv.as_ref());
+        }
+        let outcomes = ctx.execute_all_detailed(&stmts)?;
+        drop(ctx);
+
+        let ops = overlay.into_batch_ops();
+        let captured = cap_live.take_captured();
+        if ops.is_empty() {
+            return Ok((outcomes, None));
+        }
+
+        let next_lsn = cur_lsn.saturating_add(1);
+        let live_events: Vec<crate::replication::WalLiveEvent> = captured
+            .into_iter()
+            .map(|c| crate::replication::WalLiveEvent {
+                ns: c.ns,
+                db: c.db,
+                table: c.table,
+                action: c.action,
+                result_bytes: c.result_bytes,
+            })
+            .collect();
+        let frame = crate::replication::WalFrame {
+            term: term.max(cur_term),
+            lsn: next_lsn,
+            ops,
+            live_events,
+        };
+        let frame_bytes = frame.encode_binary();
+        self.storage
+            .commit_wal_frame(frame.term, frame.lsn, &frame_bytes, &frame.ops)?;
+
+        for ev in &frame.live_events {
+            if let Ok(val) = crate::codec::decode_value(&ev.result_bytes) {
+                self.live.publish(&ev.ns, &ev.db, &ev.table, ev.action, &val);
+            }
+        }
+        Ok((outcomes, Some(frame_bytes)))
+    }
+
+    /// Native raw-byte KV `put` directly into `PREFIX_CELL_KV` of `nexus_kv` (ZERO JSON, ZERO base64!),
+    /// atomically committing data + binary WAL frame under `(term, next_lsn)` and returning the frame.
+    pub fn kv_put_raw_wal(
+        &self,
+        term: u64,
+        ns: &str,
+        db: &str,
+        key: &str,
+        raw_value: Vec<u8>,
+    ) -> Result<(u64, Vec<u8>)> {
+        let _write_guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (cur_term, cur_lsn) = self.storage.wal_head()?;
+        if term < cur_term {
+            anyhow::bail!(
+                "Refusing stale-term Nexus-DB KV write: term {} < local term {}",
+                term,
+                cur_term
+            );
+        }
+        let raw_key = encode_key(PREFIX_CELL_KV, &[&sanitize_ident(ns), &sanitize_ident(db), key]);
+        let next_lsn = cur_lsn.saturating_add(1);
+        let frame = crate::replication::WalFrame {
+            term: term.max(cur_term),
+            lsn: next_lsn,
+            ops: vec![crate::storage::BatchOp::Put(raw_key, raw_value)],
+            live_events: Vec::new(),
+        };
+        let frame_bytes = frame.encode_binary();
+        self.storage
+            .commit_wal_frame(frame.term, frame.lsn, &frame_bytes, &frame.ops)?;
+        Ok((next_lsn, frame_bytes))
+    }
+
+    /// Native raw-byte KV `delete` directly from `PREFIX_CELL_KV` of `nexus_kv`,
+    /// atomically committing deletion + binary WAL frame.
+    pub fn kv_delete_raw_wal(
+        &self,
+        term: u64,
+        ns: &str,
+        db: &str,
+        key: &str,
+    ) -> Result<(bool, u64, Vec<u8>)> {
+        let _write_guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (cur_term, cur_lsn) = self.storage.wal_head()?;
+        if term < cur_term {
+            anyhow::bail!(
+                "Refusing stale-term Nexus-DB KV delete: term {} < local term {}",
+                term,
+                cur_term
+            );
+        }
+        let raw_key = encode_key(PREFIX_CELL_KV, &[&sanitize_ident(ns), &sanitize_ident(db), key]);
+        let existed = self.storage.get(&raw_key)?.is_some();
+        let next_lsn = cur_lsn.saturating_add(1);
+        let frame = crate::replication::WalFrame {
+            term: term.max(cur_term),
+            lsn: next_lsn,
+            ops: vec![crate::storage::BatchOp::Delete(raw_key)],
+            live_events: Vec::new(),
+        };
+        let frame_bytes = frame.encode_binary();
+        self.storage
+            .commit_wal_frame(frame.term, frame.lsn, &frame_bytes, &frame.ops)?;
+        Ok((existed, next_lsn, frame_bytes))
+    }
+
+    /// Native raw-byte KV `get` directly from `PREFIX_CELL_KV` (ZERO JSON deserialization).
+    pub fn kv_get_raw(&self, ns: &str, db: &str, key: &str) -> Result<Option<Vec<u8>>> {
+        let raw_key = encode_key(PREFIX_CELL_KV, &[&sanitize_ident(ns), &sanitize_ident(db), key]);
+        self.storage.get(&raw_key)
+    }
+
+    /// Zero-copy borrowed KV read executing `f` directly over `redb`'s mmap'd value slice!
+    pub fn kv_get_borrowed(
+        &self,
+        ns: &str,
+        db: &str,
+        key: &str,
+        f: &mut dyn FnMut(&[u8]),
+    ) -> Result<bool> {
+        let raw_key = encode_key(PREFIX_CELL_KV, &[&sanitize_ident(ns), &sanitize_ident(db), key]);
+        self.storage.get_borrowed(&raw_key, f)
+    }
+
+    /// Native raw-byte KV key listing in `(ns, db)` under optional prefix.
+    pub fn kv_list_raw(&self, ns: &str, db: &str, prefix: Option<&str>) -> Result<Vec<(String, Vec<u8>)>> {
+        let ns_clean = sanitize_ident(ns);
+        let db_clean = sanitize_ident(db);
+        let scan_pfx = encode_key(PREFIX_CELL_KV, &[&ns_clean, &db_clean]);
+        let entries = self.storage.scan_prefix(&scan_pfx)?;
+        let mut out = Vec::new();
+        for (k_bytes, v_bytes) in entries {
+            let tail = &k_bytes[scan_pfx.len()..];
+            let k_str =
+                String::from_utf8_lossy(tail.strip_suffix(&[0x00]).unwrap_or(tail)).to_string();
+            if let Some(p) = prefix {
+                if !k_str.starts_with(p) {
+                    continue;
+                }
+            }
+            out.push((k_str, v_bytes));
+        }
+        Ok(out)
+    }
+
+    /// Apply a raw binary `WalFrame` from the authoritative OpenRaft leader atomically to this
+    /// replica's `nexus_kv` + `nexus_wal` and fire local `LiveBroker` (`LIVE SELECT`) subscribers!
+    pub fn apply_wal_frame_bytes(
+        &self,
+        frame_bytes: &[u8],
+    ) -> Result<crate::replication::WalApplyStatus> {
+        let frame = crate::replication::WalFrame::decode_binary(frame_bytes)?;
+        let _write_guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (cur_term, cur_lsn) = self.storage.wal_head()?;
+        if frame.term < cur_term {
+            anyhow::bail!(
+                "Rejected stale-term WAL frame: frame.term={} < local_term={}",
+                frame.term,
+                cur_term
+            );
+        }
+        if frame.lsn <= cur_lsn {
+            return Ok(crate::replication::WalApplyStatus::AlreadyApplied {
+                local_lsn: cur_lsn,
+            });
+        }
+        if frame.lsn > cur_lsn.saturating_add(1) {
+            return Ok(crate::replication::WalApplyStatus::Gap {
+                expected_lsn: cur_lsn.saturating_add(1),
+                received_lsn: frame.lsn,
+            });
+        }
+        self.storage
+            .commit_wal_frame(frame.term, frame.lsn, frame_bytes, &frame.ops)?;
+        for ev in &frame.live_events {
+            if let Ok(val) = crate::codec::decode_value(&ev.result_bytes) {
+                self.live.publish(&ev.ns, &ev.db, &ev.table, ev.action, &val);
+            }
+        }
+        Ok(crate::replication::WalApplyStatus::Applied {
+            term: frame.term,
+            lsn: frame.lsn,
+        })
+    }
+
+    /// Return this replica's durable `(term, lsn)` WAL head.
+    pub fn wal_head(&self) -> Result<(u64, u64)> {
+        self.storage.wal_head()
+    }
+
+    /// Read persisted raw binary WAL frames strictly after `after_lsn`.
+    pub fn read_wal_since(&self, after_lsn: u64, limit: usize) -> Result<Vec<(u64, Vec<u8>)>> {
+        self.storage.read_wal_since(after_lsn, limit)
+    }
+
+    /// Export a compact binary snapshot of `(term, lsn, all nexus_kv entries)`.
+    pub fn export_binary_snapshot(&self) -> Result<Vec<u8>> {
+        self.storage.export_binary_snapshot()
+    }
+
+    /// Atomically install a compact binary snapshot on a joining or lagging replica.
+    pub fn install_binary_snapshot(&self, snapshot_bytes: &[u8]) -> Result<(u64, u64)> {
+        let _write_guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.storage.install_binary_snapshot(snapshot_bytes)
+    }
+
     /// Fast-path KV `get(key)` in `(ns, db)`.
     pub fn kv_get(&self, ns: &str, db: &str, key: &str) -> Result<Option<Value>> {
         let raw_key = encode_key(PREFIX_CELL_KV, &[&sanitize_ident(ns), &sanitize_ident(db), key]);

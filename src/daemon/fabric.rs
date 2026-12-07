@@ -17,7 +17,6 @@
 //!     onboarding (`POST /api/v1/cluster/join`, `GET /api/v1/cluster/members`).
 
 use anyhow::Result;
-use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use bytes::Bytes;
 use salvo::http::header::{HeaderName, HeaderValue};
 use salvo::prelude::*;
@@ -30,6 +29,9 @@ use crate::compute::telemetry::NodeResources;
 use crate::daemon::compute_econ::{
     commit_economic_usage_event, select_best_node_4d, EconomicMeterInput, PlacementQuery,
 };
+use crate::daemon::nexus_db_plane::{
+    sync_follower_nexus_db_once, sync_system_tables_to_nexus_db,
+};
 use crate::daemon::{
     authenticate_node_peer, authenticate_operator, client, extract_sig_headers,
     maybe_forward_mutation_to_leader, parse_backend_kind, render_auth_error, BootstrapNodeEntry,
@@ -37,8 +39,9 @@ use crate::daemon::{
 };
 use crate::execution::{BackendKind, NodeCapabilities};
 use crate::mesh::openraft_proto::{
-    DispatchIntentState, DurableIntentSpec, EconomicEventKind, NexusRaftCommand, NexusRaftNode,
-    NexusRaftResponse, QuorumFreshnessStatus, ReplicatedObjectMeta,
+    DispatchIntentState, DurableIntentSpec, DynamicClusterNode, EconomicEventKind,
+    NexusRaftCommand, NexusRaftNode, NexusRaftResponse, QuorumFreshnessStatus,
+    ReplicatedObjectMeta,
 };
 use crate::security::{now_ms, ApiAuthError, KeyRegistryEntry, OperatorRole};
 use crate::storage::blob_bridge::select_hrw_replicas;
@@ -248,10 +251,9 @@ pub async fn fetch_verified_blob_cluster(
         {
             let actual = blake3::hash(&body).to_hex().to_string();
             if actual == cid {
-                let bytes = Bytes::from(body);
-                // Cache verified blob locally for future fast reads
-                let _ = st.cas.put_verified_blob(bucket, "blobs/", bytes.clone()).await;
-                return Ok((bytes, nid));
+                // Zero-copy ownership transfer: `body` is already a `Bytes` slice from the HTTP buffer!
+                let _ = st.cas.put_verified_blob(bucket, "blobs/", body.clone()).await;
+                return Ok((body, nid));
             }
         }
     }
@@ -370,8 +372,10 @@ pub async fn api_storage_put(req: &mut Request, depot: &mut Depot, res: &mut Res
         return;
     }
 
-    let size_bytes = body_bytes.len() as u64;
-    let cid = blake3::hash(&body_bytes).to_hex().to_string();
+    // Single ownership transfer into `Bytes` — all local + remote replicas share via O(1) refcount!
+    let payload = Bytes::from(body_bytes);
+    let size_bytes = payload.len() as u64;
+    let cid = blake3::hash(&payload).to_hex().to_string();
     let hrw_key = format!("{}/{}", bucket, key);
     let healthy_ids = st.healthy_node_ids_sorted();
     let rf = st.storage_replication_factor.max(1).min(healthy_ids.len().max(1));
@@ -388,7 +392,7 @@ pub async fn api_storage_put(req: &mut Request, depot: &mut Depot, res: &mut Res
         if *target_id == st.node_id {
             if st
                 .cas
-                .put_verified_blob(&bucket, "blobs/", Bytes::from(body_bytes.clone()))
+                .put_verified_blob(&bucket, "blobs/", payload.clone())
                 .await
                 .is_ok()
             {
@@ -402,7 +406,7 @@ pub async fn api_storage_put(req: &mut Request, depot: &mut Depot, res: &mut Res
                 &url,
                 &path,
                 Some("application/octet-stream"),
-                &body_bytes,
+                &payload,
                 &[],
                 &node_kid,
                 &node_sk,
@@ -419,7 +423,7 @@ pub async fn api_storage_put(req: &mut Request, depot: &mut Depot, res: &mut Res
     if stored_replicas.is_empty() {
         if let Err(e) = st
             .cas
-            .put_verified_blob(&bucket, "blobs/", Bytes::from(body_bytes.clone()))
+            .put_verified_blob(&bucket, "blobs/", payload)
             .await
         {
             res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
@@ -638,215 +642,7 @@ pub async fn api_storage_list(req: &mut Request, depot: &mut Depot, res: &mut Re
 }
 
 // =============================================================================
-// 2. Slice 1B — OpenRaft-Replicated Application KV State (`/api/v1/data/...`)
-// =============================================================================
-
-#[handler]
-pub async fn api_data_put(req: &mut Request, depot: &mut Depot, res: &mut Response) {
-    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
-    match maybe_forward_raw_mutation_to_leader(req, &st, res).await {
-        Ok(Some(())) => return,
-        Ok(None) => {}
-        Err(err) => {
-            render_auth_error(res, err);
-            return;
-        }
-    }
-    let content_type = req
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("application/json")
-        .to_string();
-    let Some((_principal, body_bytes)) =
-        authenticate_operator(req, &st, OperatorRole::Deployer, true, res).await
-    else {
-        return;
-    };
-    let namespace = req.param::<String>("namespace").unwrap_or_default();
-    let key = req.param::<String>("key").unwrap_or_default();
-    if namespace.is_empty() || key.is_empty() {
-        res.status_code(StatusCode::BAD_REQUEST);
-        res.render(Json(
-            serde_json::json!({ "error": "Both namespace and key are required" }),
-        ));
-        return;
-    }
-    let value_b64 = B64.encode(&body_bytes);
-    match st
-        .openraft
-        .raft
-        .client_write(NexusRaftCommand::PutAppState {
-            namespace: namespace.clone(),
-            key: key.clone(),
-            value_b64,
-            content_type,
-            updated_at_ms: now_ms(),
-        })
-        .await
-    {
-        Ok(wr) => match wr.data {
-            NexusRaftResponse::AppStatePut {
-                version,
-                committed_index,
-                ..
-            } => res.render(Json(serde_json::json!({
-                "ok": true,
-                "namespace": namespace,
-                "key": key,
-                "version": version,
-                "committed_index": committed_index
-            }))),
-            other => {
-                res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-                res.render(Json(serde_json::json!({ "error": format!("{:?}", other) })));
-            }
-        },
-        Err(e) => {
-            res.status_code(StatusCode::SERVICE_UNAVAILABLE);
-            res.render(Json(serde_json::json!({ "error": e.to_string() })));
-        }
-    }
-}
-
-#[handler]
-pub async fn api_data_get(req: &mut Request, depot: &mut Depot, res: &mut Response) {
-    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
-    if authenticate_operator(req, &st, OperatorRole::ReadOnly, false, res)
-        .await
-        .is_none()
-    {
-        return;
-    }
-    let namespace = req.param::<String>("namespace").unwrap_or_default();
-    let key = req.param::<String>("key").unwrap_or_default();
-    let full_key = format!("{}/{}", namespace, key);
-    match st.openraft.state_machine.read_applied_state() {
-        Ok((_, applied)) => match applied.app_state.get(&full_key) {
-            Some(entry) => {
-                let raw = B64.decode(&entry.value_b64).unwrap_or_default();
-                let parsed: serde_json::Value = serde_json::from_slice(&raw)
-                    .unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(&raw).to_string()));
-                res.render(Json(serde_json::json!({
-                    "ok": true,
-                    "namespace": entry.namespace,
-                    "key": entry.key,
-                    "value": parsed,
-                    "value_b64": entry.value_b64,
-                    "content_type": entry.content_type,
-                    "version": entry.version,
-                    "updated_at_ms": entry.updated_at_ms,
-                    "committed_index": entry.committed_index
-                })));
-            }
-            None => {
-                res.status_code(StatusCode::NOT_FOUND);
-                res.render(Json(serde_json::json!({
-                    "error": format!("App state '{}/{}' not found", namespace, key)
-                })));
-            }
-        },
-        Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(serde_json::json!({ "error": e.to_string() })));
-        }
-    }
-}
-
-#[handler]
-pub async fn api_data_delete(req: &mut Request, depot: &mut Depot, res: &mut Response) {
-    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
-    match maybe_forward_mutation_to_leader(req, &st, res).await {
-        Ok(Some(())) => return,
-        Ok(None) => {}
-        Err(err) => {
-            render_auth_error(res, err);
-            return;
-        }
-    }
-    if authenticate_operator(req, &st, OperatorRole::Deployer, true, res)
-        .await
-        .is_none()
-    {
-        return;
-    }
-    let namespace = req.param::<String>("namespace").unwrap_or_default();
-    let key = req.param::<String>("key").unwrap_or_default();
-    match st
-        .openraft
-        .raft
-        .client_write(NexusRaftCommand::DeleteAppState {
-            namespace: namespace.clone(),
-            key: key.clone(),
-        })
-        .await
-    {
-        Ok(wr) => match wr.data {
-            NexusRaftResponse::AppStateDeleted { deleted, .. } => {
-                res.render(Json(serde_json::json!({
-                    "ok": true,
-                    "namespace": namespace,
-                    "key": key,
-                    "deleted": deleted
-                })));
-            }
-            other => {
-                res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-                res.render(Json(serde_json::json!({ "error": format!("{:?}", other) })));
-            }
-        },
-        Err(e) => {
-            res.status_code(StatusCode::SERVICE_UNAVAILABLE);
-            res.render(Json(serde_json::json!({ "error": e.to_string() })));
-        }
-    }
-}
-
-#[handler]
-pub async fn api_data_list(req: &mut Request, depot: &mut Depot, res: &mut Response) {
-    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
-    if authenticate_operator(req, &st, OperatorRole::ReadOnly, false, res)
-        .await
-        .is_none()
-    {
-        return;
-    }
-    let namespace = req.param::<String>("namespace").unwrap_or_default();
-    match st.openraft.state_machine.read_applied_state() {
-        Ok((_, applied)) => {
-            let entries: Vec<serde_json::Value> = applied
-                .app_state
-                .values()
-                .filter(|e| e.namespace == namespace)
-                .map(|e| {
-                    let raw = B64.decode(&e.value_b64).unwrap_or_default();
-                    let val: serde_json::Value = serde_json::from_slice(&raw)
-                        .unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(&raw).to_string()));
-                    serde_json::json!({
-                        "key": e.key,
-                        "value": val,
-                        "version": e.version,
-                        "updated_at_ms": e.updated_at_ms,
-                        "committed_index": e.committed_index
-                    })
-                })
-                .collect();
-            res.render(Json(serde_json::json!({
-                "ok": true,
-                "namespace": namespace,
-                "count": entries.len(),
-                "entries": entries
-            })));
-        }
-        Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(serde_json::json!({ "error": e.to_string() })));
-        }
-    }
-}
-
-// =============================================================================
-// 3. Slice 1C — Cross-Node L7 Workload Ingress (`/apps/{cell_id}[/{**rest}]`)
+// 2. Slice 1B — Cross-Node L7 Workload Ingress (`/apps/{cell_id}[/{**rest}]`)
 // =============================================================================
 
 async fn serve_or_proxy_app_request(
@@ -1244,6 +1040,10 @@ pub async fn poll_peer_health_and_heal_once(st: &Arc<DaemonState>) -> Result<usi
         slot.recompute_uptime_bps();
     }
 
+    // 2b. Synchronize follower Nexus-DB WAL/snapshot & update `nexus::system` infrastructure tables!
+    let _ = sync_follower_nexus_db_once(st).await;
+    sync_system_tables_to_nexus_db(st);
+
     // 3. Autonomous Healing (ONLY on FreshLeader!)
     let freshness = st.openraft.check_freshness(st.freshness_max_stale_ms).await;
     if !matches!(freshness, Ok(QuorumFreshnessStatus::FreshLeader { .. })) {
@@ -1407,38 +1207,34 @@ async fn replicate_artifact_for_reschedule(
     let node_sk = st.current_privkey();
     let target_url = st.peer_api_url(target_api_addr);
 
-    // 1. Prefer the backed-up signed `PublishArtifactRequest` bundle if recorded in `app_state`
-    let backup_key = format!("_sys_artifact_backup/{}", workload_id);
+    // 1. Prefer the backed-up signed `PublishArtifactRequest` bundle pointer in `artifact_backups`
     if let Ok((_, applied)) = st.openraft.state_machine.read_applied_state() {
-        if let Some(entry) = applied.app_state.get(&backup_key) {
-            if let Ok(cid_bytes) = B64.decode(&entry.value_b64) {
-                let backup_cid = String::from_utf8_lossy(&cid_bytes).trim().to_string();
-                if let Ok((bundle_bytes, _)) =
-                    fetch_verified_blob_cluster(st, ARTIFACT_BACKUP_BUCKET, &backup_cid, &[]).await
+        if let Some(backup_cid) = applied.artifact_backups.get(workload_id) {
+            if let Ok((bundle_bytes, _)) =
+                fetch_verified_blob_cluster(st, ARTIFACT_BACKUP_BUCKET, backup_cid, &[]).await
+            {
+                if let Ok(pub_req) =
+                    serde_json::from_slice::<PublishArtifactRequest>(&bundle_bytes)
                 {
-                    if let Ok(pub_req) =
-                        serde_json::from_slice::<PublishArtifactRequest>(&bundle_bytes)
-                    {
-                        let (status, resp) = client::daemon_api_json_signed_tls(
-                            "POST",
-                            &target_url,
-                            "/mesh/v1/artifacts/replicate",
-                            Some(&serde_json::to_value(&pub_req)?),
-                            &node_kid,
-                            &node_sk,
-                            st.tls_client.as_ref(),
-                        )
-                        .await?;
-                        if status == 200 {
-                            return Ok(());
-                        }
-                        anyhow::bail!(
-                            "Artifact replicate to '{}' returned HTTP {}: {}",
-                            target_url,
-                            status,
-                            resp
-                        );
+                    let (status, resp) = client::daemon_api_json_signed_tls(
+                        "POST",
+                        &target_url,
+                        "/mesh/v1/artifacts/replicate",
+                        Some(&serde_json::to_value(&pub_req)?),
+                        &node_kid,
+                        &node_sk,
+                        st.tls_client.as_ref(),
+                    )
+                    .await?;
+                    if status == 200 {
+                        return Ok(());
                     }
+                    anyhow::bail!(
+                        "Artifact replicate to '{}' returned HTTP {}: {}",
+                        target_url,
+                        status,
+                        resp
+                    );
                 }
             }
         }
@@ -1877,20 +1673,23 @@ pub async fn api_cluster_join(req: &mut Request, depot: &mut Depot, res: &mut Re
     };
     st.register_dynamic_node(bootstrap_entry.clone());
 
-    // Record dynamic node directory entry in OpenRaft app_state so followers discover it too!
-    if let Ok(entry_json) = serde_json::to_vec(&bootstrap_entry) {
-        let _ = st
-            .openraft
-            .raft
-            .client_write(NexusRaftCommand::PutAppState {
-                namespace: "_sys_cluster_nodes".to_string(),
-                key: payload.node_id.clone(),
-                value_b64: B64.encode(entry_json),
-                content_type: "application/json".to_string(),
-                updated_at_ms: now_ms(),
-            })
-            .await;
-    }
+    // Record dynamic cluster member directory entry in OpenRaft control plane so followers discover it!
+    let _ = st
+        .openraft
+        .raft
+        .client_write(NexusRaftCommand::RegisterClusterNode {
+            node: DynamicClusterNode {
+                node_id: payload.node_id.clone(),
+                identity_id: payload.identity_id.clone(),
+                raft_node_id: payload.raft_node_id,
+                mesh_addr: payload.mesh_addr.clone(),
+                raft_addr: payload.raft_addr.clone(),
+                api_addr: payload.api_addr.clone(),
+                ed25519_pubkey: payload.ed25519_pubkey.clone(),
+                iroh_endpoint_id: payload.iroh_endpoint_id.clone(),
+            },
+        })
+        .await;
 
     // 2. Add as OpenRaft learner (blocking=true so log catches up), and optionally promote to voter
     let raft_node = NexusRaftNode {

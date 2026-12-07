@@ -20,11 +20,15 @@ path = "src/lib.rs"
 default = ["core", "exec-wasm"]
 
 # Pure fabric participant (ADR-001): identity, IAM, mesh consensus & fencing,
-# NodeCapacityAuthority, CasStore + BlobBridge, Nexus-DB (core+auth+cbor), UxGateway.
+# NodeCapacityAuthority, CasStore + BlobBridge, Nexus-DB (core+auth+cbor+fts+vector+graphql+gql — 0 extra crates!).
 # Empirically ZERO Wasmtime/Cranelift crates!
 core = [
     "db-auth",
     "db-cbor",
+    "db-fts",
+    "db-vector",
+    "db-graphql",
+    "db-gql",
     "dep:sha2",
     "dep:rustls",
     "dep:tokio-rustls",

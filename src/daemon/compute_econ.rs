@@ -21,6 +21,7 @@
 
 use anyhow::{anyhow, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use bytes::Bytes;
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -520,6 +521,18 @@ async fn handle_parallel_wasm_map(
         }
     };
 
+    // ZCZS boundary: decode base64 ONCE at the ingress JSON API boundary into a single shared `Bytes`
+    // buffer; every internal mesh shard dispatch shares via O(1) refcount and sends raw binary
+    // `application/octet-stream` directly to worker nodes (ZERO base64/JSON wrapping on the mesh!).
+    let wasm_bytes = match B64.decode(&wasm_b64) {
+        Ok(b) => Bytes::from(b),
+        Err(e) => {
+            res.status_code(StatusCode::BAD_REQUEST);
+            res.render(Json(serde_json::json!({ "error": format!("Invalid wasm_b64: {}", e) })));
+            return;
+        }
+    };
+
     let worker_entries: Vec<BootstrapNodeEntry> = workers.iter().map(|(e, _, _)| e.clone()).collect();
     let started = Instant::now();
     let mut join_set = tokio::task::JoinSet::new();
@@ -528,18 +541,17 @@ async fn handle_parallel_wasm_map(
         let st_c = st.clone();
         let workers_c = worker_entries.clone();
         let jid_c = job_id.clone();
-        let wasm_c = wasm_b64.clone();
+        let wasm_share = wasm_bytes.clone(); // O(1) atomic refcount share — zero byte copy!
         let entry_c = entrypoint.clone();
         join_set.spawn(async move {
             let node_kid = st_c.current_node_key_id();
             let node_sk = st_c.current_privkey();
-            let req_body = serde_json::to_value(MeshRunWasmShardRequest {
-                job_id: jid_c,
-                shard_index: idx,
-                input: input_val,
-                wasm_b64: wasm_c,
-                entrypoint: entry_c,
-            })?;
+            let extra_hdrs = vec![
+                ("X-Nexus-Job-Id".to_string(), jid_c),
+                ("X-Nexus-Shard-Index".to_string(), idx.to_string()),
+                ("X-Nexus-Shard-Input".to_string(), input_val.to_string()),
+                ("X-Nexus-Entrypoint".to_string(), entry_c),
+            ];
 
             // Round-robin primary assignment with automatic failover across remaining healthy workers!
             let total_w = workers_c.len();
@@ -547,27 +559,29 @@ async fn handle_parallel_wasm_map(
             for attempt in 0..total_w {
                 let target = &workers_c[(idx + attempt) % total_w];
                 let url = st_c.peer_api_url(&target.api_addr);
-                match client::daemon_api_json_signed_tls(
+                match client::daemon_api_bytes_signed_tls(
                     "POST",
                     &url,
                     "/mesh/v1/compute/run-shard",
-                    Some(&req_body),
+                    Some("application/octet-stream"),
+                    &wasm_share,
+                    &extra_hdrs,
                     &node_kid,
                     &node_sk,
                     st_c.tls_client.as_ref(),
                 )
                 .await
                 {
-                    Ok((200, val)) => {
-                        let parsed: MeshRunWasmShardResponse = serde_json::from_value(val)?;
+                    Ok((200, _, resp_bytes)) => {
+                        let parsed: MeshRunWasmShardResponse = serde_json::from_slice(&resp_bytes)?;
                         return Ok(parsed);
                     }
-                    Ok((status, val)) => {
+                    Ok((status, _, resp_bytes)) => {
                         last_err = anyhow!(
                             "Worker '{}' returned HTTP {}: {}",
                             target.node_id,
                             status,
-                            val
+                            String::from_utf8_lossy(&resp_bytes)
                         );
                     }
                     Err(e) => {
@@ -822,31 +836,80 @@ async fn handle_inference_job(
 #[handler]
 pub async fn mesh_compute_run_shard(req: &mut Request, depot: &mut Depot, res: &mut Response) {
     let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    let content_type = req
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream")
+        .to_ascii_lowercase();
+    let hdr_job_id = req
+        .headers()
+        .get("x-nexus-job-id")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    let hdr_shard_idx = req
+        .headers()
+        .get("x-nexus-shard-index")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<usize>().ok());
+    let hdr_input = req
+        .headers()
+        .get("x-nexus-shard-input")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<i32>().ok());
+    let hdr_entry = req
+        .headers()
+        .get("x-nexus-entrypoint")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+
     let Some((_caller_kid, raw_body)) = authenticate_node_peer(req, &st, false, res).await else {
         return;
     };
-    let payload: MeshRunWasmShardRequest = match serde_json::from_slice(&raw_body) {
-        Ok(p) => p,
-        Err(e) => {
-            res.status_code(StatusCode::BAD_REQUEST);
-            res.render(Json(serde_json::json!({ "error": e.to_string() })));
-            return;
-        }
-    };
-    let wasm_bytes = match B64.decode(&payload.wasm_b64) {
-        Ok(b) => b,
-        Err(e) => {
-            res.status_code(StatusCode::BAD_REQUEST);
-            res.render(Json(serde_json::json!({ "error": format!("Invalid wasm_b64: {}", e) })));
-            return;
-        }
-    };
+
+    // Prefer native ZCZS raw binary `application/octet-stream` (zero JSON/base64!); retain JSON
+    // decoding only if an external JSON caller posts `application/json`.
+    let (job_id, shard_index, input, entrypoint, wasm_bytes) =
+        if content_type.contains("application/json") {
+            let payload: MeshRunWasmShardRequest = match serde_json::from_slice(&raw_body) {
+                Ok(p) => p,
+                Err(e) => {
+                    res.status_code(StatusCode::BAD_REQUEST);
+                    res.render(Json(serde_json::json!({ "error": e.to_string() })));
+                    return;
+                }
+            };
+            let decoded = match B64.decode(&payload.wasm_b64) {
+                Ok(b) => b,
+                Err(e) => {
+                    res.status_code(StatusCode::BAD_REQUEST);
+                    res.render(Json(
+                        serde_json::json!({ "error": format!("Invalid wasm_b64: {}", e) }),
+                    ));
+                    return;
+                }
+            };
+            (
+                payload.job_id,
+                payload.shard_index,
+                payload.input,
+                payload.entrypoint,
+                decoded,
+            )
+        } else {
+            (
+                hdr_job_id.unwrap_or_else(|| "shard-job".to_string()),
+                hdr_shard_idx.unwrap_or(0),
+                hdr_input.unwrap_or(0),
+                hdr_entry.unwrap_or_else(default_wasm_shard_entry),
+                raw_body,
+            )
+        };
 
     let started = Instant::now();
     #[cfg(feature = "exec-wasm")]
     {
-        let entrypoint = payload.entrypoint.clone();
-        let input = payload.input;
+        let entrypoint_c = entrypoint.clone();
         let exec_res = tokio::task::spawn_blocking(move || -> Result<(i32, u64)> {
             let mut cfg = wasmtime::Config::new();
             cfg.consume_fuel(true);
@@ -864,23 +927,25 @@ pub async fn mesh_compute_run_shard(req: &mut Request, depot: &mut Depot, res: &
                 .instantiate(&mut store, &module)
                 .map_err(|e| anyhow!("Wasmtime instantiate error: {}", e))?;
 
-            let output = if let Ok(f) = instance.get_typed_func::<i32, i32>(&mut store, &entrypoint)
-            {
-                f.call(&mut store, input)
-                    .map_err(|e| anyhow!("Wasmtime '{}' trapped: {}", entrypoint, e))?
-            } else if let Ok(f) = instance.get_typed_func::<(), i32>(&mut store, &entrypoint) {
-                f.call(&mut store, ())
-                    .map_err(|e| anyhow!("Wasmtime '{}' trapped: {}", entrypoint, e))?
-            } else if let Ok(f) = instance.get_typed_func::<(), ()>(&mut store, &entrypoint) {
-                f.call(&mut store, ())
-                    .map_err(|e| anyhow!("Wasmtime '{}' trapped: {}", entrypoint, e))?;
-                0
-            } else {
-                anyhow::bail!(
-                    "Wasm module does not export compatible shard function '{}'",
-                    entrypoint
-                );
-            };
+            let output =
+                if let Ok(f) = instance.get_typed_func::<i32, i32>(&mut store, &entrypoint_c) {
+                    f.call(&mut store, input)
+                        .map_err(|e| anyhow!("Wasmtime '{}' trapped: {}", entrypoint_c, e))?
+                } else if let Ok(f) = instance.get_typed_func::<(), i32>(&mut store, &entrypoint_c)
+                {
+                    f.call(&mut store, ())
+                        .map_err(|e| anyhow!("Wasmtime '{}' trapped: {}", entrypoint_c, e))?
+                } else if let Ok(f) = instance.get_typed_func::<(), ()>(&mut store, &entrypoint_c)
+                {
+                    f.call(&mut store, ())
+                        .map_err(|e| anyhow!("Wasmtime '{}' trapped: {}", entrypoint_c, e))?;
+                    0
+                } else {
+                    anyhow::bail!(
+                        "Wasm module does not export compatible shard function '{}'",
+                        entrypoint_c
+                    );
+                };
             let remaining = store.get_fuel().unwrap_or(0);
             let consumed = initial_fuel.saturating_sub(remaining);
             Ok((output, consumed))
@@ -891,9 +956,9 @@ pub async fn mesh_compute_run_shard(req: &mut Request, depot: &mut Depot, res: &
             Ok(Ok((output, fuel_consumed))) => {
                 res.render(Json(MeshRunWasmShardResponse {
                     ok: true,
-                    job_id: payload.job_id,
-                    shard_index: payload.shard_index,
-                    input: payload.input,
+                    job_id,
+                    shard_index,
+                    input,
                     output,
                     executed_on: st.node_id.clone(),
                     duration_ms: started.elapsed().as_millis() as u64,
@@ -912,7 +977,7 @@ pub async fn mesh_compute_run_shard(req: &mut Request, depot: &mut Depot, res: &
     }
     #[cfg(not(feature = "exec-wasm"))]
     {
-        let _ = (wasm_bytes, started);
+        let _ = (job_id, shard_index, input, entrypoint, wasm_bytes, started);
         res.status_code(StatusCode::NOT_IMPLEMENTED);
         res.render(Json(serde_json::json!({
             "error": format!("Node '{}' was compiled without `exec-wasm`", st.node_id)

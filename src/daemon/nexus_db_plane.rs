@@ -1,0 +1,1122 @@
+//! Native Multi-Model `NexusDb` Plane for `NexusNodeDaemon` (Unified DB + ZCZS Binary WAL Replication).
+//!
+//! Architectural boundaries (strictly enforced):
+//! - **One unified multi-model database (`NexusDb`)**: Native KV (`PREFIX_CELL_KV`), documents,
+//!   relational tables/indexes, native graph edges (`RELATE` / `->edge->`), full-text search,
+//!   HNSW vector search, `DEFINE API`, GraphQL, ISO GQL, `SHOW CHANGES`, `LIVE SELECT`, and
+//!   `nexus::system` infrastructure tables ALL live inside one persistent `NexusDb` (`nexus.db`).
+//! - **OpenRaft** supplies authoritative leadership, monotonic `term`, cluster membership, and
+//!   fencing — ZERO OpenRaft log round trips per database write!
+//! - **`NexusDb` owns its own native durable WAL (`nexus_wal`)** committed atomically with `nexus_kv`
+//!   in ONE `redb` transaction, replicated across nodes using raw binary `Bytes` frames (`NXDBWAL1`
+//!   / `NXDBWLB1` / `NXDBSNAP`) with zero JSON/base64 payload wrapping!
+
+use anyhow::{anyhow, Result};
+use bytes::Bytes;
+use nexus_db::replication::{decode_wal_batch_borrowed, encode_wal_batch, WalApplyStatus};
+use nexus_db::{NexusDb, Value as DbValue};
+use salvo::http::header::{HeaderName, HeaderValue};
+use salvo::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::daemon::fabric::maybe_forward_raw_mutation_to_leader;
+use crate::daemon::{
+    authenticate_node_peer, authenticate_operator, client, maybe_forward_mutation_to_leader,
+    render_auth_error, verify_caller_is_current_raft_leader, DaemonState,
+};
+use crate::mesh::openraft_proto::QuorumFreshnessStatus;
+use crate::security::OperatorRole;
+
+// =============================================================================
+// 1. Term-Fenced Binary WAL Replication & Catch-Up Sync (ZCZS Raw Bytes)
+// =============================================================================
+
+/// Replicate a single raw binary `WalFrame` (`Bytes` — O(1) refcount share across peer tasks,
+/// ZERO per-peer payload copy, ZERO JSON/base64!) from the OpenRaft leader to all healthy peers.
+/// Waits for majority quorum acknowledgment before returning!
+pub async fn replicate_wal_frame_to_quorum(st: &Arc<DaemonState>, frame: Bytes) -> Result<usize> {
+    let all_nodes = st.all_known_nodes();
+    let total_nodes = all_nodes.len().max(1);
+    let required_acks = (total_nodes / 2) + 1; // Includes self (1 local durable commit already succeeded)
+
+    let mut acks = 1usize;
+    if total_nodes <= 1 {
+        return Ok(acks);
+    }
+
+    let node_kid = st.current_node_key_id();
+    let node_sk = st.current_privkey();
+    let mut join_set = tokio::task::JoinSet::new();
+
+    for entry in all_nodes {
+        if entry.node_id == st.node_id {
+            continue;
+        }
+        let frame_share = frame.clone(); // O(1) atomic refcount bump — zero byte copy!
+        let url = st.peer_api_url(&entry.api_addr);
+        let kid = node_kid.clone();
+        let sk = node_sk.clone();
+        let tls = st.tls_client.clone();
+        let nid = entry.node_id.clone();
+        join_set.spawn(async move {
+            let res = tokio::time::timeout(
+                Duration::from_millis(2500),
+                client::daemon_api_bytes_signed_tls(
+                    "POST",
+                    &url,
+                    "/mesh/v1/db/wal",
+                    Some("application/octet-stream"),
+                    &frame_share,
+                    &[],
+                    &kid,
+                    &sk,
+                    tls.as_ref(),
+                ),
+            )
+            .await;
+            match res {
+                Ok(Ok((200, _, _))) => Ok(nid),
+                Ok(Ok((409, _, _))) => Err(anyhow!("WAL gap on peer '{}' (will catch up)", nid)),
+                Ok(Ok((code, _, body))) => Err(anyhow!(
+                    "Peer '{}' WAL apply HTTP {}: {}",
+                    nid,
+                    code,
+                    String::from_utf8_lossy(&body)
+                )),
+                Ok(Err(e)) => Err(anyhow!("Peer '{}' unreachable: {}", nid, e)),
+                Err(_) => Err(anyhow!("Peer '{}' WAL apply timeout", nid)),
+            }
+        });
+    }
+
+    while let Some(joined) = join_set.join_next().await {
+        if matches!(joined, Ok(Ok(_))) {
+            acks += 1;
+        }
+    }
+
+    if acks < required_acks {
+        anyhow::bail!(
+            "Nexus-DB replication quorum not reached: acks={} < required={} (total_nodes={})",
+            acks,
+            required_acks,
+            total_nodes
+        );
+    }
+    Ok(acks)
+}
+
+/// Catch up a follower's local `NexusDb` from the current OpenRaft leader via raw binary WAL batch
+/// (`GET /mesh/v1/db/wal?since={lsn}`), falling back automatically to raw binary snapshot stream
+/// (`GET /mesh/v1/db/snapshot`) if there is a WAL gap or brand-new joining node!
+pub async fn sync_follower_nexus_db_once(st: &Arc<DaemonState>) -> Result<u64> {
+    let freshness = st.openraft.check_freshness(st.freshness_max_stale_ms).await;
+    let leader_id = match freshness {
+        Ok(QuorumFreshnessStatus::FreshFollower { leader_id, .. }) => leader_id,
+        _ => return Ok(0),
+    };
+    let Some(leader_entry) = st.find_node_by_raft_id(leader_id) else {
+        return Ok(0);
+    };
+    if leader_entry.node_id == st.node_id {
+        return Ok(0);
+    }
+
+    let (_, local_lsn) = st.nexus_db.wal_head()?;
+    let leader_url = st.peer_api_url(&leader_entry.api_addr);
+    let node_kid = st.current_node_key_id();
+    let node_sk = st.current_privkey();
+    let path = format!("/mesh/v1/db/wal?since={}", local_lsn);
+
+    let (status, hdrs, batch_bytes) = client::daemon_api_bytes_signed_tls(
+        "GET",
+        &leader_url,
+        &path,
+        None,
+        &[],
+        &[],
+        &node_kid,
+        &node_sk,
+        st.tls_client.as_ref(),
+    )
+    .await?;
+
+    let leader_lsn: u64 = hdrs
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("x-nexus-db-lsn"))
+        .and_then(|(_, v)| v.parse().ok())
+        .unwrap_or(0);
+
+    if status == 200 && !batch_bytes.is_empty() {
+        let frames = decode_wal_batch_borrowed(&batch_bytes)?;
+        let mut applied_count = 0u64;
+        let mut need_snapshot = false;
+        for frame_slice in frames {
+            match st.nexus_db.apply_wal_frame_bytes(frame_slice) {
+                Ok(WalApplyStatus::Applied { .. }) => applied_count += 1,
+                Ok(WalApplyStatus::AlreadyApplied { .. }) => {}
+                Ok(WalApplyStatus::Gap { .. }) => {
+                    need_snapshot = true;
+                    break;
+                }
+                Err(_) => {
+                    need_snapshot = true;
+                    break;
+                }
+            }
+        }
+        if !need_snapshot && (applied_count > 0 || local_lsn >= leader_lsn) {
+            return Ok(applied_count);
+        }
+        if need_snapshot || (leader_lsn > local_lsn && applied_count == 0) {
+            return install_leader_snapshot(st, &leader_url, &node_kid, &node_sk).await;
+        }
+    } else if status == 410 || (leader_lsn > local_lsn) {
+        return install_leader_snapshot(st, &leader_url, &node_kid, &node_sk).await;
+    }
+
+    Ok(0)
+}
+
+async fn install_leader_snapshot(
+    st: &Arc<DaemonState>,
+    leader_url: &str,
+    node_kid: &str,
+    node_sk: &str,
+) -> Result<u64> {
+    let (snap_status, _, snap_bytes) = client::daemon_api_bytes_signed_tls(
+        "GET",
+        leader_url,
+        "/mesh/v1/db/snapshot",
+        None,
+        &[],
+        &[],
+        node_kid,
+        node_sk,
+        st.tls_client.as_ref(),
+    )
+    .await?;
+    if snap_status != 200 {
+        anyhow::bail!(
+            "Failed streaming Nexus-DB binary snapshot from '{}': HTTP {}",
+            leader_url,
+            snap_status
+        );
+    }
+    let (_, new_lsn) = st.nexus_db.install_binary_snapshot(&snap_bytes)?;
+    Ok(new_lsn)
+}
+
+// =============================================================================
+// 2. Live Infrastructure System Tables Projected Into `nexus::system`
+// =============================================================================
+
+/// Project live cluster state (OpenRaft deployments, storage objects, healing events,
+/// economic balances/ledger, and peer health/compute nodes) into `nexus::system` tables
+/// inside this node's local `NexusDb` so operators and apps query infrastructure + app data
+/// through the exact same SurrealQL / GraphQL / GQL engine!
+pub fn sync_system_tables_to_nexus_db(st: &Arc<DaemonState>) {
+    let Ok((_, applied)) = st.openraft.state_machine.read_applied_state() else {
+        return;
+    };
+    let db: &NexusDb = &st.nexus_db;
+
+    // 1. `sys::nodes` (live CPU + GPU + RAM + green + uptime + health)
+    if let Ok(health_map) = st.peer_health.read() {
+        for h in health_map.values() {
+            let gpu_models: Vec<String> = h.resources.gpus.iter().map(|g| g.name.clone()).collect();
+            let vram_mb = h.resources.total_vram_total_mb();
+            let _ = db.query_scoped(
+                "nexus",
+                "system",
+                "UPSERT type::record('sys_nodes', $id) SET
+                    node_id = $id,
+                    raft_node_id = $rid,
+                    api_addr = $api,
+                    healthy = $healthy,
+                    uptime_bps = $uptime,
+                    cpu_cores = $cpu,
+                    ram_mb = $ram,
+                    gpu_count = $gpus,
+                    vram_total_mb = $vram,
+                    gpu_models = $gpu_models,
+                    is_green = $green,
+                    inference_endpoint = $infer;",
+                vec![
+                    ("id".into(), DbValue::String(h.node_id.clone())),
+                    ("rid".into(), DbValue::Int(h.raft_node_id as i64)),
+                    ("api".into(), DbValue::String(h.api_addr.clone())),
+                    ("healthy".into(), DbValue::Bool(h.healthy)),
+                    ("uptime".into(), DbValue::Int(h.uptime_bps as i64)),
+                    ("cpu".into(), DbValue::Int(h.resources.cpu_cores as i64)),
+                    (
+                        "ram".into(),
+                        DbValue::Int((h.resources.memory_total / 1024 / 1024) as i64),
+                    ),
+                    ("gpus".into(), DbValue::Int(h.resources.gpus.len() as i64)),
+                    ("vram".into(), DbValue::Int(vram_mb as i64)),
+                    (
+                        "gpu_models".into(),
+                        DbValue::Array(gpu_models.into_iter().map(DbValue::String).collect()),
+                    ),
+                    ("green".into(), DbValue::Bool(h.resources.is_green)),
+                    (
+                        "infer".into(),
+                        h.inference_endpoint
+                            .clone()
+                            .map(DbValue::String)
+                            .unwrap_or(DbValue::Null),
+                    ),
+                ],
+            );
+        }
+    }
+
+    // 2. `sys_deployments`
+    for (k, d) in &applied.deployments {
+        let _ = db.query_scoped(
+            "nexus",
+            "system",
+            "UPSERT type::record('sys_deployments', $id) SET
+                cell_id = $cell,
+                replica_id = $rep,
+                target_node_id = $node,
+                backend = $backend,
+                fencing_epoch = $epoch,
+                cpu_cores = $cpu,
+                ram_mb = $ram,
+                gpu_vram_mb = $vram,
+                desired_running = $running;",
+            vec![
+                ("id".into(), DbValue::String(k.clone())),
+                ("cell".into(), DbValue::String(d.cell_id.clone())),
+                ("rep".into(), DbValue::String(d.replica_id.clone())),
+                ("node".into(), DbValue::String(d.target_node_id.clone())),
+                ("backend".into(), DbValue::String(d.backend_tag.clone())),
+                ("epoch".into(), DbValue::Int(d.fencing_epoch as i64)),
+                ("cpu".into(), DbValue::Int(d.cpu_cores as i64)),
+                ("ram".into(), DbValue::Int(d.ram_mb as i64)),
+                ("vram".into(), DbValue::Int(d.gpu_vram_mb as i64)),
+                ("running".into(), DbValue::Bool(d.desired_running)),
+            ],
+        );
+    }
+
+    // 3. `sys_objects`
+    for (k, o) in &applied.storage_objects {
+        let _ = db.query_scoped(
+            "nexus",
+            "system",
+            "UPSERT type::record('sys_objects', $id) SET
+                bucket = $bucket,
+                key = $key,
+                cid = $cid,
+                size_bytes = $size,
+                replica_nodes = $replicas;",
+            vec![
+                ("id".into(), DbValue::String(k.clone())),
+                ("bucket".into(), DbValue::String(o.bucket.clone())),
+                ("key".into(), DbValue::String(o.key.clone())),
+                ("cid".into(), DbValue::String(o.cid.clone())),
+                ("size".into(), DbValue::Int(o.size_bytes as i64)),
+                (
+                    "replicas".into(),
+                    DbValue::Array(
+                        o.replica_nodes
+                            .iter()
+                            .cloned()
+                            .map(DbValue::String)
+                            .collect(),
+                    ),
+                ),
+            ],
+        );
+    }
+
+    // 4. `sys_balances`
+    for (acct, micro) in &applied.za_balances_micro {
+        let _ = db.query_scoped(
+            "nexus",
+            "system",
+            "UPSERT type::record('sys_balances', $id) SET
+                account = $id,
+                micro_za = $micro;",
+            vec![
+                ("id".into(), DbValue::String(acct.clone())),
+                ("micro".into(), DbValue::Int(*micro)),
+            ],
+        );
+    }
+
+    // 5. `sys_ledger`
+    for entry in &applied.economic_ledger {
+        let _ = db.query_scoped(
+            "nexus",
+            "system",
+            "UPSERT type::record('sys_ledger', $id) SET
+                tx_id = $id,
+                job_id = $job,
+                node_id = $node,
+                developer_id = $dev,
+                total_micro_za = $total,
+                platform_micro_za = $plat,
+                node_micro_za = $nshare,
+                developer_micro_za = $dshare,
+                vpr_rate_milli = $vpr;",
+            vec![
+                ("id".into(), DbValue::String(entry.tx_id.clone())),
+                ("job".into(), DbValue::String(entry.job_id.clone())),
+                ("node".into(), DbValue::String(entry.node_id.clone())),
+                ("dev".into(), DbValue::String(entry.developer_id.clone())),
+                ("total".into(), DbValue::Int(entry.total_micro_za as i64)),
+                ("plat".into(), DbValue::Int(entry.platform_micro_za as i64)),
+                ("nshare".into(), DbValue::Int(entry.node_micro_za as i64)),
+                ("dshare".into(), DbValue::Int(entry.developer_micro_za as i64)),
+                ("vpr".into(), DbValue::Int(entry.vpr_rate_milli as i64)),
+            ],
+        );
+    }
+}
+
+// =============================================================================
+// 3. Native Multi-Model HTTP Handlers (`/api/v1/db/...` & `/sql`)
+// =============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DbQueryRequest {
+    #[serde(default = "default_ns")]
+    pub ns: String,
+    #[serde(default = "default_db")]
+    pub db: String,
+    pub surql: String,
+    #[serde(default)]
+    pub params: serde_json::Map<String, serde_json::Value>,
+}
+
+fn default_ns() -> String {
+    "nexus".to_string()
+}
+fn default_db() -> String {
+    "main".to_string()
+}
+
+/// Unified multi-model SurrealQL endpoint (`POST /api/v1/db/query` & `POST /sql`):
+/// Supports relational tables, schema/constraints/indexes, documents, native graph `RELATE` &
+/// traversals (`->edge->`), FTS, HNSW vector search, `DEFINE API`, `BEGIN..COMMIT` transactions,
+/// `SHOW CHANGES`, and `nexus::system` infrastructure queries!
+/// - Read-only queries run locally on ANY node (zero forwarding overhead).
+/// - Mutating queries forward to the OpenRaft leader, commit atomically to `NexusDb`'s durable
+///   WAL, and replicate raw binary `WalFrame`s to quorum followers (zero OpenRaft log bloat!).
+#[handler]
+pub async fn api_db_query(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+
+    // Peek content-type to support both JSON `{ns, db, surql, params}` and raw `text/plain` `/sql`
+    let content_type = req
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/json")
+        .to_ascii_lowercase();
+    let header_ns = req
+        .headers()
+        .get("surreal-ns")
+        .or_else(|| req.headers().get("x-nexus-ns"))
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    let header_db = req
+        .headers()
+        .get("surreal-db")
+        .or_else(|| req.headers().get("x-nexus-db"))
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+
+    // First authenticate at ReadOnly level (captures raw body once without double-reading!)
+    let Some((principal, raw_body)) =
+        authenticate_operator(req, &st, OperatorRole::ReadOnly, false, res).await
+    else {
+        return;
+    };
+
+    let parsed: DbQueryRequest = if content_type.starts_with("text/") || content_type.contains("surql") {
+        DbQueryRequest {
+            ns: header_ns.unwrap_or_else(default_ns),
+            db: header_db.unwrap_or_else(default_db),
+            surql: String::from_utf8_lossy(&raw_body).to_string(),
+            params: serde_json::Map::new(),
+        }
+    } else {
+        match serde_json::from_slice(&raw_body) {
+            Ok(p) => p,
+            Err(e) => {
+                res.status_code(StatusCode::BAD_REQUEST);
+                res.render(Json(serde_json::json!({ "error": e.to_string() })));
+                return;
+            }
+        }
+    };
+
+    let is_mutating = match NexusDb::is_mutating_surql(&parsed.surql) {
+        Ok(m) => m,
+        Err(e) => {
+            res.status_code(StatusCode::BAD_REQUEST);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+            return;
+        }
+    };
+
+    // Pure READ path: execute directly on THIS node's local replicated NexusDb!
+    if !is_mutating {
+        if parsed.ns == "nexus" && parsed.db == "system" {
+            sync_system_tables_to_nexus_db(&st);
+        }
+        let bindings: Vec<(String, DbValue)> = parsed
+            .params
+            .into_iter()
+            .map(|(k, v)| (k, DbValue::from_json(&v)))
+            .collect();
+        match st
+            .nexus_db
+            .query_scoped_multi(&parsed.ns, &parsed.db, &parsed.surql, bindings)
+        {
+            Ok(outcomes) => {
+                let (term, lsn) = st.nexus_db.wal_head().unwrap_or((0, 0));
+                let json_outcomes: Vec<serde_json::Value> = outcomes
+                    .into_iter()
+                    .map(|o| {
+                        serde_json::json!({
+                            "status": o.status,
+                            "time_us": o.time_us,
+                            "result": o.result.into_iter().map(|v| v.to_json()).collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                res.render(Json(serde_json::json!({
+                    "ok": true,
+                    "node_id": st.node_id,
+                    "ns": parsed.ns,
+                    "db": parsed.db,
+                    "mutated": false,
+                    "wal_term": term,
+                    "wal_lsn": lsn,
+                    "outcomes": json_outcomes
+                })));
+            }
+            Err(e) => {
+                res.status_code(StatusCode::BAD_REQUEST);
+                res.render(Json(serde_json::json!({ "error": e.to_string() })));
+            }
+        }
+        return;
+    }
+
+    // MUTATION path: requires Deployer+ role & OpenRaft leader authority!
+    if !matches!(
+        principal.role,
+        OperatorRole::Deployer | OperatorRole::ClusterAdmin
+    ) {
+        res.status_code(StatusCode::FORBIDDEN);
+        res.render(Json(serde_json::json!({
+            "error": format!(
+                "Database mutation requires Deployer role (principal '{}' has {:?})",
+                principal.key_id, principal.role
+            )
+        })));
+        return;
+    }
+
+    let freshness = match st.openraft.check_freshness(st.freshness_max_stale_ms).await {
+        Ok(f) => f,
+        Err(reason) => {
+            res.status_code(StatusCode::SERVICE_UNAVAILABLE);
+            res.render(Json(serde_json::json!({ "error": reason })));
+            return;
+        }
+    };
+
+    match freshness {
+        QuorumFreshnessStatus::FreshFollower { leader_id, .. } => {
+            // Forward the EXACT original signed request bytes & Ed25519 headers to leader!
+            let Some(leader_entry) = st.find_node_by_raft_id(leader_id) else {
+                res.status_code(StatusCode::SERVICE_UNAVAILABLE);
+                res.render(Json(serde_json::json!({
+                    "error": format!("Raft leader {} missing from directory", leader_id)
+                })));
+                return;
+            };
+            let Ok(sig_hdrs) = crate::daemon::extract_sig_headers(req) else {
+                res.status_code(StatusCode::UNAUTHORIZED);
+                res.render(Json(serde_json::json!({ "error": "Missing signature headers" })));
+                return;
+            };
+            let path_and_query = req
+                .uri()
+                .path_and_query()
+                .map(|pq| pq.as_str().to_string())
+                .unwrap_or_else(|| req.uri().path().to_string());
+            let leader_url = st.peer_api_url(&leader_entry.api_addr);
+            match client::daemon_api_raw_bytes_tls(
+                "POST",
+                &leader_url,
+                &path_and_query,
+                Some(&content_type),
+                &raw_body,
+                Some(&sig_hdrs),
+                &[],
+                st.tls_client.as_ref(),
+            )
+            .await
+            {
+                Ok((code, _, resp_bytes)) => {
+                    res.status_code(StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY));
+                    res.headers_mut().insert(
+                        HeaderName::from_static("content-type"),
+                        HeaderValue::from_static("application/json"),
+                    );
+                    res.write_body(resp_bytes).ok();
+                }
+                Err(e) => {
+                    res.status_code(StatusCode::BAD_GATEWAY);
+                    res.render(Json(serde_json::json!({ "error": e.to_string() })));
+                }
+            }
+        }
+        QuorumFreshnessStatus::FreshLeader { .. } => {
+            let term = st.openraft.raft.metrics().borrow().current_term.max(1);
+            let bindings: Vec<(String, DbValue)> = parsed
+                .params
+                .into_iter()
+                .map(|(k, v)| (k, DbValue::from_json(&v)))
+                .collect();
+            let (outcomes, maybe_frame) = match st.nexus_db.execute_wal_scoped_multi(
+                term,
+                &parsed.ns,
+                &parsed.db,
+                &parsed.surql,
+                bindings,
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    res.status_code(StatusCode::BAD_REQUEST);
+                    res.render(Json(serde_json::json!({ "error": e.to_string() })));
+                    return;
+                }
+            };
+
+            let mut replicated_acks = 1usize;
+            if let Some(frame_vec) = maybe_frame {
+                let frame_bytes = Bytes::from(frame_vec); // Move ownership — zero copy!
+                match replicate_wal_frame_to_quorum(&st, frame_bytes).await {
+                    Ok(acks) => replicated_acks = acks,
+                    Err(e) => {
+                        res.status_code(StatusCode::SERVICE_UNAVAILABLE);
+                        res.render(Json(serde_json::json!({ "error": e.to_string() })));
+                        return;
+                    }
+                }
+            }
+
+            let (cur_term, cur_lsn) = st.nexus_db.wal_head().unwrap_or((term, 0));
+            let json_outcomes: Vec<serde_json::Value> = outcomes
+                .into_iter()
+                .map(|o| {
+                    serde_json::json!({
+                        "status": o.status,
+                        "time_us": o.time_us,
+                        "result": o.result.into_iter().map(|v| v.to_json()).collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            res.render(Json(serde_json::json!({
+                "ok": true,
+                "node_id": st.node_id,
+                "ns": parsed.ns,
+                "db": parsed.db,
+                "mutated": true,
+                "wal_term": cur_term,
+                "wal_lsn": cur_lsn,
+                "replicated_acks": replicated_acks,
+                "outcomes": json_outcomes
+            })));
+        }
+    }
+}
+
+/// Native raw-byte KV PUT directly into `NexusDb`'s `PREFIX_CELL_KV` (`PUT /api/v1/db/kv/{ns}/{db}/{**key}`).
+/// ZERO JSON wrapping, ZERO base64 encoding — raw payload bytes move straight into `nexus_kv` + `nexus_wal`!
+#[handler]
+pub async fn api_db_kv_put(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    match maybe_forward_raw_mutation_to_leader(req, &st, res).await {
+        Ok(Some(())) => return,
+        Ok(None) => {}
+        Err(err) => {
+            render_auth_error(res, err);
+            return;
+        }
+    }
+    let Some((_principal, raw_body)) =
+        authenticate_operator(req, &st, OperatorRole::Deployer, true, res).await
+    else {
+        return;
+    };
+    let ns = req.param::<String>("ns").unwrap_or_else(default_ns);
+    let db = req.param::<String>("db").unwrap_or_else(default_db);
+    let key = req.param::<String>("key").unwrap_or_default();
+    if key.is_empty() {
+        res.status_code(StatusCode::BAD_REQUEST);
+        res.render(Json(serde_json::json!({ "error": "KV key is required" })));
+        return;
+    }
+
+    let term = match st.openraft.check_freshness(st.freshness_max_stale_ms).await {
+        Ok(QuorumFreshnessStatus::FreshLeader { .. }) => {
+            st.openraft.raft.metrics().borrow().current_term.max(1)
+        }
+        Ok(_) => {
+            res.status_code(StatusCode::SERVICE_UNAVAILABLE);
+            res.render(Json(serde_json::json!({ "error": "Node is not Raft leader" })));
+            return;
+        }
+        Err(e) => {
+            res.status_code(StatusCode::SERVICE_UNAVAILABLE);
+            res.render(Json(serde_json::json!({ "error": e })));
+            return;
+        }
+    };
+
+    let size_bytes = raw_body.len();
+    let (lsn, frame_vec) = match st.nexus_db.kv_put_raw_wal(term, &ns, &db, &key, raw_body) {
+        Ok(v) => v,
+        Err(e) => {
+            res.status_code(StatusCode::BAD_REQUEST);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+            return;
+        }
+    };
+    let acks = match replicate_wal_frame_to_quorum(&st, Bytes::from(frame_vec)).await {
+        Ok(a) => a,
+        Err(e) => {
+            res.status_code(StatusCode::SERVICE_UNAVAILABLE);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+            return;
+        }
+    };
+
+    res.render(Json(serde_json::json!({
+        "ok": true,
+        "ns": ns,
+        "db": db,
+        "key": key,
+        "size_bytes": size_bytes,
+        "wal_term": term,
+        "wal_lsn": lsn,
+        "replicated_acks": acks
+    })));
+}
+
+/// Native raw-byte KV GET directly from `NexusDb`'s `PREFIX_CELL_KV` (`GET /api/v1/db/kv/{ns}/{db}/{**key}`).
+#[handler]
+pub async fn api_db_kv_get(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    if authenticate_operator(req, &st, OperatorRole::ReadOnly, false, res)
+        .await
+        .is_none()
+    {
+        return;
+    }
+    let ns = req.param::<String>("ns").unwrap_or_else(default_ns);
+    let db = req.param::<String>("db").unwrap_or_else(default_db);
+    let key = req.param::<String>("key").unwrap_or_default();
+    match st.nexus_db.kv_get_raw(&ns, &db, &key) {
+        Ok(Some(bytes)) => {
+            let (term, lsn) = st.nexus_db.wal_head().unwrap_or((0, 0));
+            res.headers_mut().insert(
+                HeaderName::from_static("content-type"),
+                HeaderValue::from_static("application/octet-stream"),
+            );
+            if let Ok(hv) = HeaderValue::from_str(&lsn.to_string()) {
+                res.headers_mut()
+                    .insert(HeaderName::from_static("x-nexus-db-lsn"), hv);
+            }
+            if let Ok(hv) = HeaderValue::from_str(&term.to_string()) {
+                res.headers_mut()
+                    .insert(HeaderName::from_static("x-nexus-db-term"), hv);
+            }
+            res.write_body(bytes).ok();
+        }
+        Ok(None) => {
+            res.status_code(StatusCode::NOT_FOUND);
+            res.render(Json(serde_json::json!({
+                "error": format!("Nexus-DB KV key '{}/{}/{}' not found", ns, db, key)
+            })));
+        }
+        Err(e) => {
+            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+        }
+    }
+}
+
+/// Native KV DELETE (`DELETE /api/v1/db/kv/{ns}/{db}/{**key}`).
+#[handler]
+pub async fn api_db_kv_delete(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    match maybe_forward_mutation_to_leader(req, &st, res).await {
+        Ok(Some(())) => return,
+        Ok(None) => {}
+        Err(err) => {
+            render_auth_error(res, err);
+            return;
+        }
+    }
+    if authenticate_operator(req, &st, OperatorRole::Deployer, true, res)
+        .await
+        .is_none()
+    {
+        return;
+    }
+    let ns = req.param::<String>("ns").unwrap_or_else(default_ns);
+    let db = req.param::<String>("db").unwrap_or_else(default_db);
+    let key = req.param::<String>("key").unwrap_or_default();
+    let term = match st.openraft.check_freshness(st.freshness_max_stale_ms).await {
+        Ok(QuorumFreshnessStatus::FreshLeader { .. }) => {
+            st.openraft.raft.metrics().borrow().current_term.max(1)
+        }
+        _ => {
+            res.status_code(StatusCode::SERVICE_UNAVAILABLE);
+            res.render(Json(serde_json::json!({ "error": "Node is not fresh leader" })));
+            return;
+        }
+    };
+    let (deleted, lsn, frame_vec) = match st.nexus_db.kv_delete_raw_wal(term, &ns, &db, &key) {
+        Ok(v) => v,
+        Err(e) => {
+            res.status_code(StatusCode::BAD_REQUEST);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+            return;
+        }
+    };
+    let acks = match replicate_wal_frame_to_quorum(&st, Bytes::from(frame_vec)).await {
+        Ok(a) => a,
+        Err(e) => {
+            res.status_code(StatusCode::SERVICE_UNAVAILABLE);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+            return;
+        }
+    };
+    res.render(Json(serde_json::json!({
+        "ok": true,
+        "ns": ns,
+        "db": db,
+        "key": key,
+        "deleted": deleted,
+        "wal_term": term,
+        "wal_lsn": lsn,
+        "replicated_acks": acks
+    })));
+}
+
+/// Native KV prefix list (`GET /api/v1/db/kv/{ns}/{db}`).
+#[handler]
+pub async fn api_db_kv_list(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    if authenticate_operator(req, &st, OperatorRole::ReadOnly, false, res)
+        .await
+        .is_none()
+    {
+        return;
+    }
+    let ns = req.param::<String>("ns").unwrap_or_else(default_ns);
+    let db = req.param::<String>("db").unwrap_or_else(default_db);
+    let prefix = req.query::<String>("prefix");
+    match st.nexus_db.kv_list_raw(&ns, &db, prefix.as_deref()) {
+        Ok(entries) => {
+            let items: Vec<serde_json::Value> = entries
+                .into_iter()
+                .map(|(k, v)| {
+                    serde_json::json!({
+                        "key": k,
+                        "size_bytes": v.len()
+                    })
+                })
+                .collect();
+            res.render(Json(serde_json::json!({
+                "ok": true,
+                "ns": ns,
+                "db": db,
+                "count": items.len(),
+                "keys": items
+            })));
+        }
+        Err(e) => {
+            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+        }
+    }
+}
+
+/// Native GraphQL query (`POST /api/v1/db/graphql`).
+#[handler]
+pub async fn api_db_graphql(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    let Some((_, raw_body)) =
+        authenticate_operator(req, &st, OperatorRole::ReadOnly, false, res).await
+    else {
+        return;
+    };
+    #[cfg(feature = "db-graphql")]
+    {
+        let body: serde_json::Value = match serde_json::from_slice(&raw_body) {
+            Ok(v) => v,
+            Err(e) => {
+                res.status_code(StatusCode::BAD_REQUEST);
+                res.render(Json(serde_json::json!({ "error": e.to_string() })));
+                return;
+            }
+        };
+        let ns = body["ns"].as_str().unwrap_or("nexus");
+        let db = body["db"].as_str().unwrap_or("main");
+        let query = body["query"].as_str().unwrap_or("");
+        match st.nexus_db.graphql(ns, db, query) {
+            Ok(val) => res.render(Json(val)),
+            Err(e) => {
+                res.status_code(StatusCode::BAD_REQUEST);
+                res.render(Json(serde_json::json!({ "error": e.to_string() })));
+            }
+        }
+    }
+    #[cfg(not(feature = "db-graphql"))]
+    {
+        let _ = raw_body;
+        res.status_code(StatusCode::NOT_IMPLEMENTED);
+        res.render(Json(serde_json::json!({ "error": "db-graphql feature disabled" })));
+    }
+}
+
+/// Native ISO GQL graph query (`POST /api/v1/db/gql`).
+#[handler]
+pub async fn api_db_gql(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    let Some((_, raw_body)) =
+        authenticate_operator(req, &st, OperatorRole::ReadOnly, false, res).await
+    else {
+        return;
+    };
+    #[cfg(feature = "db-gql")]
+    {
+        let body: serde_json::Value = match serde_json::from_slice(&raw_body) {
+            Ok(v) => v,
+            Err(e) => {
+                res.status_code(StatusCode::BAD_REQUEST);
+                res.render(Json(serde_json::json!({ "error": e.to_string() })));
+                return;
+            }
+        };
+        let ns = body["ns"].as_str().unwrap_or("nexus");
+        let db = body["db"].as_str().unwrap_or("main");
+        let query = body["query"].as_str().unwrap_or("");
+        match st.nexus_db.gql(ns, db, query) {
+            Ok(rows) => res.render(Json(serde_json::json!({
+                "ok": true,
+                "rows": rows.into_iter().map(|v| v.to_json()).collect::<Vec<_>>()
+            }))),
+            Err(e) => {
+                res.status_code(StatusCode::BAD_REQUEST);
+                res.render(Json(serde_json::json!({ "error": e.to_string() })));
+            }
+        }
+    }
+    #[cfg(not(feature = "db-gql"))]
+    {
+        let _ = raw_body;
+        res.status_code(StatusCode::NOT_IMPLEMENTED);
+        res.render(Json(serde_json::json!({ "error": "db-gql feature disabled" })));
+    }
+}
+
+/// Native programmable `DEFINE API` endpoint invocation (`ALL /api/v1/db/api/{ns}/{db}/{**path}`).
+#[handler]
+pub async fn api_db_invoke_api(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    let method = req.method().as_str().to_string();
+    let Some((_, raw_body)) =
+        authenticate_operator(req, &st, OperatorRole::ReadOnly, false, res).await
+    else {
+        return;
+    };
+    let ns = req.param::<String>("ns").unwrap_or_else(default_ns);
+    let db = req.param::<String>("db").unwrap_or_else(default_db);
+    let raw_path = req.param::<String>("path").unwrap_or_default();
+    let api_path = if raw_path.starts_with('/') {
+        raw_path
+    } else {
+        format!("/{}", raw_path)
+    };
+    let req_val = if raw_body.is_empty() {
+        DbValue::Null
+    } else {
+        serde_json::from_slice::<serde_json::Value>(&raw_body)
+            .map(|j| DbValue::from_json(&j))
+            .unwrap_or_else(|_| DbValue::String(String::from_utf8_lossy(&raw_body).to_string()))
+    };
+    match st.nexus_db.invoke_api(&ns, &db, &method, &api_path, req_val) {
+        Ok(val) => res.render(Json(serde_json::json!({
+            "ok": true,
+            "path": api_path,
+            "result": val.to_json()
+        }))),
+        Err(e) => {
+            res.status_code(StatusCode::NOT_FOUND);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+        }
+    }
+}
+
+/// `GET /api/v1/db/status`: durable WAL `(term, lsn)` head on this node.
+#[handler]
+pub async fn api_db_status(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    if authenticate_operator(req, &st, OperatorRole::ReadOnly, false, res)
+        .await
+        .is_none()
+    {
+        return;
+    }
+    match st.nexus_db.wal_head() {
+        Ok((term, lsn)) => res.render(Json(serde_json::json!({
+            "ok": true,
+            "node_id": st.node_id,
+            "wal_term": term,
+            "wal_lsn": lsn
+        }))),
+        Err(e) => {
+            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+        }
+    }
+}
+
+// =============================================================================
+// 4. Internal Peer Binary WAL & Snapshot Replication Endpoints (`/mesh/v1/db/...`)
+// =============================================================================
+
+/// Receive and atomically apply a raw binary `WalFrame` from the verified OpenRaft leader!
+#[handler]
+pub async fn mesh_db_wal_apply(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    let Some((caller_kid, raw_body)) = authenticate_node_peer(req, &st, true, res).await else {
+        return;
+    };
+    if let Err(err) = verify_caller_is_current_raft_leader(&st, &caller_kid).await {
+        render_auth_error(res, err);
+        return;
+    }
+    match st.nexus_db.apply_wal_frame_bytes(&raw_body) {
+        Ok(WalApplyStatus::Applied { term, lsn }) => {
+            res.render(Json(serde_json::json!({
+                "ok": true,
+                "status": "applied",
+                "term": term,
+                "lsn": lsn
+            })));
+        }
+        Ok(WalApplyStatus::AlreadyApplied { local_lsn }) => {
+            res.render(Json(serde_json::json!({
+                "ok": true,
+                "status": "already_applied",
+                "lsn": local_lsn
+            })));
+        }
+        Ok(WalApplyStatus::Gap {
+            expected_lsn,
+            received_lsn,
+        }) => {
+            res.status_code(StatusCode::CONFLICT);
+            res.render(Json(serde_json::json!({
+                "ok": false,
+                "status": "gap",
+                "expected_lsn": expected_lsn,
+                "received_lsn": received_lsn
+            })));
+        }
+        Err(e) => {
+            res.status_code(StatusCode::BAD_REQUEST);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+        }
+    }
+}
+
+/// Serve raw binary batched WAL frames (`NXDBWLB1`) strictly after `?since={lsn}` for peer catch-up!
+#[handler]
+pub async fn mesh_db_wal_pull(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    if authenticate_node_peer(req, &st, false, res).await.is_none() {
+        return;
+    }
+    let since: u64 = req.query::<u64>("since").unwrap_or(0);
+    let (term, head_lsn) = st.nexus_db.wal_head().unwrap_or((0, 0));
+    if let Ok(hv) = HeaderValue::from_str(&term.to_string()) {
+        res.headers_mut()
+            .insert(HeaderName::from_static("x-nexus-db-term"), hv);
+    }
+    if let Ok(hv) = HeaderValue::from_str(&head_lsn.to_string()) {
+        res.headers_mut()
+            .insert(HeaderName::from_static("x-nexus-db-lsn"), hv);
+    }
+    match st.nexus_db.read_wal_since(since, 512) {
+        Ok(frames) => {
+            // If leader has advanced past `since` and our first available frame has a gap (e.g. post-snapshot),
+            // tell the follower `410 Gone` so it streams a fresh binary snapshot!
+            if let Some((first_lsn, _)) = frames.first() {
+                if *first_lsn > since.saturating_add(1) {
+                    res.status_code(StatusCode::GONE);
+                    res.render(Json(serde_json::json!({
+                        "error": "WAL compacted; request /mesh/v1/db/snapshot"
+                    })));
+                    return;
+                }
+            } else if head_lsn > since {
+                res.status_code(StatusCode::GONE);
+                res.render(Json(serde_json::json!({
+                    "error": "WAL compacted; request /mesh/v1/db/snapshot"
+                })));
+                return;
+            }
+            let batch = encode_wal_batch(&frames);
+            res.headers_mut().insert(
+                HeaderName::from_static("content-type"),
+                HeaderValue::from_static("application/octet-stream"),
+            );
+            res.write_body(batch).ok();
+        }
+        Err(e) => {
+            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+        }
+    }
+}
+
+/// Serve a compact raw binary `NexusDb` snapshot (`NXDBSNAP`) for joining or lagging peers!
+#[handler]
+pub async fn mesh_db_snapshot(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    if authenticate_node_peer(req, &st, false, res).await.is_none() {
+        return;
+    }
+    match st.nexus_db.export_binary_snapshot() {
+        Ok(snap) => {
+            res.headers_mut().insert(
+                HeaderName::from_static("content-type"),
+                HeaderValue::from_static("application/octet-stream"),
+            );
+            res.write_body(snap).ok();
+        }
+        Err(e) => {
+            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+        }
+    }
+}

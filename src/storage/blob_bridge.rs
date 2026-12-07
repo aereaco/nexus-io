@@ -315,17 +315,29 @@ impl BlobBridge {
     }
 
     /// Background anti-entropy scrub loop: verifies local HRW-assigned blobs and pulls missing replicas via `iroh-blobs`.
+    /// Holds a `Weak<Database>` so shutting down a node/daemon never leaks open `redb` database locks!
     pub fn spawn_repair_loop(&self) {
-        let bridge = self.clone();
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
-            loop {
-                interval.tick().await;
-                if let Err(e) = bridge.repair_once(3).await {
-                    eprintln!("⚠️  Blob anti-entropy repair tick warning: {}", e);
+        #[cfg(feature = "storage-p2p")]
+        {
+            let node = self.node.clone();
+            let weak_db = Arc::downgrade(&self.db);
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+                loop {
+                    interval.tick().await;
+                    let Some(db) = weak_db.upgrade() else {
+                        break;
+                    };
+                    let bridge = BlobBridge {
+                        node: node.clone(),
+                        db,
+                    };
+                    if let Err(e) = bridge.repair_once(3).await {
+                        eprintln!("⚠️  Blob anti-entropy repair tick warning: {}", e);
+                    }
                 }
-            }
-        });
+            });
+        }
     }
 
     /// Run one pass of HRW anti-entropy verification/repair.

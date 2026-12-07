@@ -535,7 +535,7 @@ async fn slice1_distributed_storage_mesh_replicated_app_state_and_l7_ingress() {
     .await
     .expect("GET from non-replica");
     assert_eq!(get_status, 200);
-    assert_eq!(get_body, payload);
+    assert_eq!(get_body.as_ref(), payload.as_slice());
     assert!(
         get_hdrs
             .iter()
@@ -558,39 +558,156 @@ async fn slice1_distributed_storage_mesh_replicated_app_state_and_l7_ingress() {
     .await
     .expect("S3 GET");
     assert_eq!(s3_status, 200);
-    assert_eq!(s3_body, payload);
+    assert_eq!(s3_body.as_ref(), payload.as_slice());
 
-    // 3. Replicated App State (/api/v1/data/{namespace}/{key}) written via follower, read on all 3 nodes
-    let (dput_status, dput_json) = daemon_api_json_signed_tls(
+    // 3. Native Unified Multi-Model Nexus-DB (ZERO separate KV store!):
+    //    3a. Native raw-byte KV PUT hitting follower -> replicated via binary WAL to ALL 3 nodes!
+    let kv_raw = b"NEXUS-DB-NATIVE-RAW-KV-BYTES-\x00\x01\x02\xFF".to_vec();
+    let (kv_put_status, _, kv_put_body) = daemon_api_bytes_signed_tls(
         "PUT",
         &follower_url,
-        "/api/v1/data/orders/ord-9001",
-        Some(&serde_json::json!({ "customer": "Aerea", "total_za": 42 })),
+        "/api/v1/db/kv/acme/orders/ord-9001",
+        Some("application/octet-stream"),
+        &kv_raw,
+        &[],
         &cluster.admin.key_id,
         &cluster.admin.ed25519_privkey,
         Some(&cluster.tls),
     )
     .await
-    .expect("PUT app state");
-    assert_eq!(dput_status, 200);
-    assert_eq!(dput_json["version"].as_u64(), Some(1));
+    .expect("PUT native Nexus-DB KV");
+    assert_eq!(
+        kv_put_status,
+        200,
+        "KV PUT failed: {}",
+        String::from_utf8_lossy(&kv_put_body)
+    );
+    let kv_put_json: serde_json::Value = serde_json::from_slice(&kv_put_body).unwrap();
+    assert!(kv_put_json["replicated_acks"].as_u64().unwrap() >= 2);
+    assert!(kv_put_json["wal_lsn"].as_u64().unwrap() >= 1);
 
-    tokio::time::sleep(Duration::from_millis(250)).await;
     for h in &cluster.handles {
-        let (dg_status, dg_json) = daemon_api_json_signed_tls(
+        let (kg_status, _, kg_bytes) = daemon_api_bytes_signed_tls(
             "GET",
             &h.api_url,
-            "/api/v1/data/orders/ord-9001",
+            "/api/v1/db/kv/acme/orders/ord-9001",
             None,
+            &[],
+            &[],
             &cluster.admin.key_id,
             &cluster.admin.ed25519_privkey,
             Some(&cluster.tls),
         )
         .await
-        .expect("GET app state");
-        assert_eq!(dg_status, 200);
-        assert_eq!(dg_json["value"]["customer"].as_str(), Some("Aerea"));
-        assert_eq!(dg_json["value"]["total_za"].as_u64(), Some(42));
+        .expect("GET native Nexus-DB KV");
+        assert_eq!(kg_status, 200);
+        assert_eq!(kg_bytes.as_ref(), kv_raw.as_slice());
+    }
+
+    //    3b. Subscribe to LIVE SELECT on a FOLLOWER node, then execute multi-model SurrealQL
+    //        (relational table + index + documents + graph RELATE + DEFINE API) via another node!
+    let live_follower_idx = (follower + 1) % cluster.handles.len();
+    let (_live_id, live_rx) = cluster.handles[live_follower_idx]
+        .state
+        .nexus_db
+        .subscribe_live("acme", "social", "person");
+
+    let surql_tx = r#"
+        BEGIN TRANSACTION;
+        DEFINE TABLE person SCHEMALESS;
+        DEFINE INDEX idx_person_email ON person COLUMNS email UNIQUE;
+        CREATE person:alice SET name = 'Alice', email = 'alice@aerea.io', role = 'architect';
+        CREATE person:bob SET name = 'Bob', email = 'bob@aerea.io', role = 'engineer';
+        RELATE person:alice->follows->person:bob SET since = 2026;
+        DEFINE API '/greet' FOR post THEN 'Hello ' + $request.who;
+        COMMIT TRANSACTION;
+    "#;
+    let (q_status, q_json) = daemon_api_json_signed_tls(
+        "POST",
+        &follower_url,
+        "/api/v1/db/query",
+        Some(&serde_json::json!({
+            "ns": "acme",
+            "db": "social",
+            "surql": surql_tx
+        })),
+        &cluster.admin.key_id,
+        &cluster.admin.ed25519_privkey,
+        Some(&cluster.tls),
+    )
+    .await
+    .expect("POST multi-model SurrealQL transaction");
+    assert_eq!(q_status, 200, "SurrealQL tx failed: {}", q_json);
+    assert_eq!(q_json["mutated"].as_bool(), Some(true));
+    assert!(q_json["replicated_acks"].as_u64().unwrap() >= 2);
+
+    // Verify follower's LiveBroker fired LIVE SELECT Create notification on binary WAL apply!
+    let live_notif = live_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("Follower LIVE SELECT subscriber must receive replicated Create notification");
+    assert_eq!(live_notif.action, nexus_db::live::LiveAction::Create);
+
+    // Verify graph traversal + relational read + DEFINE API + GraphQL + ISO GQL on ALL 3 nodes!
+    for h in &cluster.handles {
+        let (gs, gj) = daemon_api_json_signed_tls(
+            "POST",
+            &h.api_url,
+            "/api/v1/db/query",
+            Some(&serde_json::json!({
+                "ns": "acme",
+                "db": "social",
+                "surql": "SELECT name, ->follows->person.name AS following FROM person:alice;"
+            })),
+            &cluster.admin.key_id,
+            &cluster.admin.ed25519_privkey,
+            Some(&cluster.tls),
+        )
+        .await
+        .expect("Graph traversal SELECT");
+        assert_eq!(gs, 200, "graph query failed on {}: {}", h.state.node_id, gj);
+        let row = &gj["outcomes"][0]["result"][0];
+        assert_eq!(row["name"].as_str(), Some("Alice"));
+        let following = row["following"].as_array().unwrap();
+        assert!(following.iter().any(|v| v.as_str() == Some("Bob")));
+
+        // Programmable DEFINE API endpoint
+        let (as_code, as_json) = daemon_api_json_signed_tls(
+            "POST",
+            &h.api_url,
+            "/api/v1/db/api/acme/social/greet",
+            Some(&serde_json::json!({ "who": "Nexus" })),
+            &cluster.admin.key_id,
+            &cluster.admin.ed25519_privkey,
+            Some(&cluster.tls),
+        )
+        .await
+        .expect("DEFINE API invoke");
+        assert_eq!(as_code, 200, "DEFINE API failed: {}", as_json);
+        assert_eq!(as_json["result"].as_str(), Some("Hello Nexus"));
+
+        // Infrastructure system table query inside `nexus::system` (sys_objects)
+        let (sys_s, sys_j) = daemon_api_json_signed_tls(
+            "POST",
+            &h.api_url,
+            "/api/v1/db/query",
+            Some(&serde_json::json!({
+                "ns": "nexus",
+                "db": "system",
+                "surql": "SELECT * FROM sys_objects WHERE bucket = 'models';"
+            })),
+            &cluster.admin.key_id,
+            &cluster.admin.ed25519_privkey,
+            Some(&cluster.tls),
+        )
+        .await
+        .expect("Query nexus::system sys_objects");
+        assert_eq!(sys_s, 200, "sys_objects query failed: {}", sys_j);
+        let sys_rows = sys_j["outcomes"][0]["result"].as_array().unwrap();
+        assert!(
+            !sys_rows.is_empty(),
+            "Expected sys_objects to reflect uploaded distributed storage object on {}",
+            h.state.node_id
+        );
     }
 
     // 4. Cross-Node L7 Workload Ingress (/apps/{cell_id}/{**rest}) with real HTTP service_port!
@@ -693,7 +810,7 @@ async fn slice1_distributed_storage_mesh_replicated_app_state_and_l7_ingress() {
     .await
     .expect("GET after replica node death");
     assert_eq!(surv_status, 200);
-    assert_eq!(surv_body, payload);
+    assert_eq!(surv_body.as_ref(), payload.as_slice());
 
     cluster.shutdown().await;
 }
@@ -1219,5 +1336,252 @@ async fn slice3_and_4_cpu_gpu_compute_pool_parallel_wasm_real_inference_and_econ
 
     cpu_infer_task.abort();
     gpu_infer_task.abort();
+    cluster.shutdown().await;
+}
+
+#[tokio::test]
+async fn nexus_db_wal_recovery_leader_failover_and_dynamic_join_convergence() {
+    let mut cluster = TestCluster::boot_three_nodes("grp-db-failover", |_idx, cfg| {
+        cfg.health_probe_interval_ms = 200;
+        cfg.node_dead_timeout_ms = 1_000;
+    })
+    .await;
+
+    // 1. Write initial multi-model records (document + graph + raw KV) on leader term T1
+    let leader1_idx = cluster.leader_idx();
+    let leader1_id = cluster.handles[leader1_idx].state.node_id.clone();
+    let leader1_dir = cluster.root_dir.join(&leader1_id);
+    let survivor_idx = (leader1_idx + 1) % cluster.handles.len();
+    let survivor_url = cluster.handles[survivor_idx].api_url.clone();
+
+    let (s1, j1) = daemon_api_json_signed_tls(
+        "POST",
+        &survivor_url,
+        "/api/v1/db/query",
+        Some(&serde_json::json!({
+            "ns": "erp",
+            "db": "prod",
+            "surql": "CREATE invoice:inv1 SET customer = 'Acme', amount = 500;
+                      CREATE ledger:l1 SET code = 'REV-01';
+                      RELATE invoice:inv1->posted_to->ledger:l1;"
+        })),
+        &cluster.admin.key_id,
+        &cluster.admin.ed25519_privkey,
+        Some(&cluster.tls),
+    )
+    .await
+    .expect("initial DB write");
+    assert_eq!(s1, 200, "initial DB write failed: {}", j1);
+    let term1 = j1["wal_term"].as_u64().unwrap();
+
+    // 2. Kill the current OpenRaft leader and wait for new leader election among 2 survivors
+    let killed_leader = cluster.handles.remove(leader1_idx);
+    killed_leader.shutdown().await;
+
+    let election_deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+    loop {
+        let has_new_leader = cluster.handles.iter().any(|h| {
+            let m = h.state.openraft.raft.metrics().borrow().clone();
+            m.state == openraft::ServerState::Leader && m.current_term > term1
+        });
+        if has_new_leader {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < election_deadline,
+            "Surviving 2 nodes failed to elect new leader after leader kill"
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+
+    // 3. Write post-failover records under higher term T2 (SurrealQL + raw binary KV)!
+    let survivor_url_now = cluster.handles[0].api_url.clone();
+    let (s2, j2) = daemon_api_json_signed_tls(
+        "POST",
+        &survivor_url_now,
+        "/api/v1/db/query",
+        Some(&serde_json::json!({
+            "ns": "erp",
+            "db": "prod",
+            "surql": "CREATE invoice:inv2 SET customer = 'Globex', amount = 950;
+                      RELATE invoice:inv2->posted_to->ledger:l1;"
+        })),
+        &cluster.admin.key_id,
+        &cluster.admin.ed25519_privkey,
+        Some(&cluster.tls),
+    )
+    .await
+    .expect("post-failover DB write");
+    assert_eq!(s2, 200, "post-failover DB write failed: {}", j2);
+    assert!(j2["wal_term"].as_u64().unwrap() > term1);
+
+    let (kvs, _, _) = daemon_api_bytes_signed_tls(
+        "PUT",
+        &survivor_url_now,
+        "/api/v1/db/kv/erp/prod/checkpoint-tag",
+        Some("application/octet-stream"),
+        b"post-failover-v2",
+        &[],
+        &cluster.admin.key_id,
+        &cluster.admin.ed25519_privkey,
+        Some(&cluster.tls),
+    )
+    .await
+    .expect("post-failover raw KV PUT");
+    assert_eq!(kvs, 200);
+
+    // 4. Restart the killed node on its persistent data_dir (nexus.db + state.db) and verify
+    //    automatic binary WAL catch-up recovers BOTH pre-kill AND post-failover mutations!
+    let mut restart_cfg =
+        NodeDaemonConfig::minimal(&leader1_id, cluster.cluster_file.clone(), leader1_dir);
+    restart_cfg.tls_cert_pem = Some(cluster.cert_pem.clone());
+    restart_cfg.tls_key_pem = Some(cluster.key_pem.clone());
+    restart_cfg.tls_ca_pem = Some(cluster.ca_pem.clone());
+    restart_cfg.health_probe_interval_ms = 200;
+    restart_cfg.node_dead_timeout_ms = 1_000;
+    let restarted = spawn_node_daemon(restart_cfg)
+        .await
+        .expect("restart killed leader");
+    let restarted_url = restarted.api_url.clone();
+    cluster.handles.push(restarted);
+
+    let catchup_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut caught_up = false;
+    while tokio::time::Instant::now() < catchup_deadline {
+        if let Ok((200, gj)) = daemon_api_json_signed_tls(
+            "POST",
+            &restarted_url,
+            "/api/v1/db/query",
+            Some(&serde_json::json!({
+                "ns": "erp",
+                "db": "prod",
+                "surql": "SELECT id, customer, amount, ->posted_to->ledger.code AS ledger_codes FROM invoice;"
+            })),
+            &cluster.admin.key_id,
+            &cluster.admin.ed25519_privkey,
+            Some(&cluster.tls),
+        )
+        .await
+        {
+            if let Some(rows) = gj["outcomes"][0]["result"].as_array() {
+                if rows.len() == 2 {
+                    caught_up = true;
+                    break;
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(
+        caught_up,
+        "Restarted node '{}' must catch up both pre-kill and post-failover Nexus-DB WAL frames",
+        leader1_id
+    );
+
+    let (rkv_s, _, rkv_b) = daemon_api_bytes_signed_tls(
+        "GET",
+        &restarted_url,
+        "/api/v1/db/kv/erp/prod/checkpoint-tag",
+        None,
+        &[],
+        &[],
+        &cluster.admin.key_id,
+        &cluster.admin.ed25519_privkey,
+        Some(&cluster.tls),
+    )
+    .await
+    .expect("read caught-up raw KV");
+    assert_eq!(rkv_s, 200);
+    assert_eq!(rkv_b.as_ref(), b"post-failover-v2");
+
+    // 5. Dynamically join brand-new node-4 and verify full Nexus-DB WAL/snapshot convergence!
+    let n4_dir = cluster.root_dir.join("node-4");
+    let n4_mesh = format!("127.0.0.1:{}", reserve_port());
+    let n4_api = format!("127.0.0.1:{}", reserve_port());
+    let n4_raft = format!("127.0.0.1:{}", reserve_port());
+    let (_, n4_pub) =
+        init_node_identity(&n4_dir, "node-4", "org-nexus", &n4_mesh, &n4_api, None)
+            .expect("init node-4");
+    let mut n4_cluster: ClusterBootstrapFile =
+        serde_json::from_slice(&std::fs::read(&cluster.cluster_file).unwrap()).unwrap();
+    n4_cluster.nodes.insert(
+        "node-4".to_string(),
+        nexus_io::daemon::BootstrapNodeEntry {
+            node_id: "node-4".to_string(),
+            identity_id: n4_pub.identity_id.clone(),
+            raft_node_id: 4,
+            mesh_addr: n4_mesh.clone(),
+            raft_addr: n4_raft.clone(),
+            api_addr: n4_api.clone(),
+            ed25519_pubkey: n4_pub.ed25519_pubkey.clone(),
+            iroh_endpoint_id: None,
+        },
+    );
+    let n4_cluster_file = cluster.root_dir.join("cluster-n4-db.json");
+    std::fs::write(&n4_cluster_file, serde_json::to_vec_pretty(&n4_cluster).unwrap()).unwrap();
+
+    let mut n4_cfg = NodeDaemonConfig::minimal("node-4", n4_cluster_file, n4_dir);
+    n4_cfg.tls_cert_pem = Some(cluster.cert_pem.clone());
+    n4_cfg.tls_key_pem = Some(cluster.key_pem.clone());
+    n4_cfg.tls_ca_pem = Some(cluster.ca_pem.clone());
+    n4_cfg.health_probe_interval_ms = 200;
+    let n4_handle = spawn_node_daemon(n4_cfg).await.expect("spawn node-4");
+    let n4_url = n4_handle.api_url.clone();
+
+    let (js, jj) = daemon_api_json_signed_tls(
+        "POST",
+        &survivor_url_now,
+        "/api/v1/cluster/join",
+        Some(&serde_json::json!({
+            "node_id": "node-4",
+            "identity_id": n4_pub.identity_id,
+            "raft_node_id": 4,
+            "mesh_addr": n4_mesh,
+            "raft_addr": n4_raft,
+            "api_addr": n4_api,
+            "ed25519_pubkey": n4_pub.ed25519_pubkey,
+            "promote_voter": true
+        })),
+        &cluster.admin.key_id,
+        &cluster.admin.ed25519_privkey,
+        Some(&cluster.tls),
+    )
+    .await
+    .expect("join node-4");
+    assert_eq!(js, 200, "join failed: {}", jj);
+
+    let n4_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut n4_synced = false;
+    while tokio::time::Instant::now() < n4_deadline {
+        if let Ok((200, gj)) = daemon_api_json_signed_tls(
+            "POST",
+            &n4_url,
+            "/api/v1/db/query",
+            Some(&serde_json::json!({
+                "ns": "erp",
+                "db": "prod",
+                "surql": "SELECT * FROM invoice;"
+            })),
+            &cluster.admin.key_id,
+            &cluster.admin.ed25519_privkey,
+            Some(&cluster.tls),
+        )
+        .await
+        {
+            if gj["outcomes"][0]["result"]
+                .as_array()
+                .map(|a| a.len() == 2)
+                .unwrap_or(false)
+            {
+                n4_synced = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(n4_synced, "Dynamically joined node-4 must converge Nexus-DB automatically");
+
+    n4_handle.shutdown().await;
     cluster.shutdown().await;
 }

@@ -26,6 +26,7 @@ pub mod client;
 pub mod compute_econ;
 pub mod fabric;
 pub mod host_guard;
+pub mod nexus_db_plane;
 
 pub use compute_econ::{ComputeJobRequest, PlacementQuery};
 pub use fabric::{ClusterJoinRequest, MigrateCellRequest, PeerHealthState};
@@ -33,6 +34,7 @@ pub use host_guard::{
     build_openraft_execution_auth, ensure_host_guard_tables, OpenRaftHostGuard, OpenRaftHostHold,
     OpenRaftHostStopAttestation, SYS_HOST_OWNERSHIP,
 };
+pub use nexus_db_plane::DbQueryRequest;
 
 use anyhow::{anyhow, Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
@@ -586,6 +588,10 @@ pub struct DaemonState {
     pub host_guard: Arc<OpenRaftHostGuard>,
     pub dispatch_notify: Arc<Notify>,
     pub cas: Arc<CasStore>,
+    /// Native persistent multi-model Nexus-DB instance (`<data_dir>/nexus.db`), shared across
+    /// SurrealQL, native KV, Graph, FTS, Vector, GraphQL, ISO GQL, `LIVE SELECT`, `DEFINE API`,
+    /// `BlobBridge`, and `nexus::system` infrastructure tables!
+    pub nexus_db: nexus_db::NexusDb,
     pub artifacts: Arc<ArtifactManager>,
     pub execution: Arc<ExecutionManager>,
     pub capabilities: NodeCapabilities,
@@ -610,7 +616,7 @@ impl DaemonState {
         }
     }
 
-    /// Return all known cluster nodes (bootstrap + dynamic + OpenRaft `_sys_cluster_nodes/*`).
+    /// Return all known cluster nodes (bootstrap + dynamic + OpenRaft `dynamic_cluster_nodes`).
     pub fn all_known_nodes(&self) -> Vec<BootstrapNodeEntry> {
         let mut map: BTreeMap<String, BootstrapNodeEntry> = self.cluster.nodes.clone();
         if let Ok(dyn_g) = self.dynamic_nodes.read() {
@@ -619,14 +625,20 @@ impl DaemonState {
             }
         }
         if let Ok((_, applied)) = self.openraft.state_machine.read_applied_state() {
-            for entry in applied.app_state.values() {
-                if entry.namespace == "_sys_cluster_nodes" {
-                    if let Ok(raw) = B64.decode(&entry.value_b64) {
-                        if let Ok(node) = serde_json::from_slice::<BootstrapNodeEntry>(&raw) {
-                            map.insert(node.node_id.clone(), node);
-                        }
-                    }
-                }
+            for n in applied.dynamic_cluster_nodes.values() {
+                map.insert(
+                    n.node_id.clone(),
+                    BootstrapNodeEntry {
+                        node_id: n.node_id.clone(),
+                        identity_id: n.identity_id.clone(),
+                        raft_node_id: n.raft_node_id,
+                        mesh_addr: n.mesh_addr.clone(),
+                        raft_addr: n.raft_addr.clone(),
+                        api_addr: n.api_addr.clone(),
+                        ed25519_pubkey: n.ed25519_pubkey.clone(),
+                        iroh_endpoint_id: n.iroh_endpoint_id.clone(),
+                    },
+                );
             }
         }
         map.into_values().collect()
@@ -1890,7 +1902,7 @@ async fn api_publish_artifact(req: &mut Request, depot: &mut Depot, res: &mut Re
 /// authoritative OpenRaft leader, bound strictly against BOTH committed OpenRaft membership AND
 /// the replicated non-revoked `key_registry` (`SYS_KEY_REGISTRY`). Never trusts `current_leader`
 /// metrics alone — rejects missing, stale, non-voter, or inconsistent identity mappings with `403`.
-async fn verify_caller_is_current_raft_leader(
+pub(crate) async fn verify_caller_is_current_raft_leader(
     st: &Arc<DaemonState>,
     caller_key_id: &str,
 ) -> std::result::Result<u64, ApiAuthError> {
@@ -2632,12 +2644,9 @@ async fn deploy_cell_orchestrated(
         let _ = st
             .openraft
             .raft
-            .client_write(NexusRaftCommand::PutAppState {
-                namespace: "_sys_artifact_backup".to_string(),
-                key: workload_id.clone(),
-                value_b64: B64.encode(backup_cid.as_bytes()),
-                content_type: "text/plain".to_string(),
-                updated_at_ms: now_ms(),
+            .client_write(NexusRaftCommand::RecordArtifactBackup {
+                workload_id: workload_id.clone(),
+                backup_cid,
             })
             .await;
     }
@@ -3162,7 +3171,13 @@ impl SpawnedDaemonHandle {
         self.bootstrap_task.abort();
         self.server_handle
             .stop_graceful(Some(Duration::from_millis(200)));
-        let _ = tokio::time::timeout(Duration::from_secs(2), self.http_task).await;
+        let http_abort = self.http_task.abort_handle();
+        if tokio::time::timeout(Duration::from_millis(800), self.http_task)
+            .await
+            .is_err()
+        {
+            http_abort.abort();
+        }
         self.mesh_task.abort();
         let _ = tokio::time::timeout(Duration::from_millis(500), self.health_task).await;
         let _ = tokio::time::timeout(Duration::from_millis(500), self.reconciler_task).await;
@@ -3237,13 +3252,25 @@ pub fn build_daemon_router(state: Arc<DaemonState>) -> Router {
                 .get(fabric::api_storage_get)
                 .delete(fabric::api_storage_delete),
         )
-        // Slice 1: OpenRaft-Replicated Application KV State (`/api/v1/data/...`)
-        .push(Router::with_path("/api/v1/data/{namespace}").get(fabric::api_data_list))
+        // Native Unified Multi-Model Nexus-DB (`/api/v1/db/...` & `/sql` — ZERO separate KV store!)
+        .push(Router::with_path("/api/v1/db/query").post(nexus_db_plane::api_db_query))
+        .push(Router::with_path("/sql").post(nexus_db_plane::api_db_query))
+        .push(Router::with_path("/api/v1/db/status").get(nexus_db_plane::api_db_status))
+        .push(Router::with_path("/api/v1/db/graphql").post(nexus_db_plane::api_db_graphql))
+        .push(Router::with_path("/api/v1/db/gql").post(nexus_db_plane::api_db_gql))
+        .push(Router::with_path("/api/v1/db/kv/{ns}/{db}").get(nexus_db_plane::api_db_kv_list))
         .push(
-            Router::with_path("/api/v1/data/{namespace}/{key}")
-                .put(fabric::api_data_put)
-                .get(fabric::api_data_get)
-                .delete(fabric::api_data_delete),
+            Router::with_path("/api/v1/db/kv/{ns}/{db}/{**key}")
+                .put(nexus_db_plane::api_db_kv_put)
+                .get(nexus_db_plane::api_db_kv_get)
+                .delete(nexus_db_plane::api_db_kv_delete),
+        )
+        .push(
+            Router::with_path("/api/v1/db/api/{ns}/{db}/{**path}")
+                .get(nexus_db_plane::api_db_invoke_api)
+                .post(nexus_db_plane::api_db_invoke_api)
+                .put(nexus_db_plane::api_db_invoke_api)
+                .delete(nexus_db_plane::api_db_invoke_api),
         )
         // Slice 1: Cross-Node L7 Workload Ingress (`/apps/{cell_id}[/{**rest}]`)
         .push(
@@ -3292,6 +3319,12 @@ pub fn build_daemon_router(state: Arc<DaemonState>) -> Router {
                 .delete(fabric::mesh_apps_forward)
                 .patch(fabric::mesh_apps_forward),
         )
+        .push(
+            Router::with_path("/mesh/v1/db/wal")
+                .post(nexus_db_plane::mesh_db_wal_apply)
+                .get(nexus_db_plane::mesh_db_wal_pull),
+        )
+        .push(Router::with_path("/mesh/v1/db/snapshot").get(nexus_db_plane::mesh_db_snapshot))
         .push(
             Router::with_path("/mesh/v1/compute/run-shard")
                 .post(compute_econ::mesh_compute_run_shard),
@@ -3582,8 +3615,18 @@ pub async fn spawn_node_daemon(cfg: NodeDaemonConfig) -> Result<SpawnedDaemonHan
         )
         .await?;
 
+    // Open the single persistent multi-model Nexus-DB store (`<data_dir>/nexus.db`), shared
+    // natively across SurrealQL, KV, Graph, FTS, Vector, GraphQL, ISO GQL, `LIVE SELECT`,
+    // `DEFINE API`, `BlobBridge`, and `nexus::system` infrastructure tables!
+    let nexus_db_path = cfg.data_dir.join("nexus.db");
+    let nexus_db = nexus_db::NexusDb::open_disk(&nexus_db_path).with_context(|| {
+        format!(
+            "Failed opening persistent Nexus-DB at '{}'",
+            nexus_db_path.display()
+        )
+    })?;
     let cas_dir = cfg.data_dir.join("cas");
-    let db = Arc::new(Database::open_mem());
+    let db = Arc::new(Database::from_nexus_db(nexus_db.clone()));
     let blob_bridge = Arc::new(BlobBridge::new_in(db.clone(), &cas_dir).await?);
     let cas = Arc::new(CasStore::new(blob_bridge));
     let artifacts = Arc::new(ArtifactManager::new((*cas).clone(), initial_artifact_policy));
@@ -3749,6 +3792,7 @@ pub async fn spawn_node_daemon(cfg: NodeDaemonConfig) -> Result<SpawnedDaemonHan
         host_guard,
         dispatch_notify: Arc::new(Notify::new()),
         cas,
+        nexus_db,
         artifacts,
         execution,
         capabilities: capabilities.clone(),

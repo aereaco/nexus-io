@@ -164,6 +164,16 @@ impl Database {
         self.tx_mutex.lock().await
     }
 
+    /// Wrap an existing persistent `NexusDb` instance (shared by `NexusNodeDaemon` and `BlobBridge`).
+    pub fn from_nexus_db(inner: NexusDb) -> Self {
+        let client = DbClient::new(inner.clone());
+        Self {
+            inner,
+            client,
+            tx_mutex: Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
+
     /// Open an in-memory `nexus-db` instance (instant startup for tests & ephemeral cells).
     pub fn open_mem() -> Self {
         let inner = NexusDb::open_mem();
