@@ -49,7 +49,7 @@ impl NodeResources {
             storage_free = storage_free.saturating_add(d.available_space());
         }
 
-        // 3. GPU Telemetry (NVML - Desktop/Server only; gated out on Android/iOS)
+        // 3. GPU Telemetry (NVML when `ops-gpu` enabled, plus safe `nvidia-smi` CLI fallback in `core`!)
         #[allow(unused_mut)]
         let mut gpus = vec![];
         #[cfg(all(feature = "ops-gpu", not(any(target_os = "android", target_os = "ios"))))]
@@ -65,6 +65,34 @@ impl NodeResources {
                             vram_total: mem.0,
                             vram_free: mem.1,
                         });
+                    }
+                }
+            }
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if gpus.is_empty() {
+            if let Ok(out) = std::process::Command::new("nvidia-smi")
+                .args([
+                    "--query-gpu=name,memory.total,memory.free",
+                    "--format=csv,noheader,nounits",
+                ])
+                .output()
+            {
+                if out.status.success() {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    for line in stdout.lines() {
+                        let parts: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
+                        if parts.len() >= 3 {
+                            let total_mb = parts[1].parse::<u64>().unwrap_or(0);
+                            let free_mb = parts[2].parse::<u64>().unwrap_or(0);
+                            if total_mb > 0 {
+                                gpus.push(GpuInfo {
+                                    name: parts[0].to_string(),
+                                    vram_total: total_mb.saturating_mul(1024 * 1024),
+                                    vram_free: free_mb.saturating_mul(1024 * 1024),
+                                });
+                            }
+                        }
                     }
                 }
             }
@@ -99,8 +127,52 @@ impl NodeResources {
         }
     }
 
+    pub fn total_vram_total_mb(&self) -> u64 {
+        self.gpus.iter().map(|g| g.vram_total / 1024 / 1024).sum()
+    }
+
     pub fn total_vram_free_mb(&self) -> u64 {
         self.gpus.iter().map(|g| g.vram_free / 1024 / 1024).sum()
+    }
+
+    /// Combine real hardware telemetry with explicit daemon capacity ceilings, GPU declarations,
+    /// sustainability flag, and operator labels.
+    pub fn with_daemon_overrides(
+        mut self,
+        cpu_cores: u32,
+        ram_mb: u64,
+        advertised_gpus: Option<&[GpuInfo]>,
+        is_green_override: Option<bool>,
+        extra_labels: &BTreeMap<String, String>,
+    ) -> Self {
+        if cpu_cores > 0 {
+            self.cpu_cores = cpu_cores;
+        }
+        if ram_mb > 0 {
+            let bytes = ram_mb.saturating_mul(1024 * 1024);
+            self.memory_total = bytes;
+            self.memory_free = self.memory_free.min(bytes).max(bytes);
+        }
+        if let Some(gpus) = advertised_gpus {
+            self.gpus = gpus.to_vec();
+        }
+        if let Some(g) = is_green_override {
+            self.is_green = g;
+        }
+        if self.gpus.is_empty() {
+            self.labels.remove("gpu");
+        } else {
+            self.labels.insert("gpu".to_string(), "true".to_string());
+        }
+        if self.is_green {
+            self.labels.insert("green".to_string(), "true".to_string());
+        } else {
+            self.labels.remove("green");
+        }
+        for (k, v) in extra_labels {
+            self.labels.insert(k.clone(), v.clone());
+        }
+        self
     }
 
     pub fn memory_free_mb(&self) -> u64 {

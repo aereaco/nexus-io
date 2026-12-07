@@ -23,8 +23,12 @@
 //!   requires verified host-signed `OpenRaftHostStopAttestation` before committing `ConfirmRelease`.
 
 pub mod client;
+pub mod compute_econ;
+pub mod fabric;
 pub mod host_guard;
 
+pub use compute_econ::{ComputeJobRequest, PlacementQuery};
+pub use fabric::{ClusterJoinRequest, MigrateCellRequest, PeerHealthState};
 pub use host_guard::{
     build_openraft_execution_auth, ensure_host_guard_tables, OpenRaftHostGuard, OpenRaftHostHold,
     OpenRaftHostStopAttestation, SYS_HOST_OWNERSHIP,
@@ -50,22 +54,28 @@ use crate::artifact::{
     NEXUS_WASM_ARTIFACT_TYPE, OCI_EMPTY_CONFIG_MEDIA_TYPE, OCI_IMAGE_CONFIG_MEDIA_TYPE,
     OCI_IMAGE_LAYER_TAR,
 };
+use crate::compute::telemetry::{GpuInfo, NodeResources};
 use crate::daemon::client::DaemonTlsClientConfig;
+use crate::daemon::compute_econ::{
+    commit_economic_usage_event, select_ranked_nodes_4d, EconomicMeterInput,
+};
+use crate::daemon::fabric::backup_deploy_artifact_for_healing;
 use crate::daemon::host_guard::serve_framed_openraft_host_listener;
 use crate::db::Database;
 use crate::execution::{
-    BackendKind, EnforcementLevel, EnforcementProfile, ExecutionInstanceReport, ExecutionManager,
-    ExecutionStatus, NodeCapabilities,
+    BackendKind, ExecutionInstanceReport, ExecutionManager, ExecutionStatus, NodeCapabilities,
 };
 use crate::mesh::consensus::{
     ConsensusMode, GenesisAgreementReceipt, GenesisProvisioningOrder, GroupMember,
 };
 use crate::mesh::openraft_proto::{
     ensure_raft_tables, DispatchIntentState, DurableDeploymentState, DurableIntentSpec,
-    NexusRaftCommand, NexusRaftNode, NexusRaftResponse, OpenRaftDaemonHandle,
+    EconomicEventKind, NexusRaftCommand, NexusRaftNode, NexusRaftResponse, OpenRaftDaemonHandle,
     QuorumFreshnessStatus,
 };
-use crate::mesh::resources::{NodeAdvertisement, NodeCapacityCeiling, NodeReservation};
+use crate::mesh::resources::{
+    GpuCapability, NodeAdvertisement, NodeCapacityCeiling, NodeReservation,
+};
 use crate::mesh::transport::{FreshnessCheckFn, ServerTransportLimits};
 use crate::registry::REGISTRY_BUCKET;
 use crate::security::{
@@ -78,7 +88,7 @@ use crate::security::{
 };
 use crate::storage::{BlobBridge, CasStore};
 
-const MAX_API_BODY_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_API_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 // =============================================================================
 // 1. Public-Only Cluster Bootstrap Specification (`cluster.json` — ZERO Private Keys)
@@ -283,6 +293,21 @@ pub struct NodeDaemonConfig {
     pub tls_key_pem: Option<Vec<u8>>,
     /// Optional trusted CA/pinned certificate PEM for outgoing HTTPS peer/leader-forwarding calls.
     pub tls_ca_pem: Option<Vec<u8>>,
+    /// Slice 3: Optional explicit GPU inventory override (when `None`, uses live NVML / `nvidia-smi` scan).
+    pub advertised_gpus: Option<Vec<GpuInfo>>,
+    /// Slice 3/4: Optional green renewable energy override (when `None`, uses `NEXUS_GREEN=1` env).
+    pub is_green: Option<bool>,
+    /// Slice 3: Optional operator-supplied node labels (`region=eu`, `tier=gpu`, etc.).
+    pub node_labels: BTreeMap<String, String>,
+    /// Slice 3: Optional real HTTP AI inference provider URL hosted on/attached to this node
+    /// (e.g. `http://127.0.0.1:11434` for Ollama or `http://127.0.0.1:8080/v1` for OpenAI-compatible).
+    pub inference_endpoint: Option<String>,
+    /// Slice 2: Interval (ms) between peer health/telemetry probes (default `500`).
+    pub health_probe_interval_ms: u64,
+    /// Slice 2: Duration (ms) a peer must remain unreachable before autonomous healing triggers (default `3000`).
+    pub node_dead_timeout_ms: u64,
+    /// Slice 1: Default HRW replication factor for distributed object storage PUTs (default `2`).
+    pub storage_replication_factor: usize,
     /// Production Iroh/QUIC mutual-identity OpenRaft transport config (`storage-p2p`).
     #[cfg(feature = "storage-p2p")]
     pub iroh_transport: Option<DaemonIrohTransportConfig>,
@@ -310,6 +335,13 @@ impl NodeDaemonConfig {
             tls_cert_pem: None,
             tls_key_pem: None,
             tls_ca_pem: None,
+            advertised_gpus: None,
+            is_green: None,
+            node_labels: BTreeMap::new(),
+            inference_endpoint: None,
+            health_probe_interval_ms: 500,
+            node_dead_timeout_ms: 3_000,
+            storage_replication_factor: 2,
             #[cfg(feature = "storage-p2p")]
             iroh_transport: None,
         }
@@ -391,6 +423,12 @@ pub struct NodeCapabilitiesResponse {
     pub signed_advertisement: NodeAdvertisement,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub genesis_receipt: Option<GenesisAgreementReceipt>,
+    /// Live 4D CPU + GPU + RAM + Storage + Green + Labels hardware snapshot (Slice 3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<NodeResources>,
+    /// Optional real upstream AI inference provider URL exposed by this node (Slice 3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inference_endpoint: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -421,6 +459,8 @@ pub struct DeployCellRequest {
     #[serde(default = "default_ram")]
     pub ram_mb: u64,
     #[serde(default)]
+    pub gpu_vram_mb: u64,
+    #[serde(default)]
     pub require_hard_isolated: bool,
     #[serde(default)]
     pub entrypoint: Option<String>,
@@ -433,6 +473,21 @@ pub struct DeployCellRequest {
     /// Optional caller-supplied idempotency key for duplicate dispatch deduplication.
     #[serde(default)]
     pub request_id: Option<String>,
+    /// Optional host TCP port exposed by a container/VM HTTP workload for L7 `/apps/{cell_id}` ingress.
+    #[serde(default)]
+    pub service_port: Option<u16>,
+    /// Optional developer principal ID receiving the 35% RLP share.
+    #[serde(default)]
+    pub developer_id: Option<String>,
+    /// Optional 4D scheduling requirements (`["gpu", "green", "vram:4096"]`).
+    #[serde(default)]
+    pub requires: Vec<String>,
+    /// Optional label selectors (`["tier=gpu", "region=local"]`).
+    #[serde(default)]
+    pub labels: Vec<String>,
+    /// Optional HRW data-locality affinity key.
+    #[serde(default)]
+    pub affinity_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -535,9 +590,101 @@ pub struct DaemonState {
     pub execution: Arc<ExecutionManager>,
     pub capabilities: NodeCapabilities,
     pub peer_ids: Vec<String>,
+    /// Slice 2: Dynamically joined nodes registered at runtime (merged with `cluster.nodes`).
+    pub dynamic_nodes: Arc<RwLock<BTreeMap<String, BootstrapNodeEntry>>>,
+    /// Slice 2/3/4: Live peer liveness, observed `uptime_bps`, and latest 4D `NodeResources`.
+    pub peer_health: Arc<RwLock<BTreeMap<String, PeerHealthState>>>,
+    /// Slice 3: Baseline local hardware resources (CPU + GPU + RAM + Storage + Green + Labels).
+    pub base_local_resources: NodeResources,
+    /// Slice 3: Optional real HTTP AI inference provider URL hosted on/attached to this node.
+    pub inference_endpoint: Option<String>,
+    pub health_probe_interval_ms: u64,
+    pub node_dead_timeout_ms: u64,
+    pub storage_replication_factor: usize,
 }
 
 impl DaemonState {
+    pub fn register_dynamic_node(&self, entry: BootstrapNodeEntry) {
+        if let Ok(mut g) = self.dynamic_nodes.write() {
+            g.insert(entry.node_id.clone(), entry);
+        }
+    }
+
+    /// Return all known cluster nodes (bootstrap + dynamic + OpenRaft `_sys_cluster_nodes/*`).
+    pub fn all_known_nodes(&self) -> Vec<BootstrapNodeEntry> {
+        let mut map: BTreeMap<String, BootstrapNodeEntry> = self.cluster.nodes.clone();
+        if let Ok(dyn_g) = self.dynamic_nodes.read() {
+            for (k, v) in dyn_g.iter() {
+                map.insert(k.clone(), v.clone());
+            }
+        }
+        if let Ok((_, applied)) = self.openraft.state_machine.read_applied_state() {
+            for entry in applied.app_state.values() {
+                if entry.namespace == "_sys_cluster_nodes" {
+                    if let Ok(raw) = B64.decode(&entry.value_b64) {
+                        if let Ok(node) = serde_json::from_slice::<BootstrapNodeEntry>(&raw) {
+                            map.insert(node.node_id.clone(), node);
+                        }
+                    }
+                }
+            }
+        }
+        map.into_values().collect()
+    }
+
+    pub fn find_node_by_id(&self, node_id: &str) -> Option<BootstrapNodeEntry> {
+        self.all_known_nodes()
+            .into_iter()
+            .find(|n| n.node_id == node_id)
+    }
+
+    pub fn find_node_by_raft_id(&self, raft_id: u64) -> Option<BootstrapNodeEntry> {
+        self.all_known_nodes()
+            .into_iter()
+            .find(|n| n.raft_node_id == raft_id)
+    }
+
+    /// Return sorted list of healthy node IDs (defaults to all known nodes before first probe fails).
+    pub fn healthy_node_ids_sorted(&self) -> Vec<String> {
+        let health = self
+            .peer_health
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let mut ids: Vec<String> = self
+            .all_known_nodes()
+            .into_iter()
+            .filter(|n| {
+                n.node_id == self.node_id
+                    || health.get(&n.node_id).map(|h| h.healthy).unwrap_or(true)
+            })
+            .map(|n| n.node_id)
+            .collect();
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+
+    /// Snapshot of this node's live 4D hardware resources adjusted for active host capacity holds.
+    pub async fn current_node_resources(&self) -> NodeResources {
+        let mut res = self.base_local_resources.clone();
+        res.timestamp = chrono::Utc::now().timestamp();
+        if let Ok(reserved) = self.host_guard.reserved_capacity_now().await {
+            let avail_ram = self
+                .ram_mb
+                .saturating_sub(reserved.ram_mb)
+                .saturating_mul(1024 * 1024);
+            res.memory_free = avail_ram;
+            let mut rem_vram = reserved.gpu_vram_mb.saturating_mul(1024 * 1024);
+            for gpu in &mut res.gpus {
+                let take = gpu.vram_free.min(rem_vram);
+                gpu.vram_free = gpu.vram_free.saturating_sub(take);
+                rem_vram = rem_vram.saturating_sub(take);
+            }
+        }
+        res
+    }
+
     pub fn current_privkey(&self) -> String {
         self.ed25519_privkey
             .read()
@@ -587,6 +734,24 @@ impl DaemonState {
         let reserved = self.host_guard.reserved_capacity_now().await?;
         let avail_cpu = self.cpu_cores.saturating_sub(reserved.cpu_cores);
         let avail_ram = self.ram_mb.saturating_sub(reserved.ram_mb);
+        let local_res = self.current_node_resources().await;
+        let gpu_caps: Vec<GpuCapability> = local_res
+            .gpus
+            .iter()
+            .map(|g| GpuCapability {
+                vendor: if g.name.to_ascii_lowercase().contains("amd") {
+                    "AMD".to_string()
+                } else if g.name.to_ascii_lowercase().contains("apple") {
+                    "Apple".to_string()
+                } else {
+                    "NVIDIA".to_string()
+                },
+                model: g.name.clone(),
+                vram_mb: g.vram_total / 1024 / 1024,
+                free_vram_mb: g.vram_free / 1024 / 1024,
+                apis: vec!["cuda".to_string(), "vulkan".to_string()],
+            })
+            .collect();
         let mut adv = NodeAdvertisement {
             node_id: self.node_id.clone(),
             identity_id: self.identity_id.clone(),
@@ -600,10 +765,10 @@ impl DaemonState {
             ram_mb: self.ram_mb,
             available_ram_mb: avail_ram,
             shared_arena_mb: 1024,
-            cas_storage_gb: 100,
+            cas_storage_gb: (local_res.storage_free / 1024 / 1024 / 1024).max(1),
             verified_local_cas_cids: vec![],
             advertised_cas_cids: vec![],
-            gpus: vec![],
+            gpus: gpu_caps,
             wasm_slots: self.capabilities.slot_capacity_for(BackendKind::Wasm),
             healthy: true,
             tombstone: false,
@@ -777,10 +942,11 @@ impl DaemonState {
         let node_kid = self.current_node_key_id();
         let node_sk = self.current_privkey();
 
-        for entry in self.cluster.nodes.values() {
+        for entry in self.all_known_nodes() {
             if entry.node_id == self.node_id {
                 let adv = self.signed_advertisement().await?;
                 let reserved = self.host_guard.reserved_capacity_now().await?;
+                let resources = self.current_node_resources().await;
                 all_caps.push(NodeCapabilitiesResponse {
                     api_version: "nexus.io/v1".into(),
                     node_id: self.node_id.clone(),
@@ -794,17 +960,22 @@ impl DaemonState {
                     capabilities: self.capabilities.clone(),
                     signed_advertisement: adv,
                     genesis_receipt: None,
+                    resources: Some(resources),
+                    inference_endpoint: self.inference_endpoint.clone(),
                 });
             } else {
                 let url = self.peer_api_url(&entry.api_addr);
-                if let Ok((200, val)) = client::daemon_api_json_signed_tls(
-                    "GET",
-                    &url,
-                    "/mesh/v1/capabilities",
-                    None,
-                    &node_kid,
-                    &node_sk,
-                    self.tls_client.as_ref(),
+                if let Ok(Ok((200, val))) = tokio::time::timeout(
+                    Duration::from_millis(1500),
+                    client::daemon_api_json_signed_tls(
+                        "GET",
+                        &url,
+                        "/mesh/v1/capabilities",
+                        None,
+                        &node_kid,
+                        &node_sk,
+                        self.tls_client.as_ref(),
+                    ),
                 )
                 .await
                 {
@@ -955,7 +1126,7 @@ impl DaemonState {
     }
 }
 
-fn parse_backend_kind(raw: &str) -> Result<BackendKind> {
+pub(crate) fn parse_backend_kind(raw: &str) -> Result<BackendKind> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "wasm" => Ok(BackendKind::Wasm),
         "container" | "oci" => Ok(BackendKind::Container),
@@ -971,7 +1142,7 @@ fn parse_backend_kind(raw: &str) -> Result<BackendKind> {
 // 3. Request Signature Extraction, Real Freshness Gate, & Authentic Forwarding
 // =============================================================================
 
-fn extract_sig_headers(req: &Request) -> std::result::Result<ApiSignatureHeaders, ApiAuthError> {
+pub(crate) fn extract_sig_headers(req: &Request) -> std::result::Result<ApiSignatureHeaders, ApiAuthError> {
     let hdr = |name: &str| -> std::result::Result<String, ApiAuthError> {
         req.headers()
             .get(name)
@@ -997,7 +1168,7 @@ fn extract_sig_headers(req: &Request) -> std::result::Result<ApiSignatureHeaders
     })
 }
 
-fn render_auth_error(res: &mut Response, err: ApiAuthError) {
+pub(crate) fn render_auth_error(res: &mut Response, err: ApiAuthError) {
     let status = StatusCode::from_u16(err.http_status_code()).unwrap_or(StatusCode::UNAUTHORIZED);
     res.status_code(status);
     res.render(Json(serde_json::json!({
@@ -1014,7 +1185,7 @@ fn render_auth_error(res: &mut Response, err: ApiAuthError) {
 /// - `Ok(Some(()))` if the request was forwarded and response rendered (caller should return!)
 /// - `Ok(None)` if this node IS the Raft leader (caller proceeds locally!)
 /// - `Err(ApiAuthError)` if this node is stale/partitioned or has no leader (`503`)!
-async fn maybe_forward_mutation_to_leader(
+pub(crate) async fn maybe_forward_mutation_to_leader(
     req: &mut Request,
     st: &Arc<DaemonState>,
     res: &mut Response,
@@ -1028,7 +1199,7 @@ async fn maybe_forward_mutation_to_leader(
     match freshness {
         QuorumFreshnessStatus::FreshLeader { .. } => Ok(None),
         QuorumFreshnessStatus::FreshFollower { leader_id, .. } => {
-            let leader_entry = st.raft_members_by_id.get(&leader_id).ok_or_else(|| {
+            let leader_entry = st.find_node_by_raft_id(leader_id).ok_or_else(|| {
                 ApiAuthError::StaleAuthorizationState(format!(
                     "Current Raft leader {} not found in cluster directory",
                     leader_id
@@ -1073,7 +1244,7 @@ async fn maybe_forward_mutation_to_leader(
     }
 }
 
-async fn authenticate_operator(
+pub(crate) async fn authenticate_operator(
     req: &mut Request,
     st: &Arc<DaemonState>,
     required_role: OperatorRole,
@@ -1133,7 +1304,7 @@ async fn authenticate_operator(
     }
 }
 
-async fn authenticate_node_peer(
+pub(crate) async fn authenticate_node_peer(
     req: &mut Request,
     st: &Arc<DaemonState>,
     require_fresh_quorum: bool,
@@ -1221,6 +1392,7 @@ async fn api_health(req: &mut Request, depot: &mut Depot, res: &mut Response) {
 }
 
 async fn render_node_capabilities(st: &Arc<DaemonState>, res: &mut Response) {
+    let resources = st.current_node_resources().await;
     match (
         st.host_guard.reserved_capacity_now().await,
         st.signed_advertisement().await,
@@ -1239,6 +1411,8 @@ async fn render_node_capabilities(st: &Arc<DaemonState>, res: &mut Response) {
                 capabilities: st.capabilities.clone(),
                 signed_advertisement,
                 genesis_receipt: None,
+                resources: Some(resources),
+                inference_endpoint: st.inference_endpoint.clone(),
             }));
         }
         (Err(e), _) | (_, Err(e)) => {
@@ -2049,7 +2223,11 @@ async fn mesh_workload_terminate(req: &mut Request, depot: &mut Depot, res: &mut
         })));
         return;
     };
-    let Some(reservation) = applied.reservations.get(&intent.resource_key) else {
+    let Some(reservation) = applied
+        .reservations_by_intent
+        .get(&payload.intent_id)
+        .or_else(|| applied.reservations.get(&intent.resource_key))
+    else {
         res.status_code(StatusCode::NOT_FOUND);
         res.render(Json(serde_json::json!({
             "error": format!("Committed reservation '{}' not found on host", intent.resource_key)
@@ -2126,7 +2304,7 @@ pub async fn reconcile_dispatch_intents_once(st: &Arc<DaemonState>) -> Result<us
         let Some(spec) = cur_applied.intent_specs.get(&intent_id).cloned() else {
             continue;
         };
-        let Some(target_entry) = st.cluster.nodes.get(&intent.target_node_id) else {
+        let Some(target_entry) = st.find_node_by_id(&intent.target_node_id) else {
             continue;
         };
         let target_url = st.peer_api_url(&target_entry.api_addr);
@@ -2250,8 +2428,11 @@ pub async fn reconcile_dispatch_intents_once(st: &Arc<DaemonState>) -> Result<us
                         lease_id,
                         cpu_cores: spec.cpu_cores,
                         ram_mb: spec.ram_mb,
+                        gpu_vram_mb: spec.gpu_vram_mb,
                         desired_running: true,
                         recorded_at_ms: now_ms(),
+                        service_port: spec.service_port,
+                        developer_id: spec.developer_id.clone(),
                     };
                     let _ = st
                         .openraft
@@ -2293,7 +2474,7 @@ async fn api_deploy_cell(req: &mut Request, depot: &mut Depot, res: &mut Respons
             return;
         }
     }
-    let Some((_, raw_body)) =
+    let Some((principal, raw_body)) =
         authenticate_operator(req, &st, OperatorRole::Deployer, true, res).await
     else {
         return;
@@ -2306,7 +2487,7 @@ async fn api_deploy_cell(req: &mut Request, depot: &mut Depot, res: &mut Respons
             return;
         }
     };
-    match deploy_cell_orchestrated(&st, payload).await {
+    match deploy_cell_orchestrated(&st, payload, &principal.key_id).await {
         Ok(val) => res.render(Json(val)),
         Err(e) => {
             res.status_code(StatusCode::BAD_REQUEST);
@@ -2318,6 +2499,7 @@ async fn api_deploy_cell(req: &mut Request, depot: &mut Depot, res: &mut Respons
 async fn deploy_cell_orchestrated(
     st: &Arc<DaemonState>,
     req: DeployCellRequest,
+    operator_id: &str,
 ) -> Result<serde_json::Value> {
     let backend = parse_backend_kind(&req.backend)?;
     let workload_id = format!("wl-{}-{}", req.cell_id, req.replica_id);
@@ -2379,62 +2561,49 @@ async fn deploy_cell_orchestrated(
         );
     }
 
-    let min_enforcement = if req.require_hard_isolated {
-        Some(EnforcementProfile {
-            isolation: EnforcementLevel::HardIsolated,
-            ..Default::default()
-        })
-    } else {
-        None
+    // 1. Select best eligible target node using 4D CPU + GPU VRAM + RAM + Storage + Labels + HRW locality!
+    let query = PlacementQuery {
+        backend: Some(backend),
+        require_hard_isolated: req.require_hard_isolated,
+        min_cpu: req.cpu_cores.max(1),
+        min_ram_mb: req.ram_mb,
+        min_vram_mb: req.gpu_vram_mb,
+        requires: req.requires.clone(),
+        labels: req.labels.clone(),
+        affinity_key: req.affinity_key.clone(),
+        require_inference_endpoint: false,
+        exclude_nodes: std::collections::BTreeSet::new(),
     };
-
-    // 1. Refresh live peer capabilities verified against committed `SYS_KEY_REGISTRY`.
-    let live_nodes = st.refresh_mesh_crdt().await?;
-
-    // 2. Select best eligible target node.
-    let mut candidates: Vec<&NodeCapabilitiesResponse> = live_nodes
-        .iter()
-        .filter(|n| {
-            n.capabilities
-                .supports_backend(backend, min_enforcement.as_ref())
-                && n.capabilities.slot_capacity_for(backend) >= 1
-                && n.signed_advertisement.available_cpu_cores >= req.cpu_cores
-                && n.signed_advertisement.available_ram_mb >= req.ram_mb
-        })
-        .collect();
-    candidates.sort_by(|a, b| {
-        b.signed_advertisement
-            .available_cpu_cores
-            .cmp(&a.signed_advertisement.available_cpu_cores)
-            .then_with(|| a.node_id.cmp(&b.node_id))
-    });
-    let target = candidates.first().ok_or_else(|| {
+    let ranked = select_ranked_nodes_4d(st, &query).await?;
+    let (target_entry, target_cap, _routing_score) = ranked.into_iter().next().ok_or_else(|| {
         anyhow!(
-            "No eligible node in mesh '{}' supports backend {:?} (hard_isolated={}, cpu>={}, ram>={}MB)",
+            "No eligible node in mesh '{}' supports backend {:?} (hard_isolated={}, cpu>={}, ram>={}MB, vram>={}MB)",
             st.group_id,
             backend,
             req.require_hard_isolated,
             req.cpu_cores,
-            req.ram_mb
+            req.ram_mb,
+            req.gpu_vram_mb
         )
     })?;
-    let target_node_id = target.node_id.clone();
+    let target_node_id = target_entry.node_id.clone();
 
     let node_kid = st.current_node_key_id();
     let node_sk = st.current_privkey();
 
-    // 3. Replicate verified artifact to target node's local CAS over node-authenticated `/mesh/v1/artifacts/replicate`!
-    let target_api_url = st.peer_api_url(&target.api_addr);
+    // 2. Replicate verified artifact to target node's local CAS over node-authenticated `/mesh/v1/artifacts/replicate`!
+    let pub_payload = PublishArtifactRequest {
+        backend: backend.canonical_tag().to_string(),
+        reference: req.artifact_reference.clone(),
+        data_b64: req.artifact_b64.clone(),
+        provenance: req.artifact_provenance.clone(),
+    };
+    let target_api_url = st.peer_api_url(&target_entry.api_addr);
     let (pub_status, pub_resp) = client::daemon_api_json_signed_tls(
         "POST",
         &target_api_url,
         "/mesh/v1/artifacts/replicate",
-        Some(&serde_json::json!({
-            "backend": backend.canonical_tag(),
-            "reference": req.artifact_reference,
-            "data_b64": req.artifact_b64,
-            "provenance": req.artifact_provenance
-        })),
+        Some(&serde_json::to_value(&pub_payload)?),
         &node_kid,
         &node_sk,
         st.tls_client.as_ref(),
@@ -2457,7 +2626,23 @@ async fn deploy_cell_orchestrated(
         .unwrap_or("application/octet-stream")
         .to_string();
 
-    // 4. Commit authoritative reservation & durable dispatch intent WITH spec in OpenRaft!
+    // 2b. Retain a cluster-replicated backup copy of the verified artifact so autonomous healing &
+    //     live migration can recover the workload even if the hosting node is SIGKILLed!
+    if let Ok(backup_cid) = backup_deploy_artifact_for_healing(st, &pub_payload).await {
+        let _ = st
+            .openraft
+            .raft
+            .client_write(NexusRaftCommand::PutAppState {
+                namespace: "_sys_artifact_backup".to_string(),
+                key: workload_id.clone(),
+                value_b64: B64.encode(backup_cid.as_bytes()),
+                content_type: "text/plain".to_string(),
+                updated_at_ms: now_ms(),
+            })
+            .await;
+    }
+
+    // 3. Commit authoritative reservation & durable dispatch intent WITH spec in OpenRaft!
     let durable_spec = DurableIntentSpec {
         cell_id: req.cell_id.clone(),
         replica_id: req.replica_id.clone(),
@@ -2469,11 +2654,17 @@ async fn deploy_cell_orchestrated(
         artifact_media_type,
         cpu_cores: req.cpu_cores,
         ram_mb: req.ram_mb,
+        gpu_vram_mb: req.gpu_vram_mb,
         entrypoint: req.entrypoint,
         args: req.args,
         env: req.env,
         lease_ttl_ms: req.lease_ttl_ms,
         created_at_ms: now_ms(),
+        service_port: req.service_port,
+        developer_id: req.developer_id.clone(),
+        requires: req.requires,
+        labels: req.labels,
+        affinity_key: req.affinity_key,
     };
     let raft_res = st
         .openraft
@@ -2543,6 +2734,40 @@ async fn deploy_cell_orchestrated(
         _ => None,
     };
 
+    // Slice 4: Commit real initial workload execution settlement (VPR + RLP + GCI)!
+    if !deduplicated {
+        let gpu_cnt = if req.gpu_vram_mb > 0 {
+            target_cap
+                .resources
+                .as_ref()
+                .map(|r| r.gpus.len().max(1) as u32)
+                .unwrap_or(1)
+        } else {
+            0
+        };
+        let _ = commit_economic_usage_event(
+            st,
+            EconomicMeterInput {
+                tx_id: format!("econ-deploy-{}-e{}", workload_id, fencing_epoch),
+                job_id: workload_id.clone(),
+                event_kind: EconomicEventKind::WorkloadExecution,
+                node_id: target_node_id.clone(),
+                developer_id: req
+                    .developer_id
+                    .clone()
+                    .unwrap_or_else(|| format!("cell:{}", req.cell_id)),
+                user_id: operator_id.to_string(),
+                cpu_cores: req.cpu_cores.max(1),
+                gpu_vram_mb: req.gpu_vram_mb,
+                gpu_count: gpu_cnt,
+                storage_bytes: 0,
+                duration_ms: 1_000,
+                tokens_processed: 0,
+            },
+        )
+        .await;
+    }
+
     let lease_id = format!("raft-auth-{}-e{}", workload_id, fencing_epoch);
     Ok(serde_json::json!({
         "ok": true,
@@ -2588,7 +2813,7 @@ async fn api_inspect_cell(req: &mut Request, depot: &mut Depot, res: &mut Respon
         })));
         return;
     };
-    let Some(target_entry) = st.cluster.nodes.get(&dep.target_node_id) else {
+    let Some(target_entry) = st.find_node_by_id(&dep.target_node_id) else {
         res.render(Json(serde_json::json!({
             "ok": true,
             "target_node_id": dep.target_node_id,
@@ -2650,12 +2875,11 @@ async fn api_terminate_cell(req: &mut Request, depot: &mut Depot, res: &mut Resp
             return;
         }
     }
-    if authenticate_operator(req, &st, OperatorRole::Deployer, true, res)
-        .await
-        .is_none()
-    {
+    let Some((principal, _)) =
+        authenticate_operator(req, &st, OperatorRole::Deployer, true, res).await
+    else {
         return;
-    }
+    };
     let cell_id = req.param::<String>("cell_id").unwrap_or_default();
     let replica_id = req
         .param::<String>("replica_id")
@@ -2676,7 +2900,7 @@ async fn api_terminate_cell(req: &mut Request, depot: &mut Depot, res: &mut Resp
         })));
         return;
     };
-    let Some(target_entry) = st.cluster.nodes.get(&dep.target_node_id) else {
+    let Some(target_entry) = st.find_node_by_id(&dep.target_node_id) else {
         res.status_code(StatusCode::BAD_GATEWAY);
         res.render(Json(serde_json::json!({
             "error": format!("Target node '{}' not found in cluster", dep.target_node_id)
@@ -2882,6 +3106,30 @@ async fn api_terminate_cell(req: &mut Request, depot: &mut Depot, res: &mut Resp
         }
     }
 
+    // Slice 4: Meter real elapsed workload runtime on clean host-attested termination!
+    let elapsed_ms = now_ms().saturating_sub(dep.recorded_at_ms).max(1_000);
+    let _ = commit_economic_usage_event(
+        &st,
+        EconomicMeterInput {
+            tx_id: format!("econ-term-{}-e{}", dep.workload_id, dep.fencing_epoch),
+            job_id: dep.workload_id.clone(),
+            event_kind: EconomicEventKind::WorkloadExecution,
+            node_id: dep.target_node_id.clone(),
+            developer_id: dep
+                .developer_id
+                .clone()
+                .unwrap_or_else(|| format!("cell:{}", dep.cell_id)),
+            user_id: principal.key_id.clone(),
+            cpu_cores: dep.cpu_cores.max(1),
+            gpu_vram_mb: dep.gpu_vram_mb,
+            gpu_count: if dep.gpu_vram_mb > 0 { 1 } else { 0 },
+            storage_bytes: 0,
+            duration_ms: elapsed_ms,
+            tokens_processed: 0,
+        },
+    )
+    .await;
+
     res.render(Json(serde_json::json!({
         "ok": true,
         "target_node_id": dep.target_node_id,
@@ -2904,17 +3152,30 @@ pub struct SpawnedDaemonHandle {
     mesh_task: tokio::task::JoinHandle<()>,
     bootstrap_task: tokio::task::JoinHandle<()>,
     reconciler_task: tokio::task::JoinHandle<()>,
+    health_task: tokio::task::JoinHandle<()>,
 }
 
 impl SpawnedDaemonHandle {
     pub async fn shutdown(self) {
+        self.health_task.abort();
         self.reconciler_task.abort();
         self.bootstrap_task.abort();
         self.server_handle
             .stop_graceful(Some(Duration::from_millis(200)));
         let _ = tokio::time::timeout(Duration::from_secs(2), self.http_task).await;
         self.mesh_task.abort();
+        let _ = tokio::time::timeout(Duration::from_millis(500), self.health_task).await;
+        let _ = tokio::time::timeout(Duration::from_millis(500), self.reconciler_task).await;
+        let _ = tokio::time::timeout(Duration::from_millis(500), self.bootstrap_task).await;
+        let _ = tokio::time::timeout(Duration::from_millis(500), self.mesh_task).await;
         self.state.openraft.shutdown_in_place().await;
+        // Wait briefly for any in-flight Salvo request handlers or spawn_blocking closures to drop
+        // their `Arc<DaemonState>` clones so `state.db` is unlocked cleanly before immediate restart.
+        let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while Arc::strong_count(&self.state) > 1 && tokio::time::Instant::now() < drain_deadline {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        drop(self.state);
     }
 }
 
@@ -2953,8 +3214,89 @@ pub fn build_daemon_router(state: Arc<DaemonState>) -> Router {
                 .get(api_inspect_cell)
                 .delete(api_terminate_cell),
         )
+        // Slice 2: Live migration, healing audit, dynamic cluster membership
+        .push(
+            Router::with_path("/api/v1/cells/{cell_id}/{replica_id}/migrate")
+                .post(fabric::api_migrate_cell),
+        )
+        .push(Router::with_path("/api/v1/healing/events").get(fabric::api_healing_events))
+        .push(Router::with_path("/api/v1/cluster/join").post(fabric::api_cluster_join))
+        .push(Router::with_path("/api/v1/cluster/members").get(fabric::api_cluster_members))
+        // Slice 1: Distributed Object Storage Mesh (`/api/v1/storage/...` + S3 `/s3/...`)
+        .push(Router::with_path("/api/v1/storage/{bucket}").get(fabric::api_storage_list))
+        .push(
+            Router::with_path("/api/v1/storage/{bucket}/{**key}")
+                .put(fabric::api_storage_put)
+                .get(fabric::api_storage_get)
+                .delete(fabric::api_storage_delete),
+        )
+        .push(Router::with_path("/s3/{bucket}").get(fabric::api_storage_list))
+        .push(
+            Router::with_path("/s3/{bucket}/{**key}")
+                .put(fabric::api_storage_put)
+                .get(fabric::api_storage_get)
+                .delete(fabric::api_storage_delete),
+        )
+        // Slice 1: OpenRaft-Replicated Application KV State (`/api/v1/data/...`)
+        .push(Router::with_path("/api/v1/data/{namespace}").get(fabric::api_data_list))
+        .push(
+            Router::with_path("/api/v1/data/{namespace}/{key}")
+                .put(fabric::api_data_put)
+                .get(fabric::api_data_get)
+                .delete(fabric::api_data_delete),
+        )
+        // Slice 1: Cross-Node L7 Workload Ingress (`/apps/{cell_id}[/{**rest}]`)
+        .push(
+            Router::with_path("/apps/{cell_id}")
+                .get(fabric::api_apps_ingress)
+                .post(fabric::api_apps_ingress)
+                .put(fabric::api_apps_ingress)
+                .delete(fabric::api_apps_ingress)
+                .patch(fabric::api_apps_ingress),
+        )
+        .push(
+            Router::with_path("/apps/{cell_id}/{**rest}")
+                .get(fabric::api_apps_ingress)
+                .post(fabric::api_apps_ingress)
+                .put(fabric::api_apps_ingress)
+                .delete(fabric::api_apps_ingress)
+                .patch(fabric::api_apps_ingress),
+        )
+        // Slice 3: First-Class CPU + GPU Compute Pool, Parallel Fan-Out & Inference
+        .push(Router::with_path("/api/v1/compute/pool").get(compute_econ::api_compute_pool))
+        .push(Router::with_path("/api/v1/compute/jobs").post(compute_econ::api_compute_jobs))
+        // Slice 4: Live Economic Kernel (`VPR` + `RLP` + `GCI` + Micro-ZA Balances & Ledger)
+        .push(Router::with_path("/api/v1/economy/balances").get(compute_econ::api_economy_balances))
+        .push(Router::with_path("/api/v1/economy/ledger").get(compute_econ::api_economy_ledger))
+        // Internal node-authenticated `/mesh/v1/...` fabric endpoints
         .push(Router::with_path("/mesh/v1/capabilities").get(mesh_node_capabilities))
         .push(Router::with_path("/mesh/v1/artifacts/replicate").post(mesh_replicate_artifact))
+        .push(
+            Router::with_path("/mesh/v1/blobs/{bucket}/{cid}")
+                .put(fabric::mesh_blob_put)
+                .get(fabric::mesh_blob_get),
+        )
+        .push(
+            Router::with_path("/mesh/v1/apps/{cell_id}")
+                .get(fabric::mesh_apps_forward)
+                .post(fabric::mesh_apps_forward)
+                .put(fabric::mesh_apps_forward)
+                .delete(fabric::mesh_apps_forward)
+                .patch(fabric::mesh_apps_forward),
+        )
+        .push(
+            Router::with_path("/mesh/v1/apps/{cell_id}/{**rest}")
+                .get(fabric::mesh_apps_forward)
+                .post(fabric::mesh_apps_forward)
+                .put(fabric::mesh_apps_forward)
+                .delete(fabric::mesh_apps_forward)
+                .patch(fabric::mesh_apps_forward),
+        )
+        .push(
+            Router::with_path("/mesh/v1/compute/run-shard")
+                .post(compute_econ::mesh_compute_run_shard),
+        )
+        .push(Router::with_path("/mesh/v1/compute/infer").post(compute_econ::mesh_compute_infer))
         .push(Router::with_path("/mesh/v1/workloads/hold").post(mesh_workload_hold))
         .push(Router::with_path("/mesh/v1/workloads/launch").post(mesh_workload_launch))
         .push(
@@ -3302,6 +3644,20 @@ pub async fn spawn_node_daemon(cfg: NodeDaemonConfig) -> Result<SpawnedDaemonHan
         cfg.freshness_max_stale_ms
     };
 
+    // Slice 3: Scan live local CPU + GPU + RAM + Storage + Green hardware telemetry!
+    let mut node_labels = cfg.node_labels.clone();
+    node_labels
+        .entry("region".to_string())
+        .or_insert_with(|| cfg.region.clone());
+    let base_local_resources = NodeResources::scan().with_daemon_overrides(
+        cfg.cpu_cores,
+        cfg.ram_mb,
+        cfg.advertised_gpus.as_deref(),
+        cfg.is_green,
+        &node_labels,
+    );
+    let max_gpu_vram_mb = base_local_resources.total_vram_total_mb();
+
     // OpenRaft-authoritative host guard backed directly by `<data_dir>/state.db` (ZERO VoterNode!).
     let host_guard = Arc::new(OpenRaftHostGuard::new(
         node_entry.node_id.clone(),
@@ -3309,7 +3665,7 @@ pub async fn spawn_node_daemon(cfg: NodeDaemonConfig) -> Result<SpawnedDaemonHan
         NodeCapacityCeiling {
             max_cpu_cores: cfg.cpu_cores,
             max_ram_mb: cfg.ram_mb,
-            max_gpu_vram_mb: 0,
+            max_gpu_vram_mb,
             max_wasm_slots: slot_caps.get(&BackendKind::Wasm).copied().unwrap_or(0),
             max_backend_slots: slot_caps,
         },
@@ -3397,9 +3753,17 @@ pub async fn spawn_node_daemon(cfg: NodeDaemonConfig) -> Result<SpawnedDaemonHan
         execution,
         capabilities: capabilities.clone(),
         peer_ids,
+        dynamic_nodes: Arc::new(RwLock::new(BTreeMap::new())),
+        peer_health: Arc::new(RwLock::new(BTreeMap::new())),
+        base_local_resources,
+        inference_endpoint: cfg.inference_endpoint,
+        health_probe_interval_ms: cfg.health_probe_interval_ms.max(200),
+        node_dead_timeout_ms: cfg.node_dead_timeout_ms.max(800),
+        storage_replication_factor: cfg.storage_replication_factor.max(1),
     });
 
     let reconciler_task = spawn_dispatch_reconciler(state.clone());
+    let health_task = fabric::spawn_health_and_healing_worker(state.clone());
     let router = build_daemon_router(state.clone());
 
     let (server_handle, http_task) = if let (Some(cert_pem), Some(key_pem)) =
@@ -3438,6 +3802,7 @@ pub async fn spawn_node_daemon(cfg: NodeDaemonConfig) -> Result<SpawnedDaemonHan
         mesh_task,
         bootstrap_task,
         reconciler_task,
+        health_task,
     })
 }
 
@@ -3464,6 +3829,7 @@ pub async fn run_node_daemon(cfg: NodeDaemonConfig) -> Result<()> {
             .collect::<Vec<_>>()
     );
     let _ = handle.http_task.await;
+    handle.health_task.abort();
     handle.reconciler_task.abort();
     handle.bootstrap_task.abort();
     handle.mesh_task.abort();

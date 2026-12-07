@@ -129,16 +129,54 @@ pub async fn daemon_api_raw_with_headers(
         .await
 }
 
-/// Send an HTTP/1.1 or HTTPS (TLS 1.3) request with exact raw body bytes and pre-computed signature
-/// headers (preserves exact original operator signatures when forwarding from followers to leader!).
-pub async fn daemon_api_raw_with_headers_tls(
+/// Send an Ed25519-signed request with raw bytes (binary objects, L7 proxy, inference) over HTTPS or HTTP.
+#[allow(clippy::too_many_arguments)]
+pub async fn daemon_api_bytes_signed_tls(
     method: &str,
     base_url: &str,
     path_and_query: &str,
+    content_type: Option<&str>,
+    body_bytes: &[u8],
+    extra_headers: &[(String, String)],
+    key_id: &str,
+    privkey_b64: &str,
+    tls: Option<&DaemonTlsClientConfig>,
+) -> Result<(u16, Vec<(String, String)>, Vec<u8>)> {
+    let (canonical_path, canonical_query) = split_path_query(path_and_query);
+    let headers = sign_api_request(
+        key_id,
+        privkey_b64,
+        method,
+        canonical_path,
+        canonical_query,
+        body_bytes,
+    )?;
+    daemon_api_raw_bytes_tls(
+        method,
+        base_url,
+        path_and_query,
+        content_type,
+        body_bytes,
+        Some(&headers),
+        extra_headers,
+        tls,
+    )
+    .await
+}
+
+/// Send an HTTP/1.1 or HTTPS (TLS 1.3) request returning raw `(status_code, response_headers, body_bytes)`.
+/// Used for distributed binary blob transfers, cross-node L7 workload ingress proxying, and real HTTP inference.
+#[allow(clippy::too_many_arguments)]
+pub async fn daemon_api_raw_bytes_tls(
+    method: &str,
+    base_url: &str,
+    path_and_query: &str,
+    content_type: Option<&str>,
     body_bytes: &[u8],
     auth_headers: Option<&ApiSignatureHeaders>,
+    extra_headers: &[(String, String)],
     tls: Option<&DaemonTlsClientConfig>,
-) -> Result<(u16, serde_json::Value)> {
+) -> Result<(u16, Vec<(String, String)>, Vec<u8>)> {
     let raw_url = base_url.trim().trim_end_matches('/');
     let (use_tls, rest) = if let Some(r) = raw_url.strip_prefix("https://") {
         (true, r)
@@ -147,15 +185,33 @@ pub async fn daemon_api_raw_with_headers_tls(
     } else {
         (tls.is_some(), raw_url)
     };
+    // Strip any base path on base_url if present (e.g. http://127.0.0.1:11434/v1)
+    let (authority, base_path) = match rest.split_once('/') {
+        Some((auth, p)) => (auth, format!("/{}", p.trim_end_matches('/'))),
+        None => (rest, String::new()),
+    };
     let default_port = if use_tls { 443 } else { 80 };
-    let (host, port): (&str, u16) = match rest.rsplit_once(':') {
-        Some((h, p)) => (h, p.parse().context("Invalid port in --api URL")?),
-        None => (rest, default_port),
+    let (host, port): (&str, u16) = match authority.rsplit_once(':') {
+        Some((h, p)) => (h, p.parse().context("Invalid port in URL")?),
+        None => (authority, default_port),
+    };
+    let effective_path = if base_path.is_empty() {
+        if path_and_query.is_empty() {
+            "/".to_string()
+        } else {
+            path_and_query.to_string()
+        }
+    } else if path_and_query.starts_with('/') {
+        format!("{}{}", base_path, path_and_query)
+    } else if path_and_query.is_empty() {
+        base_path
+    } else {
+        format!("{}/{}", base_path, path_and_query)
     };
 
     let mut req = format!(
-        "{} {} HTTP/1.1\r\nHost: {}:{}\r\nAccept: application/json\r\nConnection: close\r\n",
-        method, path_and_query, host, port
+        "{} {} HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\n",
+        method, effective_path, host, port
     );
     if let Some(h) = auth_headers {
         req.push_str(&format!(
@@ -170,17 +226,28 @@ pub async fn daemon_api_raw_with_headers_tls(
             h.signature
         ));
     }
-    if !body_bytes.is_empty() {
-        req.push_str(&format!(
-            "Content-Type: application/json\r\nContent-Length: {}\r\n",
-            body_bytes.len()
-        ));
+    for (k, v) in extra_headers {
+        let kl = k.to_ascii_lowercase();
+        if kl == "host"
+            || kl == "connection"
+            || kl == "content-length"
+            || kl == "transfer-encoding"
+        {
+            continue;
+        }
+        req.push_str(&format!("{}: {}\r\n", k, v));
+    }
+    if let Some(ct) = content_type {
+        req.push_str(&format!("Content-Type: {}\r\n", ct));
+    }
+    if !body_bytes.is_empty() || matches!(method, "POST" | "PUT" | "PATCH") {
+        req.push_str(&format!("Content-Length: {}\r\n", body_bytes.len()));
     }
     req.push_str("\r\n");
 
     let tcp = TcpStream::connect((host, port))
         .await
-        .with_context(|| format!("Failed connecting to Nexus daemon API at {}:{}", host, port))?;
+        .with_context(|| format!("Failed connecting to HTTP endpoint {}:{}", host, port))?;
 
     if use_tls {
         let tls_cfg = tls.ok_or_else(|| {
@@ -205,19 +272,19 @@ pub async fn daemon_api_raw_with_headers_tls(
         let mut tls_stream = connector
             .connect(server_name, tcp)
             .await
-            .context("TLS handshake with Nexus daemon API failed")?;
-        exchange_http_json(&mut tls_stream, req.as_bytes(), body_bytes).await
+            .context("TLS handshake failed")?;
+        exchange_http_bytes(&mut tls_stream, req.as_bytes(), body_bytes).await
     } else {
         let mut tcp = tcp;
-        exchange_http_json(&mut tcp, req.as_bytes(), body_bytes).await
+        exchange_http_bytes(&mut tcp, req.as_bytes(), body_bytes).await
     }
 }
 
-async fn exchange_http_json<S: AsyncRead + AsyncWrite + Unpin>(
+async fn exchange_http_bytes<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     head_bytes: &[u8],
     body_bytes: &[u8],
-) -> Result<(u16, serde_json::Value)> {
+) -> Result<(u16, Vec<(String, String)>, Vec<u8>)> {
     stream.write_all(head_bytes).await?;
     if !body_bytes.is_empty() {
         stream.write_all(body_bytes).await?;
@@ -229,22 +296,66 @@ async fn exchange_http_json<S: AsyncRead + AsyncWrite + Unpin>(
     let sep = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| anyhow!("Malformed HTTP response from daemon API"))?;
+        .ok_or_else(|| anyhow!("Malformed HTTP response"))?;
     let head = String::from_utf8_lossy(&raw[..sep]);
-    let status_code: u16 = head
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
+    let mut lines = head.lines();
+    let status_line = lines.next().unwrap_or("");
+    let status_code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
         .and_then(|s| s.parse().ok())
-        .ok_or_else(|| anyhow!("Malformed HTTP status line: {}", head))?;
+        .ok_or_else(|| anyhow!("Malformed HTTP status line: {}", status_line))?;
+
+    let mut resp_headers = Vec::new();
+    let mut is_chunked = false;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_string();
+            let val = v.trim().to_string();
+            if key.eq_ignore_ascii_case("transfer-encoding")
+                && val.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
+            }
+            resp_headers.push((key, val));
+        }
+    }
 
     let body_slice = &raw[sep + 4..];
-    let body_decoded = if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+    let body_decoded = if is_chunked {
         decode_chunked(body_slice)?
     } else {
         body_slice.to_vec()
     };
+    Ok((status_code, resp_headers, body_decoded))
+}
 
+/// Send an HTTP/1.1 or HTTPS (TLS 1.3) request with exact raw body bytes and pre-computed signature
+/// headers (preserves exact original operator signatures when forwarding from followers to leader!).
+pub async fn daemon_api_raw_with_headers_tls(
+    method: &str,
+    base_url: &str,
+    path_and_query: &str,
+    body_bytes: &[u8],
+    auth_headers: Option<&ApiSignatureHeaders>,
+    tls: Option<&DaemonTlsClientConfig>,
+) -> Result<(u16, serde_json::Value)> {
+    let ct = if !body_bytes.is_empty() {
+        Some("application/json")
+    } else {
+        None
+    };
+    let (status_code, _hdrs, body_decoded) = daemon_api_raw_bytes_tls(
+        method,
+        base_url,
+        path_and_query,
+        ct,
+        body_bytes,
+        auth_headers,
+        &[("Accept".to_string(), "application/json".to_string())],
+        tls,
+    )
+    .await?;
     let json: serde_json::Value = if body_decoded.is_empty() {
         serde_json::json!({})
     } else {

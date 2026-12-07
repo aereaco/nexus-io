@@ -1,0 +1,1265 @@
+//! Nexus-IO Distributed Compute Mesh & Live Economic Kernel (Slices 3 & 4):
+//! - **Slice 3 — First-Class Distributed CPU + GPU Compute Mesh:**
+//!   - Unified 4D placement scheduler (`select_best_node_4d`, `select_ranked_nodes_4d`) wiring
+//!     `crate::compute::router::InferenceRouter` (CPU + GPU VRAM + RAM + Storage + Labels +
+//!     BLAKE3 HRW data locality + Green energy bonus) directly into `NexusNodeDaemon`.
+//!   - Live aggregated cluster compute pool (`GET /api/v1/compute/pool`) reporting real CPU cores,
+//!     RAM, Disk, GPUs/VRAM, green nodes, and live inference providers.
+//!   - Real distributed parallel CPU compute (`POST /api/v1/compute/jobs` -> `ParallelWasmMap`):
+//!     fans out N verified Wasm shards concurrently across multiple cluster nodes via
+//!     `/mesh/v1/compute/run-shard`, automatically fails over failed shards to surviving nodes,
+//!     and aggregates real Wasmtime execution outputs.
+//!   - Real CPU + GPU AI inference routing (`POST /api/v1/compute/jobs` -> `Inference`):
+//!     routes real inference requests via 4D scoring to the optimal CPU or GPU node exposing a
+//!     live `--inference-endpoint` (OpenAI-compatible or Ollama HTTP server) via
+//!     `/mesh/v1/compute/infer`, capturing real outputs, token counts, latency, and hardware class.
+//! - **Slice 4 — Live Economic Kernel (`VPR` + `RLP` + `CV` + `GCI` + Micro-ZA Ledger):**
+//!   - Automatically meters REAL cluster events (storage replication, workload execution duration,
+//!     parallel CPU shards, CPU/GPU AI inference) into OpenRaft's deterministic micro-ZA ledger.
+//!   - Exposes `GET /api/v1/economy/balances` (balances + live VPR rates + GCI) and
+//!     `GET /api/v1/economy/ledger` (immutable RLP 0.5% / 64.5% / 35.0% audit trail + GCI).
+
+use anyhow::{anyhow, Result};
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use salvo::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
+use std::time::Instant;
+
+use crate::compute::router::{ComputeRequirements, InferenceRouter};
+use crate::compute::telemetry::{GpuInfo, NodeResources};
+use crate::daemon::{
+    authenticate_node_peer, authenticate_operator, client, maybe_forward_mutation_to_leader,
+    render_auth_error, BootstrapNodeEntry, DaemonState, NodeCapabilitiesResponse,
+};
+use crate::economy::vpr::{calculate_payout_rate, VprConfig};
+use crate::execution::{BackendKind, EnforcementLevel, EnforcementProfile};
+use crate::mesh::openraft_proto::{
+    EconomicEventKind, NexusRaftCommand, NexusRaftResponse, MICRO_ZA_PER_ZA,
+};
+use crate::security::{now_ms, OperatorRole};
+use crate::storage::blob_bridge::select_hrw_replicas;
+
+// =============================================================================
+// 1. Unified 4D CPU + GPU + RAM + Storage + HRW Data-Locality Scheduler
+// =============================================================================
+
+#[derive(Debug, Clone, Default)]
+pub struct PlacementQuery {
+    pub backend: Option<BackendKind>,
+    pub require_hard_isolated: bool,
+    pub min_cpu: u32,
+    pub min_ram_mb: u64,
+    pub min_vram_mb: u64,
+    pub requires: Vec<String>,
+    pub labels: Vec<String>,
+    pub affinity_key: Option<String>,
+    pub require_inference_endpoint: bool,
+    pub exclude_nodes: BTreeSet<String>,
+}
+
+/// Build an effective `NodeResources` snapshot reflecting live reserved capacity subtraction
+/// so 4D scoring always respects active CPU, RAM, and GPU VRAM holds!
+fn effective_resources_for_cap(cap: &NodeCapabilitiesResponse) -> NodeResources {
+    let mut res = cap.resources.clone().unwrap_or_else(|| NodeResources {
+        cpu_cores: cap.cpu_cores,
+        cpu_load_pct: 10,
+        memory_total: cap.ram_mb.saturating_mul(1024 * 1024),
+        memory_free: cap
+            .ram_mb
+            .saturating_sub(cap.reserved.ram_mb)
+            .saturating_mul(1024 * 1024),
+        storage_total: 100 * 1024 * 1024 * 1024,
+        storage_free: 80 * 1024 * 1024 * 1024,
+        gpus: vec![],
+        is_green: false,
+        labels: BTreeMap::new(),
+        timestamp: 0,
+    });
+    // Adjust available CPU, RAM, and GPU VRAM by live host-guard reservations
+    let avail_cpu = cap.cpu_cores.saturating_sub(cap.reserved.cpu_cores);
+    res.cpu_cores = avail_cpu;
+    let avail_ram_bytes = cap
+        .ram_mb
+        .saturating_sub(cap.reserved.ram_mb)
+        .saturating_mul(1024 * 1024);
+    res.memory_free = avail_ram_bytes;
+
+    let mut remaining_vram_reserve_bytes = cap.reserved.gpu_vram_mb.saturating_mul(1024 * 1024);
+    for gpu in &mut res.gpus {
+        let take = gpu.vram_free.min(remaining_vram_reserve_bytes);
+        gpu.vram_free = gpu.vram_free.saturating_sub(take);
+        remaining_vram_reserve_bytes = remaining_vram_reserve_bytes.saturating_sub(take);
+    }
+    res
+}
+
+/// Rank all live healthy cluster nodes satisfying `PlacementQuery` in descending 4D score order.
+pub async fn select_ranked_nodes_4d(
+    st: &Arc<DaemonState>,
+    query: &PlacementQuery,
+) -> Result<Vec<(BootstrapNodeEntry, NodeCapabilitiesResponse, u64)>> {
+    let live_caps = st.refresh_mesh_crdt().await?;
+    let min_enforcement = if query.require_hard_isolated {
+        Some(EnforcementProfile {
+            isolation: EnforcementLevel::HardIsolated,
+            ..Default::default()
+        })
+    } else {
+        None
+    };
+
+    let mut compute_req = ComputeRequirements::from_placement(
+        &query.requires,
+        &query.labels,
+        query.min_ram_mb,
+        query.affinity_key.clone(),
+    );
+    compute_req.min_cpu = compute_req.min_cpu.max(query.min_cpu);
+    compute_req.min_vram_mb = compute_req.min_vram_mb.max(query.min_vram_mb);
+
+    let mut grid: HashMap<String, NodeResources> = HashMap::new();
+    let mut eligible_caps: Vec<NodeCapabilitiesResponse> = Vec::new();
+    for cap in live_caps {
+        if query.exclude_nodes.contains(&cap.node_id) {
+            continue;
+        }
+        if let Some(bk) = query.backend {
+            if !cap.capabilities.supports_backend(bk, min_enforcement.as_ref())
+                || cap.capabilities.slot_capacity_for(bk) < 1
+            {
+                continue;
+            }
+        }
+        if query.require_inference_endpoint && cap.inference_endpoint.is_none() {
+            continue;
+        }
+        let eff = effective_resources_for_cap(&cap);
+        grid.insert(cap.node_id.clone(), eff);
+        eligible_caps.push(cap);
+    }
+
+    let router = InferenceRouter::from_snapshot(grid.clone());
+    let eligible_ids: Vec<String> = eligible_caps.iter().map(|c| c.node_id.clone()).collect();
+    let hrw_primary = compute_req
+        .affinity_key
+        .as_ref()
+        .and_then(|k| select_hrw_replicas(k, &eligible_ids, 1).into_iter().next());
+
+    let mut scored: Vec<(BootstrapNodeEntry, NodeCapabilitiesResponse, u64)> = Vec::new();
+    for cap in eligible_caps {
+        let Some(stats) = grid.get(&cap.node_id) else {
+            continue;
+        };
+        let Some(score) =
+            router.score_node(&cap.node_id, stats, &compute_req, hrw_primary.as_deref())
+        else {
+            continue;
+        };
+        if let Some(entry) = st.find_node_by_id(&cap.node_id) {
+            scored.push((entry, cap, score));
+        }
+    }
+
+    scored.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.node_id.cmp(&b.0.node_id)));
+    Ok(scored)
+}
+
+pub async fn select_best_node_4d(
+    st: &Arc<DaemonState>,
+    query: &PlacementQuery,
+) -> Result<Option<(BootstrapNodeEntry, u64)>> {
+    let ranked = select_ranked_nodes_4d(st, query).await?;
+    Ok(ranked.into_iter().next().map(|(e, _, s)| (e, s)))
+}
+
+// =============================================================================
+// 2. Slice 3A — Aggregated Cluster Compute Pool (`GET /api/v1/compute/pool`)
+// =============================================================================
+
+#[handler]
+pub async fn api_compute_pool(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    if authenticate_operator(req, &st, OperatorRole::ReadOnly, false, res)
+        .await
+        .is_none()
+    {
+        return;
+    }
+
+    let live_caps = match st.refresh_mesh_crdt().await {
+        Ok(c) => c,
+        Err(e) => {
+            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+            return;
+        }
+    };
+
+    let health_map = st
+        .peer_health
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let vpr_cfg = VprConfig::default();
+
+    let mut total_cpu_cores = 0u64;
+    let mut available_cpu_cores = 0u64;
+    let mut total_ram_mb = 0u64;
+    let mut available_ram_mb = 0u64;
+    let mut total_storage_mb = 0u64;
+    let mut available_storage_mb = 0u64;
+    let mut total_gpus = 0u64;
+    let mut total_vram_mb = 0u64;
+    let mut available_vram_mb = 0u64;
+    let mut green_nodes = 0u64;
+    let mut inference_nodes = 0u64;
+    let mut node_summaries = Vec::new();
+
+    for cap in &live_caps {
+        let eff = effective_resources_for_cap(cap);
+        let raw_res = cap.resources.clone().unwrap_or_else(|| eff.clone());
+        let node_total_vram_mb = raw_res.total_vram_total_mb();
+        let node_free_vram_mb = eff.total_vram_free_mb();
+        let node_gpu_count = raw_res.gpus.len() as u32;
+        let avail_cpu = cap.cpu_cores.saturating_sub(cap.reserved.cpu_cores);
+        let avail_ram = cap.ram_mb.saturating_sub(cap.reserved.ram_mb);
+
+        total_cpu_cores = total_cpu_cores.saturating_add(cap.cpu_cores as u64);
+        available_cpu_cores = available_cpu_cores.saturating_add(avail_cpu as u64);
+        total_ram_mb = total_ram_mb.saturating_add(cap.ram_mb);
+        available_ram_mb = available_ram_mb.saturating_add(avail_ram);
+        total_storage_mb = total_storage_mb.saturating_add(raw_res.storage_total / 1024 / 1024);
+        available_storage_mb = available_storage_mb.saturating_add(raw_res.storage_free_mb());
+        total_gpus = total_gpus.saturating_add(node_gpu_count as u64);
+        total_vram_mb = total_vram_mb.saturating_add(node_total_vram_mb);
+        available_vram_mb = available_vram_mb.saturating_add(node_free_vram_mb);
+        if raw_res.is_green {
+            green_nodes += 1;
+        }
+        if cap.inference_endpoint.is_some() {
+            inference_nodes += 1;
+        }
+
+        let uptime_bps = health_map
+            .get(&cap.node_id)
+            .map(|h| h.uptime_bps)
+            .unwrap_or(10_000);
+        let live_vpr = calculate_payout_rate(
+            &vpr_cfg,
+            (uptime_bps as f64) / 10_000.0,
+            raw_res.is_green,
+            cap.cpu_cores,
+            node_gpu_count,
+        );
+
+        node_summaries.push(serde_json::json!({
+            "node_id": cap.node_id,
+            "api_addr": cap.api_addr,
+            "cpu_cores": cap.cpu_cores,
+            "available_cpu_cores": avail_cpu,
+            "ram_mb": cap.ram_mb,
+            "available_ram_mb": avail_ram,
+            "storage_free_mb": raw_res.storage_free_mb(),
+            "gpus": raw_res.gpus,
+            "gpu_count": node_gpu_count,
+            "vram_total_mb": node_total_vram_mb,
+            "vram_free_mb": node_free_vram_mb,
+            "is_green": raw_res.is_green,
+            "labels": raw_res.labels,
+            "inference_endpoint": cap.inference_endpoint,
+            "backends": cap.capabilities.execution_backends.iter().map(|b| b.backend).collect::<Vec<_>>(),
+            "uptime_bps": uptime_bps,
+            "live_vpr_rate": live_vpr
+        }));
+    }
+
+    res.render(Json(serde_json::json!({
+        "ok": true,
+        "group_id": st.group_id,
+        "node_count": live_caps.len(),
+        "pool": {
+            "total_cpu_cores": total_cpu_cores,
+            "available_cpu_cores": available_cpu_cores,
+            "total_ram_mb": total_ram_mb,
+            "available_ram_mb": available_ram_mb,
+            "total_storage_mb": total_storage_mb,
+            "available_storage_mb": available_storage_mb,
+            "total_gpus": total_gpus,
+            "total_vram_mb": total_vram_mb,
+            "available_vram_mb": available_vram_mb,
+            "green_nodes": green_nodes,
+            "inference_nodes": inference_nodes
+        },
+        "nodes": node_summaries
+    })));
+}
+
+// =============================================================================
+// 3. Slice 3B — Distributed Parallel CPU Wasm Fan-Out & Real AI Inference Jobs
+// =============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ComputeJobRequest {
+    /// Fan out N verified Wasm compute shards concurrently across multiple cluster CPU nodes!
+    ParallelWasmMap {
+        #[serde(default)]
+        job_id: Option<String>,
+        wasm_b64: String,
+        #[serde(default = "default_wasm_shard_entry")]
+        entrypoint: String,
+        shards: Vec<i32>,
+        #[serde(default)]
+        developer_id: Option<String>,
+    },
+    /// Route a real AI inference prompt to the best eligible CPU or GPU inference node via 4D scoring!
+    Inference {
+        #[serde(default)]
+        job_id: Option<String>,
+        model: String,
+        prompt: String,
+        /// `"gpu"` | `"cpu"` | `"any"` (default `"any"`)
+        #[serde(default)]
+        hardware_preference: Option<String>,
+        #[serde(default)]
+        min_vram_mb: u64,
+        #[serde(default)]
+        min_cpu: u32,
+        #[serde(default)]
+        requires: Vec<String>,
+        #[serde(default)]
+        labels: Vec<String>,
+        #[serde(default)]
+        affinity_key: Option<String>,
+        #[serde(default)]
+        developer_id: Option<String>,
+        /// `"openai"` | `"ollama"` | `"auto"` (default `"auto"`)
+        #[serde(default)]
+        api_format: Option<String>,
+    },
+}
+
+fn default_wasm_shard_entry() -> String {
+    "compute".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeshRunWasmShardRequest {
+    pub job_id: String,
+    pub shard_index: usize,
+    pub input: i32,
+    pub wasm_b64: String,
+    pub entrypoint: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeshRunWasmShardResponse {
+    pub ok: bool,
+    pub job_id: String,
+    pub shard_index: usize,
+    pub input: i32,
+    pub output: i32,
+    pub executed_on: String,
+    pub duration_ms: u64,
+    pub fuel_consumed: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeshInferRequest {
+    pub job_id: String,
+    pub model: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub api_format: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeshInferResponse {
+    pub ok: bool,
+    pub job_id: String,
+    pub model: String,
+    pub executed_on: String,
+    pub hardware_class: String,
+    pub gpu_models: Vec<String>,
+    pub output: String,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+    pub duration_ms: u64,
+}
+
+#[handler]
+pub async fn api_compute_jobs(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    match maybe_forward_mutation_to_leader(req, &st, res).await {
+        Ok(Some(())) => return,
+        Ok(None) => {}
+        Err(err) => {
+            render_auth_error(res, err);
+            return;
+        }
+    }
+    let Some((principal, raw_body)) =
+        authenticate_operator(req, &st, OperatorRole::Deployer, true, res).await
+    else {
+        return;
+    };
+    let payload: ComputeJobRequest = match serde_json::from_slice(&raw_body) {
+        Ok(p) => p,
+        Err(e) => {
+            res.status_code(StatusCode::BAD_REQUEST);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+            return;
+        }
+    };
+
+    match payload {
+        ComputeJobRequest::ParallelWasmMap {
+            job_id,
+            wasm_b64,
+            entrypoint,
+            shards,
+            developer_id,
+        } => {
+            handle_parallel_wasm_map(
+                &st,
+                &principal.key_id,
+                job_id,
+                wasm_b64,
+                entrypoint,
+                shards,
+                developer_id,
+                res,
+            )
+            .await;
+        }
+        ComputeJobRequest::Inference {
+            job_id,
+            model,
+            prompt,
+            hardware_preference,
+            min_vram_mb,
+            min_cpu,
+            requires,
+            labels,
+            affinity_key,
+            developer_id,
+            api_format,
+        } => {
+            handle_inference_job(
+                &st,
+                &principal.key_id,
+                job_id,
+                model,
+                prompt,
+                hardware_preference,
+                min_vram_mb,
+                min_cpu,
+                requires,
+                labels,
+                affinity_key,
+                developer_id,
+                api_format,
+                res,
+            )
+            .await;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_parallel_wasm_map(
+    st: &Arc<DaemonState>,
+    user_id: &str,
+    job_id: Option<String>,
+    wasm_b64: String,
+    entrypoint: String,
+    shards: Vec<i32>,
+    developer_id: Option<String>,
+    res: &mut Response,
+) {
+    if shards.is_empty() {
+        res.status_code(StatusCode::BAD_REQUEST);
+        res.render(Json(
+            serde_json::json!({ "error": "ParallelWasmMap requires at least 1 shard" }),
+        ));
+        return;
+    }
+    let job_id = job_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("wasm-map-{}", uuid::Uuid::new_v4().simple()));
+    let dev_id = developer_id.unwrap_or_else(|| "nexus-compute".to_string());
+
+    let query = PlacementQuery {
+        backend: Some(BackendKind::Wasm),
+        require_hard_isolated: false,
+        min_cpu: 1,
+        min_ram_mb: 16,
+        min_vram_mb: 0,
+        requires: vec![],
+        labels: vec![],
+        affinity_key: None,
+        require_inference_endpoint: false,
+        exclude_nodes: BTreeSet::new(),
+    };
+    let workers = match select_ranked_nodes_4d(st, &query).await {
+        Ok(w) if !w.is_empty() => w,
+        Ok(_) => {
+            res.status_code(StatusCode::SERVICE_UNAVAILABLE);
+            res.render(Json(serde_json::json!({
+                "error": "No eligible Wasm compute worker nodes available in cluster"
+            })));
+            return;
+        }
+        Err(e) => {
+            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+            return;
+        }
+    };
+
+    let worker_entries: Vec<BootstrapNodeEntry> = workers.iter().map(|(e, _, _)| e.clone()).collect();
+    let started = Instant::now();
+    let mut join_set = tokio::task::JoinSet::new();
+
+    for (idx, input_val) in shards.iter().copied().enumerate() {
+        let st_c = st.clone();
+        let workers_c = worker_entries.clone();
+        let jid_c = job_id.clone();
+        let wasm_c = wasm_b64.clone();
+        let entry_c = entrypoint.clone();
+        join_set.spawn(async move {
+            let node_kid = st_c.current_node_key_id();
+            let node_sk = st_c.current_privkey();
+            let req_body = serde_json::to_value(MeshRunWasmShardRequest {
+                job_id: jid_c,
+                shard_index: idx,
+                input: input_val,
+                wasm_b64: wasm_c,
+                entrypoint: entry_c,
+            })?;
+
+            // Round-robin primary assignment with automatic failover across remaining healthy workers!
+            let total_w = workers_c.len();
+            let mut last_err = anyhow!("No worker succeeded");
+            for attempt in 0..total_w {
+                let target = &workers_c[(idx + attempt) % total_w];
+                let url = st_c.peer_api_url(&target.api_addr);
+                match client::daemon_api_json_signed_tls(
+                    "POST",
+                    &url,
+                    "/mesh/v1/compute/run-shard",
+                    Some(&req_body),
+                    &node_kid,
+                    &node_sk,
+                    st_c.tls_client.as_ref(),
+                )
+                .await
+                {
+                    Ok((200, val)) => {
+                        let parsed: MeshRunWasmShardResponse = serde_json::from_value(val)?;
+                        return Ok(parsed);
+                    }
+                    Ok((status, val)) => {
+                        last_err = anyhow!(
+                            "Worker '{}' returned HTTP {}: {}",
+                            target.node_id,
+                            status,
+                            val
+                        );
+                    }
+                    Err(e) => {
+                        last_err = anyhow!("Worker '{}' unreachable: {}", target.node_id, e);
+                    }
+                }
+            }
+            Err(last_err)
+        });
+    }
+
+    let mut results: Vec<MeshRunWasmShardResponse> = Vec::with_capacity(shards.len());
+    while let Some(res_item) = join_set.join_next().await {
+        match res_item {
+            Ok(Ok(shard_resp)) => results.push(shard_resp),
+            Ok(Err(e)) => {
+                res.status_code(StatusCode::BAD_GATEWAY);
+                res.render(Json(serde_json::json!({
+                    "error": format!("Distributed Wasm shard execution failed: {}", e)
+                })));
+                return;
+            }
+            Err(e) => {
+                res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+                res.render(Json(serde_json::json!({ "error": e.to_string() })));
+                return;
+            }
+        }
+    }
+    results.sort_by_key(|r| r.shard_index);
+
+    // Slice 4: Commit real CPU compute metering per participating worker node!
+    let mut node_durations: BTreeMap<String, (u64, u32)> = BTreeMap::new();
+    for r in &results {
+        let entry = node_durations.entry(r.executed_on.clone()).or_insert((0, 0));
+        entry.0 = entry.0.saturating_add(r.duration_ms.max(1));
+        entry.1 = entry.1.saturating_add(1);
+    }
+    let mut metered_txs = Vec::new();
+    for (nid, (dur_ms, shard_cnt)) in &node_durations {
+        let tx_id = format!("econ-cpu-{}-{}", job_id, nid);
+        if let Ok(resp) = commit_economic_usage_event(
+            st,
+            EconomicMeterInput {
+                tx_id: tx_id.clone(),
+                job_id: job_id.clone(),
+                event_kind: EconomicEventKind::CpuComputeJob,
+                node_id: nid.clone(),
+                developer_id: dev_id.clone(),
+                user_id: user_id.to_string(),
+                cpu_cores: (*shard_cnt).max(1),
+                gpu_vram_mb: 0,
+                gpu_count: 0,
+                storage_bytes: 0,
+                duration_ms: *dur_ms,
+                tokens_processed: 0,
+            },
+        )
+        .await
+        {
+            metered_txs.push(resp);
+        }
+    }
+
+    let nodes_used: Vec<String> = node_durations.keys().cloned().collect();
+    res.render(Json(serde_json::json!({
+        "ok": true,
+        "kind": "parallel_wasm_map",
+        "job_id": job_id,
+        "shard_count": results.len(),
+        "nodes_used": nodes_used,
+        "elapsed_ms": started.elapsed().as_millis() as u64,
+        "results": results,
+        "economic_settlements": metered_txs
+    })));
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_inference_job(
+    st: &Arc<DaemonState>,
+    user_id: &str,
+    job_id: Option<String>,
+    model: String,
+    prompt: String,
+    hardware_preference: Option<String>,
+    min_vram_mb: u64,
+    min_cpu: u32,
+    mut requires: Vec<String>,
+    labels: Vec<String>,
+    affinity_key: Option<String>,
+    developer_id: Option<String>,
+    api_format: Option<String>,
+    res: &mut Response,
+) {
+    let job_id = job_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("infer-{}", uuid::Uuid::new_v4().simple()));
+    let dev_id = developer_id.unwrap_or_else(|| format!("model:{}", model));
+    let hw_pref = hardware_preference
+        .as_deref()
+        .unwrap_or("any")
+        .trim()
+        .to_ascii_lowercase();
+
+    if hw_pref == "gpu" && !requires.iter().any(|r| r.eq_ignore_ascii_case("gpu")) {
+        requires.push("gpu".to_string());
+    }
+
+    let query = PlacementQuery {
+        backend: None,
+        require_hard_isolated: false,
+        min_cpu: min_cpu.max(1),
+        min_ram_mb: 64,
+        min_vram_mb,
+        requires,
+        labels,
+        affinity_key,
+        require_inference_endpoint: true,
+        exclude_nodes: BTreeSet::new(),
+    };
+
+    let ranked = match select_ranked_nodes_4d(st, &query).await {
+        Ok(r) if !r.is_empty() => r,
+        Ok(_) => {
+            res.status_code(StatusCode::SERVICE_UNAVAILABLE);
+            res.render(Json(serde_json::json!({
+                "error": format!(
+                    "No eligible inference provider node found (hardware_preference='{}', min_vram_mb={}, min_cpu={})",
+                    hw_pref, min_vram_mb, min_cpu
+                )
+            })));
+            return;
+        }
+        Err(e) => {
+            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+            return;
+        }
+    };
+
+    // If operator explicitly requested `"cpu"` preference, prefer a CPU-only inference node when one
+    // is available (saving GPU capacity for GPU inference jobs!), falling back to best ranked node.
+    let (target_entry, target_cap, score) = if hw_pref == "cpu" {
+        ranked
+            .iter()
+            .find(|(_, cap, _)| {
+                cap.resources
+                    .as_ref()
+                    .map(|r| r.gpus.is_empty())
+                    .unwrap_or(true)
+            })
+            .cloned()
+            .unwrap_or_else(|| ranked[0].clone())
+    } else {
+        ranked[0].clone()
+    };
+
+    let target_url = st.peer_api_url(&target_entry.api_addr);
+    let infer_req = MeshInferRequest {
+        job_id: job_id.clone(),
+        model: model.clone(),
+        prompt,
+        api_format,
+    };
+
+    let (status_code, val) = match client::daemon_api_json_signed_tls(
+        "POST",
+        &target_url,
+        "/mesh/v1/compute/infer",
+        Some(&serde_json::to_value(&infer_req).unwrap_or_default()),
+        &st.current_node_key_id(),
+        &st.current_privkey(),
+        st.tls_client.as_ref(),
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            res.status_code(StatusCode::BAD_GATEWAY);
+            res.render(Json(serde_json::json!({
+                "error": format!("Inference dispatch to '{}' failed: {}", target_entry.node_id, e)
+            })));
+            return;
+        }
+    };
+
+    if status_code != 200 {
+        res.status_code(StatusCode::from_u16(status_code).unwrap_or(StatusCode::BAD_GATEWAY));
+        res.render(Json(val));
+        return;
+    }
+
+    let parsed: MeshInferResponse = match serde_json::from_value(val) {
+        Ok(p) => p,
+        Err(e) => {
+            res.status_code(StatusCode::BAD_GATEWAY);
+            res.render(Json(serde_json::json!({
+                "error": format!("Malformed inference response from '{}': {}", target_entry.node_id, e)
+            })));
+            return;
+        }
+    };
+
+    // Slice 4: Commit real AI inference economic settlement (VPR + RLP + GCI)!
+    let target_res = target_cap.resources.clone();
+    let gpu_count = target_res
+        .as_ref()
+        .map(|r| r.gpus.len() as u32)
+        .unwrap_or(0);
+    let gpu_vram_mb = target_res
+        .as_ref()
+        .map(|r| r.total_vram_total_mb())
+        .unwrap_or(0);
+    let econ = commit_economic_usage_event(
+        st,
+        EconomicMeterInput {
+            tx_id: format!("econ-infer-{}", job_id),
+            job_id: job_id.clone(),
+            event_kind: EconomicEventKind::AiInference,
+            node_id: target_entry.node_id.clone(),
+            developer_id: dev_id,
+            user_id: user_id.to_string(),
+            cpu_cores: target_cap.cpu_cores.max(1),
+            gpu_vram_mb,
+            gpu_count,
+            storage_bytes: 0,
+            duration_ms: parsed.duration_ms.max(1),
+            tokens_processed: parsed.total_tokens.max(1),
+        },
+    )
+    .await
+    .ok();
+
+    res.render(Json(serde_json::json!({
+        "ok": true,
+        "kind": "inference",
+        "job_id": job_id,
+        "model": parsed.model,
+        "routed_node_id": target_entry.node_id,
+        "routing_score": score,
+        "hardware_class": parsed.hardware_class,
+        "gpu_models": parsed.gpu_models,
+        "output": parsed.output,
+        "prompt_tokens": parsed.prompt_tokens,
+        "completion_tokens": parsed.completion_tokens,
+        "total_tokens": parsed.total_tokens,
+        "duration_ms": parsed.duration_ms,
+        "economic_settlement": econ
+    })));
+}
+
+#[handler]
+pub async fn mesh_compute_run_shard(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    let Some((_caller_kid, raw_body)) = authenticate_node_peer(req, &st, false, res).await else {
+        return;
+    };
+    let payload: MeshRunWasmShardRequest = match serde_json::from_slice(&raw_body) {
+        Ok(p) => p,
+        Err(e) => {
+            res.status_code(StatusCode::BAD_REQUEST);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+            return;
+        }
+    };
+    let wasm_bytes = match B64.decode(&payload.wasm_b64) {
+        Ok(b) => b,
+        Err(e) => {
+            res.status_code(StatusCode::BAD_REQUEST);
+            res.render(Json(serde_json::json!({ "error": format!("Invalid wasm_b64: {}", e) })));
+            return;
+        }
+    };
+
+    let started = Instant::now();
+    #[cfg(feature = "exec-wasm")]
+    {
+        let entrypoint = payload.entrypoint.clone();
+        let input = payload.input;
+        let exec_res = tokio::task::spawn_blocking(move || -> Result<(i32, u64)> {
+            let mut cfg = wasmtime::Config::new();
+            cfg.consume_fuel(true);
+            let engine = wasmtime::Engine::new(&cfg)
+                .map_err(|e| anyhow!("Wasmtime engine error: {}", e))?;
+            let module = wasmtime::Module::new(&engine, &wasm_bytes)
+                .map_err(|e| anyhow!("Wasmtime compile error: {}", e))?;
+            let initial_fuel = 10_000_000u64;
+            let mut store = wasmtime::Store::new(&engine, ());
+            store
+                .set_fuel(initial_fuel)
+                .map_err(|e| anyhow!("set_fuel error: {}", e))?;
+            let linker = wasmtime::Linker::new(&engine);
+            let instance = linker
+                .instantiate(&mut store, &module)
+                .map_err(|e| anyhow!("Wasmtime instantiate error: {}", e))?;
+
+            let output = if let Ok(f) = instance.get_typed_func::<i32, i32>(&mut store, &entrypoint)
+            {
+                f.call(&mut store, input)
+                    .map_err(|e| anyhow!("Wasmtime '{}' trapped: {}", entrypoint, e))?
+            } else if let Ok(f) = instance.get_typed_func::<(), i32>(&mut store, &entrypoint) {
+                f.call(&mut store, ())
+                    .map_err(|e| anyhow!("Wasmtime '{}' trapped: {}", entrypoint, e))?
+            } else if let Ok(f) = instance.get_typed_func::<(), ()>(&mut store, &entrypoint) {
+                f.call(&mut store, ())
+                    .map_err(|e| anyhow!("Wasmtime '{}' trapped: {}", entrypoint, e))?;
+                0
+            } else {
+                anyhow::bail!(
+                    "Wasm module does not export compatible shard function '{}'",
+                    entrypoint
+                );
+            };
+            let remaining = store.get_fuel().unwrap_or(0);
+            let consumed = initial_fuel.saturating_sub(remaining);
+            Ok((output, consumed))
+        })
+        .await;
+
+        match exec_res {
+            Ok(Ok((output, fuel_consumed))) => {
+                res.render(Json(MeshRunWasmShardResponse {
+                    ok: true,
+                    job_id: payload.job_id,
+                    shard_index: payload.shard_index,
+                    input: payload.input,
+                    output,
+                    executed_on: st.node_id.clone(),
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    fuel_consumed,
+                }));
+            }
+            Ok(Err(e)) => {
+                res.status_code(StatusCode::BAD_REQUEST);
+                res.render(Json(serde_json::json!({ "error": e.to_string() })));
+            }
+            Err(e) => {
+                res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+                res.render(Json(serde_json::json!({ "error": e.to_string() })));
+            }
+        }
+    }
+    #[cfg(not(feature = "exec-wasm"))]
+    {
+        let _ = (wasm_bytes, started);
+        res.status_code(StatusCode::NOT_IMPLEMENTED);
+        res.render(Json(serde_json::json!({
+            "error": format!("Node '{}' was compiled without `exec-wasm`", st.node_id)
+        })));
+    }
+}
+
+#[handler]
+pub async fn mesh_compute_infer(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    let Some((_caller_kid, raw_body)) = authenticate_node_peer(req, &st, false, res).await else {
+        return;
+    };
+    let payload: MeshInferRequest = match serde_json::from_slice(&raw_body) {
+        Ok(p) => p,
+        Err(e) => {
+            res.status_code(StatusCode::BAD_REQUEST);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+            return;
+        }
+    };
+    let Some(ref endpoint) = st.inference_endpoint else {
+        res.status_code(StatusCode::SERVICE_UNAVAILABLE);
+        res.render(Json(serde_json::json!({
+            "error": format!("Node '{}' has no --inference-endpoint configured", st.node_id)
+        })));
+        return;
+    };
+
+    let fmt = payload
+        .api_format
+        .as_deref()
+        .unwrap_or("auto")
+        .to_ascii_lowercase();
+    let use_ollama = fmt == "ollama"
+        || (fmt == "auto" && (endpoint.contains(":11434") || endpoint.ends_with("/api/generate")));
+
+    let (req_path, req_json) = if use_ollama {
+        let path = if endpoint.ends_with("/api/generate") {
+            ""
+        } else {
+            "/api/generate"
+        };
+        (
+            path,
+            serde_json::json!({
+                "model": payload.model,
+                "prompt": payload.prompt,
+                "stream": false
+            }),
+        )
+    } else {
+        let path = if endpoint.ends_with("/chat/completions") {
+            ""
+        } else if endpoint.ends_with("/v1") {
+            "/chat/completions"
+        } else {
+            "/v1/chat/completions"
+        };
+        (
+            path,
+            serde_json::json!({
+                "model": payload.model,
+                "messages": [{ "role": "user", "content": payload.prompt }],
+                "stream": false
+            }),
+        )
+    };
+
+    let started = Instant::now();
+    let body_bytes = serde_json::to_vec(&req_json).unwrap_or_default();
+    let (status_code, _hdrs, resp_bytes) = match client::daemon_api_raw_bytes_tls(
+        "POST",
+        endpoint,
+        req_path,
+        Some("application/json"),
+        &body_bytes,
+        None,
+        &[("Accept".to_string(), "application/json".to_string())],
+        None,
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            res.status_code(StatusCode::BAD_GATEWAY);
+            res.render(Json(serde_json::json!({
+                "error": format!("Upstream inference provider '{}' failed: {}", endpoint, e)
+            })));
+            return;
+        }
+    };
+    let duration_ms = started.elapsed().as_millis() as u64;
+
+    if status_code < 200 || status_code >= 300 {
+        res.status_code(StatusCode::BAD_GATEWAY);
+        res.render(Json(serde_json::json!({
+            "error": format!(
+                "Upstream inference provider '{}' returned HTTP {}: {}",
+                endpoint,
+                status_code,
+                String::from_utf8_lossy(&resp_bytes)
+            )
+        })));
+        return;
+    }
+
+    let val: serde_json::Value = serde_json::from_slice(&resp_bytes).unwrap_or_else(|_| {
+        serde_json::json!({ "response": String::from_utf8_lossy(&resp_bytes).to_string() })
+    });
+
+    // Extract standard OpenAI OR Ollama response fields cleanly
+    let output = val["choices"][0]["message"]["content"]
+        .as_str()
+        .or_else(|| val["response"].as_str())
+        .or_else(|| val["output"].as_str())
+        .unwrap_or("")
+        .to_string();
+
+    let prompt_tokens = val["usage"]["prompt_tokens"]
+        .as_u64()
+        .or_else(|| val["prompt_eval_count"].as_u64())
+        .unwrap_or_else(|| (payload.prompt.split_whitespace().count() as u64).max(1));
+    let completion_tokens = val["usage"]["completion_tokens"]
+        .as_u64()
+        .or_else(|| val["eval_count"].as_u64())
+        .unwrap_or_else(|| (output.split_whitespace().count() as u64).max(1));
+    let total_tokens = val["usage"]["total_tokens"]
+        .as_u64()
+        .unwrap_or_else(|| prompt_tokens.saturating_add(completion_tokens));
+
+    let local_res = st.current_node_resources().await;
+    let hardware_class = if !local_res.gpus.is_empty() {
+        "gpu".to_string()
+    } else {
+        "cpu".to_string()
+    };
+    let gpu_models: Vec<String> = local_res.gpus.iter().map(|g| g.name.clone()).collect();
+
+    res.render(Json(MeshInferResponse {
+        ok: true,
+        job_id: payload.job_id,
+        model: payload.model,
+        executed_on: st.node_id.clone(),
+        hardware_class,
+        gpu_models,
+        output,
+        prompt_tokens,
+        completion_tokens,
+        total_tokens,
+        duration_ms,
+    }));
+}
+
+// =============================================================================
+// 4. Slice 4 — Live Economic Kernel Metering, Balances, & Audit Ledger API
+// =============================================================================
+
+#[derive(Debug, Clone)]
+pub struct EconomicMeterInput {
+    pub tx_id: String,
+    pub job_id: String,
+    pub event_kind: EconomicEventKind,
+    pub node_id: String,
+    pub developer_id: String,
+    pub user_id: String,
+    pub cpu_cores: u32,
+    pub gpu_vram_mb: u64,
+    pub gpu_count: u32,
+    pub storage_bytes: u64,
+    pub duration_ms: u64,
+    pub tokens_processed: u64,
+}
+
+/// Commit a real metered resource/compute/storage event into OpenRaft's deterministic Economic Kernel.
+pub async fn commit_economic_usage_event(
+    st: &Arc<DaemonState>,
+    input: EconomicMeterInput,
+) -> Result<serde_json::Value> {
+    // Pull real observed uptime_bps and green sustainability flag for `input.node_id`
+    let (uptime_bps, is_green, hw_gpus) = {
+        let map = st.peer_health.read().unwrap_or_else(|p| p.into_inner());
+        if let Some(h) = map.get(&input.node_id) {
+            (
+                h.uptime_bps,
+                h.resources.is_green,
+                h.resources.gpus.clone(),
+            )
+        } else if input.node_id == st.node_id {
+            let local_res = st.base_local_resources.clone();
+            (10_000, local_res.is_green, local_res.gpus)
+        } else {
+            (10_000, false, Vec::<GpuInfo>::new())
+        }
+    };
+
+    let gpu_count = if input.gpu_count > 0 {
+        input.gpu_count
+    } else if input.gpu_vram_mb > 0 {
+        hw_gpus.len().max(1) as u32
+    } else {
+        0
+    };
+
+    let wr = st
+        .openraft
+        .raft
+        .client_write(NexusRaftCommand::RecordEconomicUsage {
+            tx_id: input.tx_id,
+            job_id: input.job_id,
+            event_kind: input.event_kind,
+            node_id: input.node_id,
+            developer_id: input.developer_id,
+            user_id: input.user_id,
+            cpu_cores: input.cpu_cores,
+            gpu_vram_mb: input.gpu_vram_mb,
+            gpu_count,
+            storage_bytes: input.storage_bytes,
+            duration_ms: input.duration_ms,
+            tokens_processed: input.tokens_processed,
+            uptime_bps,
+            is_green,
+            timestamp_ms: now_ms(),
+        })
+        .await
+        .map_err(|e| anyhow!("OpenRaft RecordEconomicUsage failed: {}", e))?;
+
+    match wr.data {
+        NexusRaftResponse::EconomicUsageRecorded {
+            tx_id,
+            total_micro_za,
+            platform_micro_za,
+            node_micro_za,
+            developer_micro_za,
+            vpr_rate_milli,
+            deduplicated,
+        } => Ok(serde_json::json!({
+            "tx_id": tx_id,
+            "total_micro_za": total_micro_za,
+            "platform_micro_za": platform_micro_za,
+            "node_micro_za": node_micro_za,
+            "developer_micro_za": developer_micro_za,
+            "vpr_rate_milli": vpr_rate_milli,
+            "deduplicated": deduplicated
+        })),
+        other => anyhow::bail!("Unexpected RecordEconomicUsage response: {:?}", other),
+    }
+}
+
+fn format_micro_za(micro: i64) -> String {
+    let sign = if micro < 0 { "-" } else { "" };
+    let abs = micro.unsigned_abs();
+    format!("{}{}.{:06}", sign, abs / MICRO_ZA_PER_ZA, abs % MICRO_ZA_PER_ZA)
+}
+
+#[handler]
+pub async fn api_economy_balances(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    if authenticate_operator(req, &st, OperatorRole::ReadOnly, false, res)
+        .await
+        .is_none()
+    {
+        return;
+    }
+    let (_, applied) = match st.openraft.state_machine.read_applied_state() {
+        Ok(v) => v,
+        Err(e) => {
+            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+            return;
+        }
+    };
+
+    let mut formatted_balances: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+    for (acct, micro) in &applied.za_balances_micro {
+        formatted_balances.insert(
+            acct.clone(),
+            serde_json::json!({
+                "micro_za": micro,
+                "za": format_micro_za(*micro)
+            }),
+        );
+    }
+
+    let vpr_cfg = VprConfig::default();
+    let node_vpr: Vec<serde_json::Value> = st
+        .peer_health
+        .read()
+        .map(|map| {
+            map.values()
+                .map(|h| {
+                    let gpu_count = h.resources.gpus.len() as u32;
+                    let rate = calculate_payout_rate(
+                        &vpr_cfg,
+                        (h.uptime_bps as f64) / 10_000.0,
+                        h.resources.is_green,
+                        h.resources.cpu_cores,
+                        gpu_count,
+                    );
+                    serde_json::json!({
+                        "node_id": h.node_id,
+                        "healthy": h.healthy,
+                        "uptime_bps": h.uptime_bps,
+                        "is_green": h.resources.is_green,
+                        "cpu_cores": h.resources.cpu_cores,
+                        "gpu_count": gpu_count,
+                        "vpr_rate": rate
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    res.render(Json(serde_json::json!({
+        "ok": true,
+        "micro_za_per_za": MICRO_ZA_PER_ZA,
+        "rlp_split_bps": {
+            "platform": 50,
+            "node_provider": 6450,
+            "developer": 3500
+        },
+        "balances_micro_za": applied.za_balances_micro,
+        "balances": formatted_balances,
+        "node_vpr": node_vpr,
+        "gci": applied.gci
+    })));
+}
+
+#[handler]
+pub async fn api_economy_ledger(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    if authenticate_operator(req, &st, OperatorRole::ReadOnly, false, res)
+        .await
+        .is_none()
+    {
+        return;
+    }
+    match st.openraft.state_machine.read_applied_state() {
+        Ok((_, applied)) => res.render(Json(serde_json::json!({
+            "ok": true,
+            "count": applied.economic_ledger.len(),
+            "gci": applied.gci,
+            "ledger": applied.economic_ledger
+        }))),
+        Err(e) => {
+            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+        }
+    }
+}

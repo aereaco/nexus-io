@@ -506,6 +506,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     cfg.tls_cert_pem = tls_cert_pem;
                     cfg.tls_key_pem = tls_key_pem;
                     cfg.tls_ca_pem = tls_ca_pem;
+                    if args[3..].iter().any(|a| a == "--green") {
+                        cfg.is_green = Some(true);
+                    }
+                    if let Some(gpu_spec) = parse_flag_value(&args[3..], "", "--gpu") {
+                        // Format: "NVIDIA-RTX-4090:24576" (model:vram_mb)
+                        let (name, vram_mb) = match gpu_spec.rsplit_once(':') {
+                            Some((n, mb)) => (n.to_string(), mb.parse::<u64>().unwrap_or(8192)),
+                            None => (gpu_spec, 8192),
+                        };
+                        let vram_bytes = vram_mb.saturating_mul(1024 * 1024);
+                        cfg.advertised_gpus = Some(vec![nexus_io::compute::telemetry::GpuInfo {
+                            name,
+                            vram_total: vram_bytes,
+                            vram_free: vram_bytes,
+                        }]);
+                    }
+                    cfg.inference_endpoint =
+                        parse_flag_value(&args[3..], "", "--inference-endpoint");
                     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
                     rt.block_on(nexus_io::daemon::run_node_daemon(cfg))?;
                     return Ok(());
@@ -669,20 +687,203 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             });
             let replica_id = parse_flag_value(&args[3..], "", "--replica-id")
                 .unwrap_or_else(|| "r0".to_string());
-            let path = format!("/api/v1/cells/{}/{}", cell_id, replica_id);
-            let method = match sub {
-                "inspect" => "GET",
-                "terminate" => "DELETE",
+            let path = match sub {
+                "inspect" | "terminate" => format!("/api/v1/cells/{}/{}", cell_id, replica_id),
+                "migrate" => format!("/api/v1/cells/{}/{}/migrate", cell_id, replica_id),
                 _ => {
-                    eprintln!("Usage: nexus cell <inspect|terminate> --api <url> --operator-key <op.key.json> --cell-id <id> [--replica-id r0]");
+                    eprintln!("Usage: nexus cell <inspect|terminate|migrate> --api <url> --operator-key <op.key.json> --cell-id <id> [--replica-id r0] [--target <node-id>]");
                     std::process::exit(2);
                 }
+            };
+            let (method, body) = match sub {
+                "inspect" => ("GET", None),
+                "terminate" => ("DELETE", None),
+                "migrate" => (
+                    "POST",
+                    Some(serde_json::json!({
+                        "target_node_id": parse_flag_value(&args[3..], "", "--target"),
+                        "reason": parse_flag_value(&args[3..], "", "--reason")
+                    })),
+                ),
+                _ => unreachable!(),
             };
             let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
             let (status, json) = rt.block_on(nexus_io::daemon::client::daemon_api_json_signed(
                 method,
                 &api,
                 &path,
+                body.as_ref(),
+                &op.key_id,
+                &op.ed25519_privkey,
+            ))?;
+            println!("{}", serde_json::to_string_pretty(&json)?);
+            if status != 200 {
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+        "storage" => {
+            let sub = args.get(2).map(|s| s.as_str()).unwrap_or("");
+            let api = parse_flag_value(&args[3..], "", "--api")
+                .unwrap_or_else(|| "http://127.0.0.1:8101".to_string());
+            let op = load_cli_operator_key(&args[3..])?;
+            let bucket = parse_flag_value(&args[3..], "", "--bucket").unwrap_or_else(|| {
+                eprintln!("Missing required --bucket <name>");
+                std::process::exit(2);
+            });
+            let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+            match sub {
+                "put" => {
+                    let key = parse_flag_value(&args[3..], "", "--key").unwrap_or_else(|| {
+                        eprintln!("Missing required --key <key>");
+                        std::process::exit(2);
+                    });
+                    let file = parse_flag_value(&args[3..], "", "--file").unwrap_or_else(|| {
+                        eprintln!("Missing required --file <path>");
+                        std::process::exit(2);
+                    });
+                    let bytes = std::fs::read(&file)?;
+                    let path = format!("/api/v1/storage/{}/{}", bucket, key);
+                    let (status, _, resp) = rt.block_on(
+                        nexus_io::daemon::client::daemon_api_bytes_signed_tls(
+                            "PUT",
+                            &api,
+                            &path,
+                            Some("application/octet-stream"),
+                            &bytes,
+                            &[],
+                            &op.key_id,
+                            &op.ed25519_privkey,
+                            None,
+                        ),
+                    )?;
+                    println!("{}", String::from_utf8_lossy(&resp));
+                    if status != 200 {
+                        std::process::exit(1);
+                    }
+                }
+                "get" => {
+                    let key = parse_flag_value(&args[3..], "", "--key").unwrap_or_else(|| {
+                        eprintln!("Missing required --key <key>");
+                        std::process::exit(2);
+                    });
+                    let out = parse_flag_value(&args[3..], "-o", "--out");
+                    let path = format!("/api/v1/storage/{}/{}", bucket, key);
+                    let (status, _, resp) = rt.block_on(
+                        nexus_io::daemon::client::daemon_api_bytes_signed_tls(
+                            "GET",
+                            &api,
+                            &path,
+                            None,
+                            &[],
+                            &[],
+                            &op.key_id,
+                            &op.ed25519_privkey,
+                            None,
+                        ),
+                    )?;
+                    if status != 200 {
+                        eprintln!("{}", String::from_utf8_lossy(&resp));
+                        std::process::exit(1);
+                    }
+                    if let Some(out_path) = out {
+                        std::fs::write(&out_path, &resp)?;
+                        println!("Wrote {} bytes to {}", resp.len(), out_path);
+                    } else {
+                        println!("{}", String::from_utf8_lossy(&resp));
+                    }
+                }
+                "ls" | "list" => {
+                    let path = format!("/api/v1/storage/{}", bucket);
+                    let (status, json) = rt.block_on(
+                        nexus_io::daemon::client::daemon_api_json_signed(
+                            "GET",
+                            &api,
+                            &path,
+                            None,
+                            &op.key_id,
+                            &op.ed25519_privkey,
+                        ),
+                    )?;
+                    println!("{}", serde_json::to_string_pretty(&json)?);
+                    if status != 200 {
+                        std::process::exit(1);
+                    }
+                }
+                _ => {
+                    eprintln!("Usage: nexus storage <put|get|ls> --api <url> --operator-key <op.key.json> --bucket <name> [--key <k>] [--file <path>]");
+                    std::process::exit(2);
+                }
+            }
+            return Ok(());
+        }
+        "compute" => {
+            let sub = args.get(2).map(|s| s.as_str()).unwrap_or("");
+            let api = parse_flag_value(&args[3..], "", "--api")
+                .unwrap_or_else(|| "http://127.0.0.1:8101".to_string());
+            let op = load_cli_operator_key(&args[3..])?;
+            let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+            let (status, json) = match sub {
+                "pool" => rt.block_on(nexus_io::daemon::client::daemon_api_json_signed(
+                    "GET",
+                    &api,
+                    "/api/v1/compute/pool",
+                    None,
+                    &op.key_id,
+                    &op.ed25519_privkey,
+                ))?,
+                "infer" => {
+                    let model = parse_flag_value(&args[3..], "", "--model")
+                        .unwrap_or_else(|| "llama3".to_string());
+                    let prompt = parse_flag_value(&args[3..], "", "--prompt").unwrap_or_else(|| {
+                        eprintln!("Missing required --prompt <text>");
+                        std::process::exit(2);
+                    });
+                    let hw = parse_flag_value(&args[3..], "", "--hardware");
+                    let body = serde_json::json!({
+                        "kind": "inference",
+                        "model": model,
+                        "prompt": prompt,
+                        "hardware_preference": hw
+                    });
+                    rt.block_on(nexus_io::daemon::client::daemon_api_json_signed(
+                        "POST",
+                        &api,
+                        "/api/v1/compute/jobs",
+                        Some(&body),
+                        &op.key_id,
+                        &op.ed25519_privkey,
+                    ))?
+                }
+                _ => {
+                    eprintln!("Usage: nexus compute <pool|infer> --api <url> --operator-key <op.key.json>");
+                    std::process::exit(2);
+                }
+            };
+            println!("{}", serde_json::to_string_pretty(&json)?);
+            if status != 200 {
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+        "economy" => {
+            let sub = args.get(2).map(|s| s.as_str()).unwrap_or("balances");
+            let api = parse_flag_value(&args[3..], "", "--api")
+                .unwrap_or_else(|| "http://127.0.0.1:8101".to_string());
+            let op = load_cli_operator_key(&args[3..])?;
+            let path = match sub {
+                "balances" => "/api/v1/economy/balances",
+                "ledger" => "/api/v1/economy/ledger",
+                _ => {
+                    eprintln!("Usage: nexus economy <balances|ledger> --api <url> --operator-key <op.key.json>");
+                    std::process::exit(2);
+                }
+            };
+            let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+            let (status, json) = rt.block_on(nexus_io::daemon::client::daemon_api_json_signed(
+                "GET",
+                &api,
+                path,
                 None,
                 &op.key_id,
                 &op.ed25519_privkey,

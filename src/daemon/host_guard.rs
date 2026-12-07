@@ -393,7 +393,7 @@ impl OpenRaftHostGuard {
         let requested = NodeReservation {
             cpu_cores: res.cpu_cores,
             ram_mb: res.ram_mb,
-            gpu_vram_mb: 0,
+            gpu_vram_mb: res.gpu_vram_mb,
             wasm_slots: if backend == BackendKind::Wasm { 1 } else { 0 },
             backend_slots,
         };
@@ -455,9 +455,10 @@ impl OpenRaftHostGuard {
                     }
                 }
 
-                // Enforce host capacity ceiling across all active holds.
+                // Enforce host capacity ceiling across all active holds (CPU + RAM + GPU VRAM + backend slots).
                 let mut used_cpu = 0u32;
                 let mut used_ram = 0u64;
+                let mut used_vram = 0u64;
                 let mut used_slots: BTreeMap<BackendKind, u32> = BTreeMap::new();
                 for item in holds_tbl.iter()? {
                     let (k, v) = item?;
@@ -467,6 +468,7 @@ impl OpenRaftHostGuard {
                     let h: OpenRaftHostHold = serde_json::from_slice(v.value())?;
                     used_cpu = used_cpu.saturating_add(h.requested.cpu_cores);
                     used_ram = used_ram.saturating_add(h.requested.ram_mb);
+                    used_vram = used_vram.saturating_add(h.requested.gpu_vram_mb);
                     for (bk, c) in &h.requested.backend_slots {
                         *used_slots.entry(*bk).or_insert(0) += *c;
                     }
@@ -485,6 +487,17 @@ impl OpenRaftHostGuard {
                         used_ram,
                         new_hold.requested.ram_mb,
                         ceiling.max_ram_mb
+                    );
+                }
+                if new_hold.requested.gpu_vram_mb > 0
+                    && used_vram.saturating_add(new_hold.requested.gpu_vram_mb)
+                        > ceiling.max_gpu_vram_mb
+                {
+                    anyhow::bail!(
+                        "Host GPU VRAM capacity exceeded: used {}MB + req {}MB > max {}MB",
+                        used_vram,
+                        new_hold.requested.gpu_vram_mb,
+                        ceiling.max_gpu_vram_mb
                     );
                 }
                 for (bk, req_cnt) in &new_hold.requested.backend_slots {

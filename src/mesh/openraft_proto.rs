@@ -97,6 +97,8 @@ pub struct DurableReservationEntry {
     pub resource_key: String,
     pub cpu_cores: u32,
     pub ram_mb: u64,
+    #[serde(default)]
+    pub gpu_vram_mb: u64,
     pub backend_tag: String,
     pub fencing_epoch: u64,
     pub state: DispatchIntentState,
@@ -139,6 +141,8 @@ pub struct DurableIntentSpec {
     pub cpu_cores: u32,
     pub ram_mb: u64,
     #[serde(default)]
+    pub gpu_vram_mb: u64,
+    #[serde(default)]
     pub entrypoint: Option<String>,
     #[serde(default)]
     pub args: Vec<String>,
@@ -150,6 +154,19 @@ pub struct DurableIntentSpec {
     /// replication so every state-machine replica applies identical `created_at_ms`!
     #[serde(default)]
     pub created_at_ms: u64,
+    /// Optional host TCP port exposed by a container/VM HTTP workload for L7 `/apps/{cell_id}` ingress.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_port: Option<u16>,
+    /// Optional developer principal ID receiving the 35% RLP revenue share.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub developer_id: Option<String>,
+    /// Optional 4D scheduling requirements preserved for autonomous healing / live migration.
+    #[serde(default)]
+    pub requires: Vec<String>,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub affinity_key: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -165,8 +182,228 @@ pub struct DurableDeploymentState {
     pub lease_id: String,
     pub cpu_cores: u32,
     pub ram_mb: u64,
+    #[serde(default)]
+    pub gpu_vram_mb: u64,
     pub desired_running: bool,
     pub recorded_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub developer_id: Option<String>,
+}
+
+/// Replicated application KV state entry (`/api/v1/data/{namespace}/{key}`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppStateEntry {
+    pub namespace: String,
+    pub key: String,
+    pub value_b64: String,
+    pub content_type: String,
+    pub version: u64,
+    pub updated_at_ms: u64,
+    pub committed_index: u64,
+}
+
+/// Replicated distributed object metadata (`/api/v1/storage/{bucket}/{key}` & `/s3/{bucket}/{key}`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplicatedObjectMeta {
+    pub bucket: String,
+    pub key: String,
+    pub cid: String,
+    pub size_bytes: u64,
+    pub content_type: String,
+    pub replica_nodes: Vec<String>,
+    pub updated_at_ms: u64,
+    pub committed_index: u64,
+}
+
+/// Replicated audit record for every autonomous healing or live migration reschedule event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealingEventRecord {
+    pub cell_id: String,
+    pub replica_id: String,
+    pub workload_id: String,
+    pub from_node_id: String,
+    pub to_node_id: String,
+    pub new_fencing_epoch: u64,
+    pub reason: String,
+    pub timestamp_ms: u64,
+    pub committed_index: u64,
+}
+
+/// Category of real metered event entering the Economic Kernel (Slice 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EconomicEventKind {
+    StorageReplica,
+    WorkloadExecution,
+    CpuComputeJob,
+    GpuComputeJob,
+    AiInference,
+}
+
+/// Immutable RLP transaction ledger entry committed deterministically inside OpenRaft.
+/// All amounts use integer micro-ZA (`1 ZA = 1_000_000 micro-ZA`) so replicas never diverge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EconomicLedgerEntry {
+    pub tx_id: String,
+    pub job_id: String,
+    pub event_kind: EconomicEventKind,
+    pub node_id: String,
+    pub developer_id: String,
+    pub user_id: String,
+    pub cpu_cores: u32,
+    pub gpu_vram_mb: u64,
+    pub gpu_count: u32,
+    pub storage_bytes: u64,
+    pub duration_ms: u64,
+    pub tokens_processed: u64,
+    pub uptime_bps: u32,
+    pub is_green: bool,
+    /// Effective VPR payout multiplier in milli-units (`1000` = `1.000x`).
+    pub vpr_rate_milli: u64,
+    /// Exact total metered value in micro-ZA (`platform + node + dev == total_micro_za`).
+    pub total_micro_za: u64,
+    pub platform_micro_za: u64,
+    pub node_micro_za: u64,
+    pub developer_micro_za: u64,
+    pub timestamp_ms: u64,
+    pub committed_index: u64,
+}
+
+/// Global Cluster Index (GCI) — live aggregate cluster economic & resource throughput metrics.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GlobalClusterIndex {
+    pub total_transactions: u64,
+    pub total_volume_micro_za: u64,
+    pub total_cpu_core_ms: u64,
+    pub total_gpu_vram_mb_ms: u64,
+    pub total_storage_bytes_replicated: u64,
+    pub total_inference_tokens: u64,
+    pub total_workloads_metered: u64,
+    pub total_healing_events: u64,
+}
+
+pub const MICRO_ZA_PER_ZA: u64 = 1_000_000;
+pub const PLATFORM_ACCOUNT_ID: &str = "platform:nexus-io";
+
+/// Deterministic integer micro-ZA VPR + RLP calculation (strictly replica-identical across OS/CPUs).
+/// Preserves exact RLP ratios: 0.5% platform (50 bps) / 64.5% node provider (6450 bps) / 35.0% developer (3500 bps)
+/// with exact sum conservation (`platform + node + dev == total_micro_za`).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_deterministic_economic_entry(
+    tx_id: String,
+    job_id: String,
+    event_kind: EconomicEventKind,
+    node_id: String,
+    developer_id: String,
+    user_id: String,
+    cpu_cores: u32,
+    gpu_vram_mb: u64,
+    gpu_count: u32,
+    storage_bytes: u64,
+    duration_ms: u64,
+    tokens_processed: u64,
+    uptime_bps: u32,
+    is_green: bool,
+    timestamp_ms: u64,
+    committed_index: u64,
+) -> EconomicLedgerEntry {
+    // 1. VPR rate in integer milli-units (matches `crate::economy::vpr::calculate_payout_rate`):
+    //    uptime_target = 9900 bps (99.00%), green_mult = 1150/1000 (1.15x),
+    //    hardware_weight_milli = cpu_cores * 250 + gpu_count * 10_000 (minimum 250).
+    let clamped_uptime = uptime_bps.clamp(100, 10_000) as u64;
+    let uptime_mult_milli: u64 = if clamped_uptime >= 9_900 {
+        1_000 + ((clamped_uptime - 9_900) * 2) / 10
+    } else {
+        // (uptime / 0.99)^2 in milli-units
+        let ratio_milli = (clamped_uptime * 1_000) / 9_900;
+        (ratio_milli * ratio_milli) / 1_000
+    }
+    .max(100);
+    let green_mult_milli: u64 = if is_green { 1_150 } else { 1_000 };
+    let hw_score_milli: u64 = ((cpu_cores.max(1) as u64) * 250)
+        .saturating_add((gpu_count as u64) * 10_000)
+        .max(250);
+    let vpr_rate_milli: u64 = (((uptime_mult_milli * green_mult_milli) / 1_000) * hw_score_milli)
+        / 1_000;
+    let vpr_rate_milli = vpr_rate_milli.max(100);
+
+    // 2. Base work units (micro-ZA before VPR multiplier), strictly driven by real measured usage:
+    let base_micro_za: u64 = match event_kind {
+        EconomicEventKind::StorageReplica => {
+            // 100 micro-ZA per KB (minimum 1_000 micro-ZA per replicated PUT)
+            let kb = (storage_bytes.saturating_add(1023)) / 1024;
+            kb.saturating_mul(100).max(1_000)
+        }
+        EconomicEventKind::WorkloadExecution => {
+            // Real elapsed duration * (CPU weight + GPU VRAM weight), floor 2_000 micro-ZA
+            let secs = (duration_ms.saturating_add(999)) / 1000;
+            let cpu_part = secs.saturating_mul(cpu_cores.max(1) as u64).saturating_mul(1_000);
+            let gpu_part = secs.saturating_mul(gpu_vram_mb / 256).saturating_mul(500);
+            cpu_part.saturating_add(gpu_part).max(2_000)
+        }
+        EconomicEventKind::CpuComputeJob => {
+            // Real CPU shard duration + core weight, floor 5_000 micro-ZA
+            let secs = (duration_ms.saturating_add(999)) / 1000;
+            secs.saturating_mul(cpu_cores.max(1) as u64)
+                .saturating_mul(2_500)
+                .max(5_000)
+        }
+        EconomicEventKind::GpuComputeJob => {
+            // Real GPU compute duration + VRAM/GPU count weight, floor 20_000 micro-ZA
+            let secs = (duration_ms.saturating_add(999)) / 1000;
+            secs.saturating_mul(gpu_count.max(1) as u64)
+                .saturating_mul(15_000)
+                .saturating_add(gpu_vram_mb.saturating_mul(2))
+                .max(20_000)
+        }
+        EconomicEventKind::AiInference => {
+            // Real tokens processed * hardware tier (GPU gets higher throughput/rate) + duration
+            let token_rate = if gpu_count > 0 || gpu_vram_mb > 0 {
+                500u64 // 0.0005 ZA per token on GPU
+            } else {
+                200u64 // 0.0002 ZA per token on CPU
+            };
+            let token_part = tokens_processed.max(1).saturating_mul(token_rate);
+            let dur_part = ((duration_ms.saturating_add(999)) / 1000).saturating_mul(1_000);
+            token_part.saturating_add(dur_part).max(5_000)
+        }
+    };
+
+    let total_micro_za = (base_micro_za.saturating_mul(vpr_rate_milli) / 1_000).max(1_000);
+
+    // 3. Exact RLP split (0.5% = 50/10_000, 64.5% = 6450/10_000, 35.0% = 3500/10_000)
+    //    Node provider absorbs any integer rounding dust (<= 1 micro-ZA) so sum is exact!
+    let platform_micro_za = (total_micro_za * 50) / 10_000;
+    let developer_micro_za = (total_micro_za * 3_500) / 10_000;
+    let node_micro_za = total_micro_za
+        .saturating_sub(platform_micro_za)
+        .saturating_sub(developer_micro_za);
+
+    EconomicLedgerEntry {
+        tx_id,
+        job_id,
+        event_kind,
+        node_id,
+        developer_id,
+        user_id,
+        cpu_cores,
+        gpu_vram_mb,
+        gpu_count,
+        storage_bytes,
+        duration_ms,
+        tokens_processed,
+        uptime_bps: clamped_uptime as u32,
+        is_green,
+        vpr_rate_milli,
+        total_micro_za,
+        platform_micro_za,
+        node_micro_za,
+        developer_micro_za,
+        timestamp_ms,
+        committed_index,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -236,6 +473,55 @@ pub enum NexusRaftCommand {
         cell_id: String,
         replica_id: String,
     },
+    /// Slice 1: Replicated application KV state PUT.
+    PutAppState {
+        namespace: String,
+        key: String,
+        value_b64: String,
+        content_type: String,
+        updated_at_ms: u64,
+    },
+    /// Slice 1: Replicated application KV state DELETE.
+    DeleteAppState {
+        namespace: String,
+        key: String,
+    },
+    /// Slice 1: Replicated distributed object storage metadata commit (HRW replica map + BLAKE3 CID).
+    RecordObjectMetadata {
+        meta: ReplicatedObjectMeta,
+    },
+    /// Slice 1: Replicated distributed object storage metadata delete.
+    DeleteObjectMetadata {
+        bucket: String,
+        key: String,
+    },
+    /// Slice 2: Autonomous healing / live migration reschedule — atomically increments monotonic
+    /// `fencing_epoch` for `spec.resource_key`, supersedes prior node's reservation/intent,
+    /// schedules new `Proposed` intent on `spec.target_node_id`, and records a `HealingEventRecord`.
+    RescheduleWorkload {
+        request_id: String,
+        spec: DurableIntentSpec,
+        previous_node_id: String,
+        reason: String,
+    },
+    /// Slice 4: Deterministic Economic Kernel usage metering (`VPR` + `RLP` + `GCI` + micro-ZA ledger).
+    RecordEconomicUsage {
+        tx_id: String,
+        job_id: String,
+        event_kind: EconomicEventKind,
+        node_id: String,
+        developer_id: String,
+        user_id: String,
+        cpu_cores: u32,
+        gpu_vram_mb: u64,
+        gpu_count: u32,
+        storage_bytes: u64,
+        duration_ms: u64,
+        tokens_processed: u64,
+        uptime_bps: u32,
+        is_green: bool,
+        timestamp_ms: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -278,6 +564,45 @@ pub enum NexusRaftResponse {
         replica_id: String,
         removed: bool,
     },
+    AppStatePut {
+        namespace: String,
+        key: String,
+        version: u64,
+        committed_index: u64,
+    },
+    AppStateDeleted {
+        namespace: String,
+        key: String,
+        deleted: bool,
+    },
+    ObjectRecorded {
+        bucket: String,
+        key: String,
+        cid: String,
+        committed_index: u64,
+    },
+    ObjectDeleted {
+        bucket: String,
+        key: String,
+        deleted: bool,
+    },
+    WorkloadRescheduled {
+        reservation_key: String,
+        fencing_epoch: u64,
+        intent_id: String,
+        previous_node_id: String,
+        new_node_id: String,
+        deduplicated: bool,
+    },
+    EconomicUsageRecorded {
+        tx_id: String,
+        total_micro_za: u64,
+        platform_micro_za: u64,
+        node_micro_za: u64,
+        developer_micro_za: u64,
+        vpr_rate_milli: u64,
+        deduplicated: bool,
+    },
     Rejected {
         reason: String,
     },
@@ -300,6 +625,31 @@ pub struct NexusAppliedState {
     /// Full execution specs keyed by `intent_id` for autonomous leader dispatch reconciliation.
     #[serde(default)]
     pub intent_specs: BTreeMap<String, DurableIntentSpec>,
+    /// Immutable committed reservation records keyed by `intent_id` so superseded epochs
+    /// (after live migration / healing) still retain exact reservation provenance for clean teardown.
+    #[serde(default)]
+    pub reservations_by_intent: BTreeMap<String, DurableReservationEntry>,
+    /// Slice 1: Replicated application KV state (`"{namespace}/{key}"`).
+    #[serde(default)]
+    pub app_state: BTreeMap<String, AppStateEntry>,
+    /// Slice 1: Replicated distributed object storage metadata (`"{bucket}/{key}"`).
+    #[serde(default)]
+    pub storage_objects: BTreeMap<String, ReplicatedObjectMeta>,
+    /// Slice 2: Replicated autonomous healing & live migration history.
+    #[serde(default)]
+    pub healing_events: Vec<HealingEventRecord>,
+    /// Slice 4: Deterministic integer micro-ZA account balances (`1 ZA = 1_000_000 micro-ZA`).
+    #[serde(default)]
+    pub za_balances_micro: BTreeMap<String, i64>,
+    /// Slice 4: Immutable RLP transaction ledger.
+    #[serde(default)]
+    pub economic_ledger: Vec<EconomicLedgerEntry>,
+    /// Slice 4: Idempotency set of already-committed economic transaction IDs.
+    #[serde(default)]
+    pub recorded_econ_tx_ids: BTreeSet<String>,
+    /// Slice 4: Global Cluster Index (GCI).
+    #[serde(default)]
+    pub gci: GlobalClusterIndex,
 }
 
 impl NexusAppliedState {
@@ -369,25 +719,27 @@ impl NexusAppliedState {
         // Strictly deterministic across all Raft replicas: never read local wall-clock inside apply!
         let committed_ts = maybe_spec.map(|s| s.created_at_ms).unwrap_or(0);
 
-        self.reservations.insert(
-            resource_key.to_string(),
-            DurableReservationEntry {
-                reservation_key: reservation_key.clone(),
-                workload_id: workload_id.to_string(),
-                cell_id: cell_id.to_string(),
-                replica_id: replica_id.to_string(),
-                target_node_id: target_node_id.to_string(),
-                resource_key: resource_key.to_string(),
-                cpu_cores,
-                ram_mb,
-                backend_tag: backend_tag.to_string(),
-                fencing_epoch: next_epoch,
-                state: DispatchIntentState::Proposed,
-                stop_attestation_digest: None,
-                committed_at_index: log_index,
-                created_at_ms: committed_ts,
-            },
-        );
+        let res_entry = DurableReservationEntry {
+            reservation_key: reservation_key.clone(),
+            workload_id: workload_id.to_string(),
+            cell_id: cell_id.to_string(),
+            replica_id: replica_id.to_string(),
+            target_node_id: target_node_id.to_string(),
+            resource_key: resource_key.to_string(),
+            cpu_cores,
+            ram_mb,
+            gpu_vram_mb: maybe_spec.map(|s| s.gpu_vram_mb).unwrap_or(0),
+            backend_tag: backend_tag.to_string(),
+            fencing_epoch: next_epoch,
+            state: DispatchIntentState::Proposed,
+            stop_attestation_digest: None,
+            committed_at_index: log_index,
+            created_at_ms: committed_ts,
+        };
+        self.reservations
+            .insert(resource_key.to_string(), res_entry.clone());
+        self.reservations_by_intent
+            .insert(intent_id.clone(), res_entry);
         self.dispatch_intents.insert(
             intent_id.clone(),
             DurableDispatchIntent {
@@ -721,6 +1073,291 @@ impl NexusAppliedState {
                     replica_id: replica_id.clone(),
                     removed,
                 }
+            }
+            NexusRaftCommand::PutAppState {
+                namespace,
+                key,
+                value_b64,
+                content_type,
+                updated_at_ms,
+            } => {
+                let full_key = format!("{}/{}", namespace, key);
+                let next_ver = self
+                    .app_state
+                    .get(&full_key)
+                    .map(|e| e.version.saturating_add(1))
+                    .unwrap_or(1);
+                self.app_state.insert(
+                    full_key,
+                    AppStateEntry {
+                        namespace: namespace.clone(),
+                        key: key.clone(),
+                        value_b64: value_b64.clone(),
+                        content_type: content_type.clone(),
+                        version: next_ver,
+                        updated_at_ms: *updated_at_ms,
+                        committed_index: log_index,
+                    },
+                );
+                NexusRaftResponse::AppStatePut {
+                    namespace: namespace.clone(),
+                    key: key.clone(),
+                    version: next_ver,
+                    committed_index: log_index,
+                }
+            }
+            NexusRaftCommand::DeleteAppState { namespace, key } => {
+                let full_key = format!("{}/{}", namespace, key);
+                let deleted = self.app_state.remove(&full_key).is_some();
+                NexusRaftResponse::AppStateDeleted {
+                    namespace: namespace.clone(),
+                    key: key.clone(),
+                    deleted,
+                }
+            }
+            NexusRaftCommand::RecordObjectMetadata { meta } => {
+                let full_key = format!("{}/{}", meta.bucket, meta.key);
+                let mut saved = meta.clone();
+                saved.committed_index = log_index;
+                self.storage_objects.insert(full_key, saved);
+                NexusRaftResponse::ObjectRecorded {
+                    bucket: meta.bucket.clone(),
+                    key: meta.key.clone(),
+                    cid: meta.cid.clone(),
+                    committed_index: log_index,
+                }
+            }
+            NexusRaftCommand::DeleteObjectMetadata { bucket, key } => {
+                let full_key = format!("{}/{}", bucket, key);
+                let deleted = self.storage_objects.remove(&full_key).is_some();
+                NexusRaftResponse::ObjectDeleted {
+                    bucket: bucket.clone(),
+                    key: key.clone(),
+                    deleted,
+                }
+            }
+            NexusRaftCommand::RescheduleWorkload {
+                request_id,
+                spec,
+                previous_node_id,
+                reason,
+            } => {
+                if let Some(prev) = self.idempotency_results.get(request_id) {
+                    if let NexusRaftResponse::WorkloadRescheduled {
+                        reservation_key,
+                        fencing_epoch,
+                        intent_id,
+                        previous_node_id: prev_n,
+                        new_node_id,
+                        ..
+                    } = prev
+                    {
+                        return NexusRaftResponse::WorkloadRescheduled {
+                            reservation_key: reservation_key.clone(),
+                            fencing_epoch: *fencing_epoch,
+                            intent_id: intent_id.clone(),
+                            previous_node_id: prev_n.clone(),
+                            new_node_id: new_node_id.clone(),
+                            deduplicated: true,
+                        };
+                    }
+                    return prev.clone();
+                }
+
+                // Mark any existing active intent for this resource_key as superseded/Released
+                if let Some(prev_res) = self.reservations.get(&spec.resource_key).cloned() {
+                    let prev_intent_id =
+                        format!("intent-{}-e{}", prev_res.workload_id, prev_res.fencing_epoch);
+                    if let Some(prev_intent) = self.dispatch_intents.get_mut(&prev_intent_id) {
+                        prev_intent.state = DispatchIntentState::Released;
+                        prev_intent.stop_attestation_digest = Some(format!(
+                            "rescheduled:from={}:to={}:reason={}",
+                            previous_node_id, spec.target_node_id, reason
+                        ));
+                    }
+                }
+
+                let next_epoch = self
+                    .fencing_epochs
+                    .get(&spec.resource_key)
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_add(1);
+                self.fencing_epochs
+                    .insert(spec.resource_key.clone(), next_epoch);
+
+                let reservation_key = blake3::hash(
+                    format!("{}:{}:{}", spec.resource_key, spec.workload_id, next_epoch)
+                        .as_bytes(),
+                )
+                .to_hex()
+                .to_string();
+                let intent_id = format!("intent-{}-e{}", spec.workload_id, next_epoch);
+
+                let res_entry = DurableReservationEntry {
+                    reservation_key: reservation_key.clone(),
+                    workload_id: spec.workload_id.clone(),
+                    cell_id: spec.cell_id.clone(),
+                    replica_id: spec.replica_id.clone(),
+                    target_node_id: spec.target_node_id.clone(),
+                    resource_key: spec.resource_key.clone(),
+                    cpu_cores: spec.cpu_cores,
+                    ram_mb: spec.ram_mb,
+                    gpu_vram_mb: spec.gpu_vram_mb,
+                    backend_tag: spec.backend_tag.clone(),
+                    fencing_epoch: next_epoch,
+                    state: DispatchIntentState::Proposed,
+                    stop_attestation_digest: None,
+                    committed_at_index: log_index,
+                    created_at_ms: spec.created_at_ms,
+                };
+                self.reservations
+                    .insert(spec.resource_key.clone(), res_entry.clone());
+                self.reservations_by_intent
+                    .insert(intent_id.clone(), res_entry);
+                self.dispatch_intents.insert(
+                    intent_id.clone(),
+                    DurableDispatchIntent {
+                        intent_id: intent_id.clone(),
+                        workload_id: spec.workload_id.clone(),
+                        target_node_id: spec.target_node_id.clone(),
+                        resource_key: spec.resource_key.clone(),
+                        fencing_epoch: next_epoch,
+                        state: DispatchIntentState::Proposed,
+                        stop_attestation_digest: None,
+                    },
+                );
+                self.intent_specs.insert(intent_id.clone(), spec.clone());
+                self.healing_events.push(HealingEventRecord {
+                    cell_id: spec.cell_id.clone(),
+                    replica_id: spec.replica_id.clone(),
+                    workload_id: spec.workload_id.clone(),
+                    from_node_id: previous_node_id.clone(),
+                    to_node_id: spec.target_node_id.clone(),
+                    new_fencing_epoch: next_epoch,
+                    reason: reason.clone(),
+                    timestamp_ms: spec.created_at_ms,
+                    committed_index: log_index,
+                });
+                self.gci.total_healing_events = self.gci.total_healing_events.saturating_add(1);
+
+                let resp = NexusRaftResponse::WorkloadRescheduled {
+                    reservation_key,
+                    fencing_epoch: next_epoch,
+                    intent_id,
+                    previous_node_id: previous_node_id.clone(),
+                    new_node_id: spec.target_node_id.clone(),
+                    deduplicated: false,
+                };
+                self.idempotency_results
+                    .insert(request_id.clone(), resp.clone());
+                resp
+            }
+            NexusRaftCommand::RecordEconomicUsage {
+                tx_id,
+                job_id,
+                event_kind,
+                node_id,
+                developer_id,
+                user_id,
+                cpu_cores,
+                gpu_vram_mb,
+                gpu_count,
+                storage_bytes,
+                duration_ms,
+                tokens_processed,
+                uptime_bps,
+                is_green,
+                timestamp_ms,
+            } => {
+                if self.recorded_econ_tx_ids.contains(tx_id) {
+                    if let Some(prev) = self.economic_ledger.iter().find(|e| e.tx_id == *tx_id) {
+                        return NexusRaftResponse::EconomicUsageRecorded {
+                            tx_id: prev.tx_id.clone(),
+                            total_micro_za: prev.total_micro_za,
+                            platform_micro_za: prev.platform_micro_za,
+                            node_micro_za: prev.node_micro_za,
+                            developer_micro_za: prev.developer_micro_za,
+                            vpr_rate_milli: prev.vpr_rate_milli,
+                            deduplicated: true,
+                        };
+                    }
+                }
+                let entry = compute_deterministic_economic_entry(
+                    tx_id.clone(),
+                    job_id.clone(),
+                    *event_kind,
+                    node_id.clone(),
+                    developer_id.clone(),
+                    user_id.clone(),
+                    *cpu_cores,
+                    *gpu_vram_mb,
+                    *gpu_count,
+                    *storage_bytes,
+                    *duration_ms,
+                    *tokens_processed,
+                    *uptime_bps,
+                    *is_green,
+                    *timestamp_ms,
+                    log_index,
+                );
+                // Credit exact RLP splits (platform 0.5%, node 64.5%, developer 35.0%) & debit user
+                *self
+                    .za_balances_micro
+                    .entry(PLATFORM_ACCOUNT_ID.to_string())
+                    .or_insert(0) += entry.platform_micro_za as i64;
+                *self
+                    .za_balances_micro
+                    .entry(format!("node:{}", entry.node_id))
+                    .or_insert(0) += entry.node_micro_za as i64;
+                *self
+                    .za_balances_micro
+                    .entry(format!("dev:{}", entry.developer_id))
+                    .or_insert(0) += entry.developer_micro_za as i64;
+                *self
+                    .za_balances_micro
+                    .entry(format!("user:{}", entry.user_id))
+                    .or_insert(0) -= entry.total_micro_za as i64;
+
+                // Update Global Cluster Index (GCI)
+                self.gci.total_transactions = self.gci.total_transactions.saturating_add(1);
+                self.gci.total_volume_micro_za = self
+                    .gci
+                    .total_volume_micro_za
+                    .saturating_add(entry.total_micro_za);
+                self.gci.total_cpu_core_ms = self
+                    .gci
+                    .total_cpu_core_ms
+                    .saturating_add((entry.cpu_cores as u64).saturating_mul(entry.duration_ms));
+                self.gci.total_gpu_vram_mb_ms = self
+                    .gci
+                    .total_gpu_vram_mb_ms
+                    .saturating_add(entry.gpu_vram_mb.saturating_mul(entry.duration_ms));
+                self.gci.total_storage_bytes_replicated = self
+                    .gci
+                    .total_storage_bytes_replicated
+                    .saturating_add(entry.storage_bytes);
+                self.gci.total_inference_tokens = self
+                    .gci
+                    .total_inference_tokens
+                    .saturating_add(entry.tokens_processed);
+                if matches!(entry.event_kind, EconomicEventKind::WorkloadExecution) {
+                    self.gci.total_workloads_metered =
+                        self.gci.total_workloads_metered.saturating_add(1);
+                }
+
+                let resp = NexusRaftResponse::EconomicUsageRecorded {
+                    tx_id: entry.tx_id.clone(),
+                    total_micro_za: entry.total_micro_za,
+                    platform_micro_za: entry.platform_micro_za,
+                    node_micro_za: entry.node_micro_za,
+                    developer_micro_za: entry.developer_micro_za,
+                    vpr_rate_milli: entry.vpr_rate_milli,
+                    deduplicated: false,
+                };
+                self.recorded_econ_tx_ids.insert(tx_id.clone());
+                self.economic_ledger.push(entry);
+                resp
             }
         }
     }
@@ -3285,6 +3922,20 @@ impl OpenRaftDaemonHandle {
     pub fn set_active_signing_key(&self, new_sk_b64: String) {
         if let Ok(mut g) = self.active_sk_b64.write() {
             *g = new_sk_b64;
+        }
+    }
+
+    /// Dynamically register a newly joined peer's Raft ID and Ed25519 public key so authenticated
+    /// OpenRaft RPCs succeed immediately when `add_learner` / `change_membership` runs!
+    pub fn register_peer_pubkey(&self, raft_node_id: u64, pubkey_b64: String) {
+        if let Ok(mut g) = self.peer_pubkeys.write() {
+            g.insert(raft_node_id, pubkey_b64.clone());
+        }
+        if let Ok(mut g) = self.peer_all_pubkeys.write() {
+            let list = g.entry(raft_node_id).or_default();
+            if !list.contains(&pubkey_b64) {
+                list.push(pubkey_b64);
+            }
         }
     }
 

@@ -392,12 +392,13 @@ impl ExecutionAuthorization {
     }
 
     /// Deterministic cryptographic digest binding this authorization to its committed reservation
-    /// identity, epoch, and log index (preserving idempotent backend launches across retries!).
+    /// identity, epoch, log index, and active validity window (preserving idempotent backend
+    /// launches across retries because `authorized_at_ms` is stamped deterministically before Raft!).
     pub fn canonical_digest(&self) -> String {
         if let Some(ref legacy) = self.legacy_digest_override {
             return legacy.clone();
         }
-        let mut buf = Vec::with_capacity(256);
+        let mut buf = Vec::with_capacity(288);
         buf.extend_from_slice(b"NEXUS-EXEC-AUTH-v1");
         let push_str = |b: &mut Vec<u8>, s: &str| {
             b.extend_from_slice(&(s.len() as u32).to_be_bytes());
@@ -411,16 +412,37 @@ impl ExecutionAuthorization {
         buf.extend_from_slice(&self.fencing_epoch.to_be_bytes());
         push_str(&mut buf, &self.reservation_key);
         buf.extend_from_slice(&self.committed_log_index.to_be_bytes());
+        buf.extend_from_slice(&self.authorized_at_ms.to_be_bytes());
+        buf.extend_from_slice(&self.expires_at_ms.to_be_bytes());
         blake3::hash(&buf).to_hex().to_string()
     }
 
+    /// Default bounded future clock-skew tolerance (5s) between leader proposal timestamp and
+    /// target host wall clock for heterogeneous multi-machine fleets.
+    pub const DEFAULT_MAX_CLOCK_SKEW_MS: u64 = 5_000;
+
     /// Fail-closed host-side validation verifying commitment provenance, target identity,
-    /// reservation binding, and active wall-clock validity window.
+    /// reservation binding, and active wall-clock validity window (with bounded clock skew).
     pub fn validate_for_host(
         &self,
         expected_group_id: &str,
         expected_node_id: &str,
         now_ms: u64,
+    ) -> Result<()> {
+        self.validate_for_host_with_skew(
+            expected_group_id,
+            expected_node_id,
+            now_ms,
+            Self::DEFAULT_MAX_CLOCK_SKEW_MS,
+        )
+    }
+
+    pub fn validate_for_host_with_skew(
+        &self,
+        expected_group_id: &str,
+        expected_node_id: &str,
+        now_ms: u64,
+        max_future_skew_ms: u64,
     ) -> Result<()> {
         if self.authorization_id.trim().is_empty() {
             anyhow::bail!("ExecutionAuthorization has empty authorization_id");
@@ -453,6 +475,15 @@ impl ExecutionAuthorization {
                 "ExecutionAuthorization has invalid validity window [{}, {})",
                 self.authorized_at_ms,
                 self.expires_at_ms
+            );
+        }
+        if self.authorized_at_ms > now_ms.saturating_add(max_future_skew_ms) {
+            anyhow::bail!(
+                "ExecutionAuthorization '{}' is not yet valid (authorized_at_ms={} > now={} + skew={})",
+                self.authorization_id,
+                self.authorized_at_ms,
+                now_ms,
+                max_future_skew_ms
             );
         }
         if now_ms >= self.expires_at_ms {

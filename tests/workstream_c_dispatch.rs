@@ -1047,11 +1047,17 @@ async fn wsc_3_full_multinode_openraft_tls_dispatch_lifecycle_dedup_and_stop_att
         artifact_media_type: "application/wasm".into(),
         cpu_cores: 1,
         ram_mb: 128,
+        gpu_vram_mb: 0,
         entrypoint: Some("run".into()),
         args: vec![],
         env: BTreeMap::new(),
         lease_ttl_ms: 120_000,
         created_at_ms: now_ms(),
+        service_port: None,
+        developer_id: None,
+        requires: vec![],
+        labels: vec![],
+        affinity_key: None,
     };
     let wr = daemons[current_leader]
         .state
@@ -1720,11 +1726,17 @@ async fn wsc_6_wasm_stop_attestation_persisted_ownership_and_confirm_release_res
         artifact_media_type: "application/wasm".into(),
         cpu_cores: 1,
         ram_mb: 128,
+        gpu_vram_mb: 0,
         entrypoint: Some("run".into()),
         args: vec![],
         env: BTreeMap::new(),
         lease_ttl_ms: 120_000,
         created_at_ms: now_ms(),
+        service_port: None,
+        developer_id: None,
+        requires: vec![],
+        labels: vec![],
+        affinity_key: None,
     };
     let wr_never = daemons[leader_idx]
         .state
@@ -2003,6 +2015,7 @@ async fn wsc_7_execution_authorization_validation_and_toctou_superseded_launch_p
         resource_key: "cell:toctou:r0".into(),
         cpu_cores: 1,
         ram_mb: 128,
+        gpu_vram_mb: 0,
         backend_tag: "wasm".into(),
         fencing_epoch: 1,
         state: DispatchIntentState::Held,
@@ -2030,11 +2043,17 @@ async fn wsc_7_execution_authorization_validation_and_toctou_superseded_launch_p
         artifact_media_type: "application/wasm".into(),
         cpu_cores: 1,
         ram_mb: 128,
+        gpu_vram_mb: 0,
         entrypoint: None,
         args: vec![],
         env: BTreeMap::new(),
         lease_ttl_ms: 60_000,
         created_at_ms: now,
+        service_port: None,
+        developer_id: None,
+        requires: vec![],
+        labels: vec![],
+        affinity_key: None,
     };
 
     let auth = build_openraft_execution_auth("pool:wsc7", &intent, &res_entry, &spec).unwrap();

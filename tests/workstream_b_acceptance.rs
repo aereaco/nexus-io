@@ -1219,8 +1219,11 @@ async fn wsb_6_encrypted_tls_1_3_https_signed_artifact_and_b4_conservative_recon
                 lease_id: "lease-b4".into(),
                 cpu_cores: 1,
                 ram_mb: 128,
+                gpu_vram_mb: 0,
                 desired_running: true,
                 recorded_at_ms: now_ms(),
+                service_port: None,
+                developer_id: None,
             },
         })
         .await
