@@ -24,10 +24,355 @@ use std::time::Duration;
 use crate::daemon::fabric::maybe_forward_raw_mutation_to_leader;
 use crate::daemon::{
     authenticate_node_peer, authenticate_operator, client, maybe_forward_mutation_to_leader,
-    render_auth_error, verify_caller_is_current_raft_leader, DaemonState,
+    render_auth_error, verify_caller_is_current_raft_leader, BootstrapNodeEntry, DaemonState,
 };
 use crate::mesh::openraft_proto::QuorumFreshnessStatus;
 use crate::security::OperatorRole;
+
+// =============================================================================
+// 0. Per-Replication-Group Commit Position & Read-Your-Writes (RYW) Barrier
+// =============================================================================
+
+pub const HEADER_NEXUS_COMMIT_POS: &str = "x-nexus-commit-pos";
+pub const HEADER_NEXUS_MIN_COMMIT_POS: &str = "x-nexus-min-commit-pos";
+
+/// Per-replication-group commit position (`"{group_id}:{term}:{lsn}"`).
+/// Explicitly scoped to `group_id` rather than assuming a globally meaningful cluster-wide LSN.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitPosition {
+    pub group_id: String,
+    pub term: u64,
+    pub lsn: u64,
+}
+
+impl CommitPosition {
+    pub fn current(st: &DaemonState) -> Self {
+        let (term, lsn) = st.nexus_db.wal_head().unwrap_or((0, 0));
+        Self {
+            group_id: st.group_id.clone(),
+            term,
+            lsn,
+        }
+    }
+
+    pub fn new(group_id: impl Into<String>, term: u64, lsn: u64) -> Self {
+        Self {
+            group_id: group_id.into(),
+            term,
+            lsn,
+        }
+    }
+
+    pub fn format_token(&self) -> String {
+        format!("{}:{}:{}", self.group_id, self.term, self.lsn)
+    }
+
+    pub fn parse_token(raw: &str) -> Result<Self> {
+        let trimmed = raw.trim();
+        let mut parts = trimmed.rsplitn(3, ':');
+        let lsn_s = parts
+            .next()
+            .ok_or_else(|| anyhow!("Invalid commit position '{}': missing lsn", raw))?;
+        let term_s = parts
+            .next()
+            .ok_or_else(|| anyhow!("Invalid commit position '{}': missing term", raw))?;
+        let group_id = parts
+            .next()
+            .ok_or_else(|| anyhow!("Invalid commit position '{}': missing group_id", raw))?;
+        if group_id.is_empty() {
+            anyhow::bail!("Invalid commit position '{}': empty group_id", raw);
+        }
+        let term: u64 = term_s
+            .parse()
+            .map_err(|_| anyhow!("Invalid term in commit position '{}'", raw))?;
+        let lsn: u64 = lsn_s
+            .parse()
+            .map_err(|_| anyhow!("Invalid lsn in commit position '{}'", raw))?;
+        Ok(Self {
+            group_id: group_id.to_string(),
+            term,
+            lsn,
+        })
+    }
+
+    /// Returns true if `self` has applied at least `required` within the same replication group.
+    pub fn satisfies(&self, required: &Self) -> bool {
+        self.group_id == required.group_id
+            && (self.term > required.term
+                || (self.term == required.term && self.lsn >= required.lsn)
+                || self.lsn >= required.lsn)
+    }
+}
+
+pub(crate) fn set_commit_pos_header(res: &mut Response, pos: &CommitPosition) {
+    if let Ok(hv) = HeaderValue::from_str(&pos.format_token()) {
+        res.headers_mut()
+            .insert(HeaderName::from_static(HEADER_NEXUS_COMMIT_POS), hv);
+    }
+}
+
+pub(crate) fn parse_requested_min_commit_pos(
+    req: &Request,
+    expected_group_id: &str,
+) -> std::result::Result<Option<CommitPosition>, String> {
+    let raw = req
+        .headers()
+        .get(HEADER_NEXUS_MIN_COMMIT_POS)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            req.query::<String>("min_commit_pos")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+    let Some(token) = raw else {
+        return Ok(None);
+    };
+    let pos = CommitPosition::parse_token(&token).map_err(|e| e.to_string())?;
+    if pos.group_id != expected_group_id {
+        return Err(format!(
+            "Commit position group mismatch: requested '{}', node serves '{}'",
+            pos.group_id, expected_group_id
+        ));
+    }
+    Ok(Some(pos))
+}
+
+pub(crate) enum ReadBarrierOutcome {
+    ServeLocal,
+    ForwardToLeader(BootstrapNodeEntry),
+}
+
+/// Enforce a client's requested read-your-writes barrier (`X-Nexus-Min-Commit-Pos` or `?min_commit_pos=`).
+/// If local WAL is behind the requested commit position, triggers follower WAL catch-up first;
+/// if still behind after bounded catch-up, directs the caller to forward to the authoritative leader.
+pub(crate) async fn enforce_read_commit_barrier(
+    st: &Arc<DaemonState>,
+    req: &Request,
+) -> std::result::Result<ReadBarrierOutcome, (StatusCode, String)> {
+    let min_pos = match parse_requested_min_commit_pos(req, &st.group_id) {
+        Ok(Some(p)) => p,
+        Ok(None) => return Ok(ReadBarrierOutcome::ServeLocal),
+        Err(msg) => return Err((StatusCode::BAD_REQUEST, msg)),
+    };
+
+    if CommitPosition::current(st).satisfies(&min_pos) {
+        return Ok(ReadBarrierOutcome::ServeLocal);
+    }
+
+    // Attempt rapid follower WAL catch-up up to 1.5s before falling back to leader forwarding.
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+    while tokio::time::Instant::now() < deadline {
+        let _ = sync_follower_nexus_db_once(st).await;
+        if CommitPosition::current(st).satisfies(&min_pos) {
+            return Ok(ReadBarrierOutcome::ServeLocal);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    match st.openraft.check_freshness(st.freshness_max_stale_ms).await {
+        Ok(QuorumFreshnessStatus::FreshLeader { .. }) => {
+            // Leader itself has not yet reached `min_pos` (e.g., future/invalid LSN).
+            Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!(
+                    "Authoritative leader '{}' at commit position '{}' has not reached required '{}'",
+                    st.node_id,
+                    CommitPosition::current(st).format_token(),
+                    min_pos.format_token()
+                ),
+            ))
+        }
+        Ok(QuorumFreshnessStatus::FreshFollower { leader_id, .. }) => {
+            if let Some(leader_entry) = st.find_node_by_raft_id(leader_id) {
+                Ok(ReadBarrierOutcome::ForwardToLeader(leader_entry))
+            } else {
+                Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    format!("Raft leader {} missing from cluster directory", leader_id),
+                ))
+            }
+        }
+        Err(reason) => Err((StatusCode::SERVICE_UNAVAILABLE, reason)),
+    }
+}
+
+/// Shared cluster-replicated SurrealQL execution helper used by WebSocket `/api/v1/db/rpc`,
+/// PostgreSQL v3 (`pgwire`), and MySQL v10 (`mysqlwire`) listeners on ANY cluster node!
+pub async fn execute_cluster_surql(
+    st: &Arc<DaemonState>,
+    ns: &str,
+    db: &str,
+    surql: &str,
+    bindings: Vec<(String, DbValue)>,
+) -> Result<(Vec<nexus_db::StatementOutcome>, CommitPosition)> {
+    let is_mutating = NexusDb::is_mutating_surql(surql)?;
+    if !is_mutating {
+        if ns == "nexus" && db == "system" {
+            sync_system_tables_to_nexus_db(st);
+        }
+        let outcomes = st
+            .nexus_db
+            .query_scoped_multi(ns, db, surql, bindings)?;
+        return Ok((outcomes, CommitPosition::current(st)));
+    }
+
+    let freshness = st
+        .openraft
+        .check_freshness(st.freshness_max_stale_ms)
+        .await
+        .map_err(|e| anyhow!(e))?;
+
+    match freshness {
+        QuorumFreshnessStatus::FreshLeader { .. } => {
+            let term = st.openraft.raft.metrics().borrow().current_term.max(1);
+            let (outcomes, maybe_frame) = st
+                .nexus_db
+                .execute_wal_scoped_multi(term, ns, db, surql, bindings)?;
+            if let Some(frame_vec) = maybe_frame {
+                replicate_wal_frame_to_quorum(st, Bytes::from(frame_vec)).await?;
+            }
+            Ok((outcomes, CommitPosition::current(st)))
+        }
+        QuorumFreshnessStatus::FreshFollower { leader_id, .. } => {
+            let leader_entry = st
+                .find_node_by_raft_id(leader_id)
+                .ok_or_else(|| anyhow!("Raft leader {} missing from directory", leader_id))?;
+            let leader_url = st.peer_api_url(&leader_entry.api_addr);
+            let node_kid = st.current_node_key_id();
+            let node_sk = st.current_privkey();
+            let mut params_map = serde_json::Map::new();
+            for (k, v) in bindings {
+                params_map.insert(k, v.to_json());
+            }
+            let payload = serde_json::json!({
+                "ns": ns,
+                "db": db,
+                "surql": surql,
+                "params": params_map
+            });
+            let (status, body) = client::daemon_api_json_signed_tls(
+                "POST",
+                &leader_url,
+                "/mesh/v1/db/exec",
+                Some(&payload),
+                &node_kid,
+                &node_sk,
+                st.tls_client.as_ref(),
+            )
+            .await?;
+            if status != 200 {
+                anyhow::bail!(
+                    "Leader /mesh/v1/db/exec failed (HTTP {}): {}",
+                    status,
+                    body
+                );
+            }
+            // Pull WAL immediately so subsequent reads on this follower see its own write!
+            let _ = sync_follower_nexus_db_once(st).await;
+            let pos = CommitPosition {
+                group_id: body["commit_pos"]["group_id"]
+                    .as_str()
+                    .unwrap_or(&st.group_id)
+                    .to_string(),
+                term: body["commit_pos"]["term"].as_u64().unwrap_or(0),
+                lsn: body["commit_pos"]["lsn"].as_u64().unwrap_or(0),
+            };
+            let mut outcomes = Vec::new();
+            if let Some(arr) = body["outcomes"].as_array() {
+                for item in arr {
+                    let result_rows: Vec<DbValue> = item["result"]
+                        .as_array()
+                        .map(|a| a.iter().map(DbValue::from_json).collect())
+                        .unwrap_or_default();
+                    outcomes.push(nexus_db::StatementOutcome {
+                        status: item["status"].as_str().unwrap_or("OK").to_string(),
+                        time_us: item["time_us"].as_u64().unwrap_or(0),
+                        result: result_rows,
+                    });
+                }
+            }
+            Ok((outcomes, pos))
+        }
+    }
+}
+
+/// Internal node-authenticated leader execution endpoint (`POST /mesh/v1/db/exec`) invoked by
+/// followers servicing WebSocket `/api/v1/db/rpc`, `pgwire`, or `mysqlwire` mutations.
+#[handler]
+pub async fn mesh_db_exec(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    let Some((_caller_kid, raw_body)) = authenticate_node_peer(req, &st, true, res).await else {
+        return;
+    };
+    let parsed: DbQueryRequest = match serde_json::from_slice(&raw_body) {
+        Ok(p) => p,
+        Err(e) => {
+            res.status_code(StatusCode::BAD_REQUEST);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+            return;
+        }
+    };
+    let term = match st.openraft.check_freshness(st.freshness_max_stale_ms).await {
+        Ok(QuorumFreshnessStatus::FreshLeader { .. }) => {
+            st.openraft.raft.metrics().borrow().current_term.max(1)
+        }
+        Ok(_) => {
+            res.status_code(StatusCode::SERVICE_UNAVAILABLE);
+            res.render(Json(serde_json::json!({ "error": "Node is not fresh Raft leader" })));
+            return;
+        }
+        Err(e) => {
+            res.status_code(StatusCode::SERVICE_UNAVAILABLE);
+            res.render(Json(serde_json::json!({ "error": e })));
+            return;
+        }
+    };
+    let bindings: Vec<(String, DbValue)> = parsed
+        .params
+        .into_iter()
+        .map(|(k, v)| (k, DbValue::from_json(&v)))
+        .collect();
+    let (outcomes, maybe_frame) = match st.nexus_db.execute_wal_scoped_multi(
+        term,
+        &parsed.ns,
+        &parsed.db,
+        &parsed.surql,
+        bindings,
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            res.status_code(StatusCode::BAD_REQUEST);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+            return;
+        }
+    };
+    if let Some(frame_vec) = maybe_frame {
+        if let Err(e) = replicate_wal_frame_to_quorum(&st, Bytes::from(frame_vec)).await {
+            res.status_code(StatusCode::SERVICE_UNAVAILABLE);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+            return;
+        }
+    }
+    let pos = CommitPosition::current(&st);
+    set_commit_pos_header(res, &pos);
+    let json_outcomes: Vec<serde_json::Value> = outcomes
+        .into_iter()
+        .map(|o| {
+            serde_json::json!({
+                "status": o.status,
+                "time_us": o.time_us,
+                "result": o.result.into_iter().map(|v| v.to_json()).collect::<Vec<_>>()
+            })
+        })
+        .collect();
+    res.render(Json(serde_json::json!({
+        "ok": true,
+        "commit_pos": pos,
+        "outcomes": json_outcomes
+    })));
+}
 
 // =============================================================================
 // 1. Term-Fenced Binary WAL Replication & Catch-Up Sync (ZCZS Raw Bytes)
@@ -467,8 +812,79 @@ pub async fn api_db_query(req: &mut Request, depot: &mut Depot, res: &mut Respon
         }
     };
 
-    // Pure READ path: execute directly on THIS node's local replicated NexusDb!
+    // Pure READ path: enforce optional per-group RYW commit barrier before reading locally!
     if !is_mutating {
+        match enforce_read_commit_barrier(&st, req).await {
+            Ok(ReadBarrierOutcome::ServeLocal) => {}
+            Ok(ReadBarrierOutcome::ForwardToLeader(leader_entry)) => {
+                let Ok(sig_hdrs) = crate::daemon::extract_sig_headers(req) else {
+                    res.status_code(StatusCode::UNAUTHORIZED);
+                    res.render(Json(serde_json::json!({ "error": "Missing signature headers" })));
+                    return;
+                };
+                let path_and_query = req
+                    .uri()
+                    .path_and_query()
+                    .map(|pq| pq.as_str().to_string())
+                    .unwrap_or_else(|| req.uri().path().to_string());
+                let mut extra_hdrs = Vec::new();
+                if let Some(min_hdr) = req
+                    .headers()
+                    .get(HEADER_NEXUS_MIN_COMMIT_POS)
+                    .and_then(|v| v.to_str().ok())
+                {
+                    extra_hdrs.push((
+                        HEADER_NEXUS_MIN_COMMIT_POS.to_string(),
+                        min_hdr.to_string(),
+                    ));
+                }
+                let leader_url = st.peer_api_url(&leader_entry.api_addr);
+                match client::daemon_api_raw_bytes_tls(
+                    "POST",
+                    &leader_url,
+                    &path_and_query,
+                    Some(&content_type),
+                    &raw_body,
+                    Some(&sig_hdrs),
+                    &extra_hdrs,
+                    st.tls_client.as_ref(),
+                )
+                .await
+                {
+                    Ok((code, resp_hdrs, resp_bytes)) => {
+                        res.status_code(
+                            StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY),
+                        );
+                        res.headers_mut().insert(
+                            HeaderName::from_static("content-type"),
+                            HeaderValue::from_static("application/json"),
+                        );
+                        for (k, v) in resp_hdrs {
+                            if k.eq_ignore_ascii_case(HEADER_NEXUS_COMMIT_POS) {
+                                if let Ok(hv) = HeaderValue::from_str(&v) {
+                                    res.headers_mut().insert(
+                                        HeaderName::from_static(HEADER_NEXUS_COMMIT_POS),
+                                        hv,
+                                    );
+                                }
+                            }
+                        }
+                        res.write_body(resp_bytes).ok();
+                    }
+                    Err(e) => {
+                        res.status_code(StatusCode::BAD_GATEWAY);
+                        res.render(Json(serde_json::json!({ "error": e.to_string() })));
+                    }
+                }
+                return;
+            }
+            Err((code, msg)) => {
+                res.status_code(code);
+                res.render(Json(serde_json::json!({ "error": msg })));
+                return;
+            }
+        }
+
         if parsed.ns == "nexus" && parsed.db == "system" {
             sync_system_tables_to_nexus_db(&st);
         }
@@ -482,7 +898,8 @@ pub async fn api_db_query(req: &mut Request, depot: &mut Depot, res: &mut Respon
             .query_scoped_multi(&parsed.ns, &parsed.db, &parsed.surql, bindings)
         {
             Ok(outcomes) => {
-                let (term, lsn) = st.nexus_db.wal_head().unwrap_or((0, 0));
+                let pos = CommitPosition::current(&st);
+                set_commit_pos_header(res, &pos);
                 let json_outcomes: Vec<serde_json::Value> = outcomes
                     .into_iter()
                     .map(|o| {
@@ -499,8 +916,9 @@ pub async fn api_db_query(req: &mut Request, depot: &mut Depot, res: &mut Respon
                     "ns": parsed.ns,
                     "db": parsed.db,
                     "mutated": false,
-                    "wal_term": term,
-                    "wal_lsn": lsn,
+                    "wal_term": pos.term,
+                    "wal_lsn": pos.lsn,
+                    "commit_pos": pos,
                     "outcomes": json_outcomes
                 })));
             }
@@ -569,12 +987,22 @@ pub async fn api_db_query(req: &mut Request, depot: &mut Depot, res: &mut Respon
             )
             .await
             {
-                Ok((code, _, resp_bytes)) => {
+                Ok((code, resp_hdrs, resp_bytes)) => {
                     res.status_code(StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY));
                     res.headers_mut().insert(
                         HeaderName::from_static("content-type"),
                         HeaderValue::from_static("application/json"),
                     );
+                    for (k, v) in resp_hdrs {
+                        if k.eq_ignore_ascii_case(HEADER_NEXUS_COMMIT_POS) {
+                            if let Ok(hv) = HeaderValue::from_str(&v) {
+                                res.headers_mut().insert(
+                                    HeaderName::from_static(HEADER_NEXUS_COMMIT_POS),
+                                    hv,
+                                );
+                            }
+                        }
+                    }
                     res.write_body(resp_bytes).ok();
                 }
                 Err(e) => {
@@ -618,7 +1046,8 @@ pub async fn api_db_query(req: &mut Request, depot: &mut Depot, res: &mut Respon
                 }
             }
 
-            let (cur_term, cur_lsn) = st.nexus_db.wal_head().unwrap_or((term, 0));
+            let pos = CommitPosition::current(&st);
+            set_commit_pos_header(res, &pos);
             let json_outcomes: Vec<serde_json::Value> = outcomes
                 .into_iter()
                 .map(|o| {
@@ -635,8 +1064,9 @@ pub async fn api_db_query(req: &mut Request, depot: &mut Depot, res: &mut Respon
                 "ns": parsed.ns,
                 "db": parsed.db,
                 "mutated": true,
-                "wal_term": cur_term,
-                "wal_lsn": cur_lsn,
+                "wal_term": pos.term,
+                "wal_lsn": pos.lsn,
+                "commit_pos": pos,
                 "replicated_acks": replicated_acks,
                 "outcomes": json_outcomes
             })));
@@ -705,6 +1135,8 @@ pub async fn api_db_kv_put(req: &mut Request, depot: &mut Depot, res: &mut Respo
         }
     };
 
+    let pos = CommitPosition::new(&st.group_id, term, lsn);
+    set_commit_pos_header(res, &pos);
     res.render(Json(serde_json::json!({
         "ok": true,
         "ns": ns,
@@ -713,6 +1145,7 @@ pub async fn api_db_kv_put(req: &mut Request, depot: &mut Depot, res: &mut Respo
         "size_bytes": size_bytes,
         "wal_term": term,
         "wal_lsn": lsn,
+        "commit_pos": pos,
         "replicated_acks": acks
     })));
 }
@@ -727,21 +1160,88 @@ pub async fn api_db_kv_get(req: &mut Request, depot: &mut Depot, res: &mut Respo
     {
         return;
     }
+    match enforce_read_commit_barrier(&st, req).await {
+        Ok(ReadBarrierOutcome::ServeLocal) => {}
+        Ok(ReadBarrierOutcome::ForwardToLeader(leader_entry)) => {
+            let Ok(sig_hdrs) = crate::daemon::extract_sig_headers(req) else {
+                res.status_code(StatusCode::UNAUTHORIZED);
+                return;
+            };
+            let path_and_query = req
+                .uri()
+                .path_and_query()
+                .map(|pq| pq.as_str().to_string())
+                .unwrap_or_else(|| req.uri().path().to_string());
+            let mut extra_hdrs = Vec::new();
+            if let Some(min_hdr) = req
+                .headers()
+                .get(HEADER_NEXUS_MIN_COMMIT_POS)
+                .and_then(|v| v.to_str().ok())
+            {
+                extra_hdrs.push((
+                    HEADER_NEXUS_MIN_COMMIT_POS.to_string(),
+                    min_hdr.to_string(),
+                ));
+            }
+            let leader_url = st.peer_api_url(&leader_entry.api_addr);
+            match client::daemon_api_raw_bytes_tls(
+                "GET",
+                &leader_url,
+                &path_and_query,
+                None,
+                &[],
+                Some(&sig_hdrs),
+                &extra_hdrs,
+                st.tls_client.as_ref(),
+            )
+            .await
+            {
+                Ok((code, resp_hdrs, resp_bytes)) => {
+                    res.status_code(StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY));
+                    for (k, v) in resp_hdrs {
+                        if k.eq_ignore_ascii_case("content-type")
+                            || k.eq_ignore_ascii_case(HEADER_NEXUS_COMMIT_POS)
+                            || k.eq_ignore_ascii_case("x-nexus-db-lsn")
+                            || k.eq_ignore_ascii_case("x-nexus-db-term")
+                        {
+                            if let (Ok(hn), Ok(hv)) =
+                                (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(&v))
+                            {
+                                res.headers_mut().insert(hn, hv);
+                            }
+                        }
+                    }
+                    res.write_body(resp_bytes).ok();
+                }
+                Err(e) => {
+                    res.status_code(StatusCode::BAD_GATEWAY);
+                    res.render(Json(serde_json::json!({ "error": e.to_string() })));
+                }
+            }
+            return;
+        }
+        Err((code, msg)) => {
+            res.status_code(code);
+            res.render(Json(serde_json::json!({ "error": msg })));
+            return;
+        }
+    }
     let ns = req.param::<String>("ns").unwrap_or_else(default_ns);
     let db = req.param::<String>("db").unwrap_or_else(default_db);
     let key = req.param::<String>("key").unwrap_or_default();
     match st.nexus_db.kv_get_raw(&ns, &db, &key) {
         Ok(Some(bytes)) => {
-            let (term, lsn) = st.nexus_db.wal_head().unwrap_or((0, 0));
+            let pos = CommitPosition::current(&st);
+            set_commit_pos_header(res, &pos);
             res.headers_mut().insert(
                 HeaderName::from_static("content-type"),
                 HeaderValue::from_static("application/octet-stream"),
             );
-            if let Ok(hv) = HeaderValue::from_str(&lsn.to_string()) {
+            if let Ok(hv) = HeaderValue::from_str(&pos.lsn.to_string()) {
                 res.headers_mut()
                     .insert(HeaderName::from_static("x-nexus-db-lsn"), hv);
             }
-            if let Ok(hv) = HeaderValue::from_str(&term.to_string()) {
+            if let Ok(hv) = HeaderValue::from_str(&pos.term.to_string()) {
                 res.headers_mut()
                     .insert(HeaderName::from_static("x-nexus-db-term"), hv);
             }
@@ -807,6 +1307,8 @@ pub async fn api_db_kv_delete(req: &mut Request, depot: &mut Depot, res: &mut Re
             return;
         }
     };
+    let pos = CommitPosition::new(&st.group_id, term, lsn);
+    set_commit_pos_header(res, &pos);
     res.render(Json(serde_json::json!({
         "ok": true,
         "ns": ns,
@@ -815,6 +1317,7 @@ pub async fn api_db_kv_delete(req: &mut Request, depot: &mut Depot, res: &mut Re
         "deleted": deleted,
         "wal_term": term,
         "wal_lsn": lsn,
+        "commit_pos": pos,
         "replicated_acks": acks
     })));
 }
@@ -986,12 +1489,18 @@ pub async fn api_db_status(req: &mut Request, depot: &mut Depot, res: &mut Respo
         return;
     }
     match st.nexus_db.wal_head() {
-        Ok((term, lsn)) => res.render(Json(serde_json::json!({
-            "ok": true,
-            "node_id": st.node_id,
-            "wal_term": term,
-            "wal_lsn": lsn
-        }))),
+        Ok((term, lsn)) => {
+            let pos = CommitPosition::new(&st.group_id, term, lsn);
+            set_commit_pos_header(res, &pos);
+            res.render(Json(serde_json::json!({
+                "ok": true,
+                "node_id": st.node_id,
+                "group_id": st.group_id,
+                "wal_term": term,
+                "wal_lsn": lsn,
+                "commit_pos": pos
+            })))
+        }
         Err(e) => {
             res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
             res.render(Json(serde_json::json!({ "error": e.to_string() })));

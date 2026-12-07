@@ -524,6 +524,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     cfg.inference_endpoint =
                         parse_flag_value(&args[3..], "", "--inference-endpoint");
+                    cfg.pgwire_addr = parse_flag_value(&args[3..], "", "--pgwire-addr");
+                    cfg.mysqlwire_addr = parse_flag_value(&args[3..], "", "--mysqlwire-addr");
+                    cfg.wire_require_auth =
+                        args[3..].iter().any(|a| a == "--wire-require-auth");
                     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
                     rt.block_on(nexus_io::daemon::run_node_daemon(cfg))?;
                     return Ok(());

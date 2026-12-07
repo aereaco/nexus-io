@@ -136,6 +136,25 @@ impl MySqlWireSession {
         Self::encode_packet(0, &p)
     }
 
+    /// Extract SQL from a `COM_QUERY (0x03)` payload so a cluster daemon can route mutations
+    /// through leader WAL replication before encoding the MySQL wire response.
+    pub fn extract_com_query_sql(payload: &[u8]) -> Option<String> {
+        if payload.first().copied() != Some(0x03) {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&payload[1..]).trim().to_string())
+    }
+
+    /// Encode rows into MySQL v10 `ProtocolText` resultset packets.
+    pub fn encode_query_result_packets(seq: u8, rows: &[Value]) -> Vec<u8> {
+        encode_resultset(seq.wrapping_add(1), rows)
+    }
+
+    /// Encode an error into a MySQL v10 `ERR` packet.
+    pub fn encode_query_error_packet(seq: u8, code: u16, sql_state: &str, msg: &str) -> Vec<u8> {
+        encode_err_packet(seq.wrapping_add(1), code, sql_state, msg)
+    }
+
     /// Handle a client `HandshakeResponse41` packet and authenticate against `nexus-db`.
     pub fn handle_handshake_response(&mut self, seq: u8, payload: &[u8]) -> Result<Vec<u8>> {
         if payload.len() < 32 {

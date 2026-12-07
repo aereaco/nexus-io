@@ -27,6 +27,7 @@ pub mod compute_econ;
 pub mod fabric;
 pub mod host_guard;
 pub mod nexus_db_plane;
+pub mod nexus_db_wire;
 
 pub use compute_econ::{ComputeJobRequest, PlacementQuery};
 pub use fabric::{ClusterJoinRequest, MigrateCellRequest, PeerHealthState};
@@ -313,6 +314,12 @@ pub struct NodeDaemonConfig {
     pub node_dead_timeout_ms: u64,
     /// Slice 1: Default HRW replication factor for distributed object storage PUTs (default `2`).
     pub storage_replication_factor: usize,
+    /// Workstream 1: Optional PostgreSQL v3 wire-protocol TCP listen address (e.g. `127.0.0.1:5432`).
+    pub pgwire_addr: Option<String>,
+    /// Workstream 1: Optional MySQL v10 wire-protocol TCP listen address (e.g. `127.0.0.1:3306`).
+    pub mysqlwire_addr: Option<String>,
+    /// Workstream 1: Require `nexus-db` user password auth on `pgwire`/`mysqlwire` listeners (default `false` for loopback dev; set `true` in production).
+    pub wire_require_auth: bool,
     /// Production Iroh/QUIC mutual-identity OpenRaft transport config (`storage-p2p`).
     #[cfg(feature = "storage-p2p")]
     pub iroh_transport: Option<DaemonIrohTransportConfig>,
@@ -347,6 +354,9 @@ impl NodeDaemonConfig {
             health_probe_interval_ms: 500,
             node_dead_timeout_ms: 3_000,
             storage_replication_factor: 2,
+            pgwire_addr: None,
+            mysqlwire_addr: None,
+            wire_require_auth: false,
             #[cfg(feature = "storage-p2p")]
             iroh_transport: None,
         }
@@ -3286,10 +3296,20 @@ pub struct SpawnedDaemonHandle {
     bootstrap_task: tokio::task::JoinHandle<()>,
     reconciler_task: tokio::task::JoinHandle<()>,
     health_task: tokio::task::JoinHandle<()>,
+    pgwire_task: Option<tokio::task::JoinHandle<()>>,
+    mysqlwire_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl SpawnedDaemonHandle {
     pub async fn shutdown(self) {
+        if let Some(t) = self.pgwire_task {
+            t.abort();
+            let _ = tokio::time::timeout(Duration::from_millis(250), t).await;
+        }
+        if let Some(t) = self.mysqlwire_task {
+            t.abort();
+            let _ = tokio::time::timeout(Duration::from_millis(250), t).await;
+        }
         self.health_task.abort();
         self.reconciler_task.abort();
         self.bootstrap_task.abort();
@@ -3384,6 +3404,9 @@ pub fn build_daemon_router(state: Arc<DaemonState>) -> Router {
         // Native Unified Multi-Model Nexus-DB (`/api/v1/db/...` & `/sql` — ZERO separate KV store!)
         .push(Router::with_path("/api/v1/db/query").post(nexus_db_plane::api_db_query))
         .push(Router::with_path("/sql").post(nexus_db_plane::api_db_query))
+        .push(Router::with_path("/api/v1/db/rpc").get(nexus_db_wire::api_db_rpc_ws))
+        .push(Router::with_path("/rpc").get(nexus_db_wire::api_db_rpc_ws))
+        .push(Router::with_path("/api/v1/db/live").get(nexus_db_wire::api_db_live_sse))
         .push(Router::with_path("/api/v1/db/status").get(nexus_db_plane::api_db_status))
         .push(Router::with_path("/api/v1/db/graphql").post(nexus_db_plane::api_db_graphql))
         .push(Router::with_path("/api/v1/db/gql").post(nexus_db_plane::api_db_gql))
@@ -3454,6 +3477,7 @@ pub fn build_daemon_router(state: Arc<DaemonState>) -> Router {
                 .get(nexus_db_plane::mesh_db_wal_pull),
         )
         .push(Router::with_path("/mesh/v1/db/snapshot").get(nexus_db_plane::mesh_db_snapshot))
+        .push(Router::with_path("/mesh/v1/db/exec").post(nexus_db_plane::mesh_db_exec))
         .push(
             Router::with_path("/mesh/v1/compute/run-shard")
                 .post(compute_econ::mesh_compute_run_shard),
@@ -3943,6 +3967,33 @@ pub async fn spawn_node_daemon(cfg: NodeDaemonConfig) -> Result<SpawnedDaemonHan
 
     let reconciler_task = spawn_dispatch_reconciler(state.clone());
     let health_task = fabric::spawn_health_and_healing_worker(state.clone());
+
+    #[cfg(feature = "db-pgwire")]
+    let pgwire_task = if let Some(ref addr) = cfg.pgwire_addr {
+        Some(
+            nexus_db_wire::spawn_pgwire_listener(addr, state.clone(), cfg.wire_require_auth)
+                .await
+                .with_context(|| format!("Failed binding pgwire listener on '{}'", addr))?,
+        )
+    } else {
+        None
+    };
+    #[cfg(not(feature = "db-pgwire"))]
+    let pgwire_task: Option<tokio::task::JoinHandle<()>> = None;
+
+    #[cfg(feature = "db-mysqlwire")]
+    let mysqlwire_task = if let Some(ref addr) = cfg.mysqlwire_addr {
+        Some(
+            nexus_db_wire::spawn_mysqlwire_listener(addr, state.clone(), cfg.wire_require_auth)
+                .await
+                .with_context(|| format!("Failed binding mysqlwire listener on '{}'", addr))?,
+        )
+    } else {
+        None
+    };
+    #[cfg(not(feature = "db-mysqlwire"))]
+    let mysqlwire_task: Option<tokio::task::JoinHandle<()>> = None;
+
     let router = build_daemon_router(state.clone());
 
     let (server_handle, http_task) = if let (Some(cert_pem), Some(key_pem)) =
@@ -3984,6 +4035,8 @@ pub async fn spawn_node_daemon(cfg: NodeDaemonConfig) -> Result<SpawnedDaemonHan
         bootstrap_task,
         reconciler_task,
         health_task,
+        pgwire_task,
+        mysqlwire_task,
     })
 }
 

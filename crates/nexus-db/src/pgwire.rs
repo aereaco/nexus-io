@@ -180,6 +180,41 @@ impl PgWireSession {
         buf
     }
 
+    /// Extract SQL from a Simple Query (`'Q'`) frame so a cluster daemon can route mutations
+    /// through leader WAL replication before encoding the wire response.
+    pub fn extract_simple_query_sql(frame: &[u8]) -> Option<String> {
+        if frame.len() < 5 || frame[0] != b'Q' {
+            return None;
+        }
+        let len = i32::from_be_bytes([frame[1], frame[2], frame[3], frame[4]]) as usize;
+        if frame.len() < 1 + len || len < 4 {
+            return None;
+        }
+        let payload = &frame[5..1 + len];
+        Some(
+            String::from_utf8_lossy(payload.strip_suffix(&[0]).unwrap_or(payload))
+                .trim()
+                .to_string(),
+        )
+    }
+
+    /// Encode query rows into PostgreSQL v3 `RowDescription + DataRow* + CommandComplete + ReadyForQuery`.
+    pub fn encode_query_result_response(rows: &[Value]) -> Vec<u8> {
+        let mut out = Vec::new();
+        encode_result_set(rows, &mut out);
+        write_command_complete(&format!("SELECT {}", rows.len()), &mut out);
+        write_ready_for_query(&mut out);
+        out
+    }
+
+    /// Encode an error message into PostgreSQL v3 `ErrorResponse + ReadyForQuery`.
+    pub fn encode_query_error_response(msg: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        write_error_response(msg, &mut out);
+        write_ready_for_query(&mut out);
+        out
+    }
+
     /// Process a single PG v3 frontend message frame (`'p'` Password, `'Q'` Simple Query, or `'X'` Terminate).
     pub fn handle_frame(&mut self, frame: &[u8]) -> Result<Vec<u8>> {
         if frame.len() < 5 {
