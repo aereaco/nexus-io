@@ -645,7 +645,7 @@ pub async fn api_storage_list(req: &mut Request, depot: &mut Depot, res: &mut Re
 // 2. Slice 1B — Cross-Node L7 Workload Ingress (`/apps/{cell_id}[/{**rest}]`)
 // =============================================================================
 
-async fn serve_or_proxy_app_request(
+pub(crate) async fn serve_or_proxy_app_request(
     st: &Arc<DaemonState>,
     method: &str,
     cell_id: &str,

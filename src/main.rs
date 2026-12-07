@@ -528,6 +528,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     cfg.mysqlwire_addr = parse_flag_value(&args[3..], "", "--mysqlwire-addr");
                     cfg.wire_require_auth =
                         args[3..].iter().any(|a| a == "--wire-require-auth");
+                    cfg.overlay_wg = args[3..].iter().any(|a| a == "--overlay-wg");
+                    cfg.stun_endpoint = parse_flag_value(&args[3..], "", "--stun-endpoint");
                     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
                     rt.block_on(nexus_io::daemon::run_node_daemon(cfg))?;
                     return Ok(());

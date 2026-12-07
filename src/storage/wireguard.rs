@@ -1,8 +1,29 @@
-use anyhow::Result;
-use std::sync::Arc;
-use crate::db::Database;
+use anyhow::{anyhow, Result};
+use base64::{engine::general_purpose, Engine as _};
 use rand::RngCore;
-use base64::{Engine as _, engine::general_purpose};
+use std::sync::Arc;
+
+use crate::db::Database;
+use crate::security::crypto::{
+    hkdf_sha256_derive_32, kem_decapsulate, kem_encapsulate, sign_message, verify_message,
+    KemAlgorithm, SignatureAlgorithm,
+};
+
+/// Honest post-quantum posture for a WireGuard overlay link.
+/// WireGuard's base Noise_IKpsk2 handshake uses classical X25519; PQ confidentiality requires an
+/// actively negotiated & injected 256-bit `preshared_key` derived from a FIPS 203 KEM (`X-Wing`
+/// or `ML-KEM-1024`). When no PSK is active, Nexus-IO reports `ClassicalOnly` honestly.
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum WireGuardPqPosture {
+    #[default]
+    ClassicalOnly,
+    HybridPqPsk {
+        kem_alg: KemAlgorithm,
+        psk_epoch: u64,
+        rotated_at_ms: u64,
+    },
+}
 
 /// Configuration for a WireGuard Peer
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -10,6 +31,13 @@ pub struct PeerConfig {
     pub public_key: String,
     pub endpoint: Option<String>,
     pub _allowed_ips: Vec<String>,
+    /// Optional 256-bit WireGuard `preshared_key` encoded as 64 lowercase hex characters
+    /// (negotiated via authenticated `X-Wing` / `ML-KEM-1024` exchange).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preshared_key_hex: Option<String>,
+    /// Honest PQ posture of this peer link.
+    #[serde(default)]
+    pub pq_posture: WireGuardPqPosture,
 }
 
 impl PeerConfig {
@@ -23,6 +51,191 @@ impl PeerConfig {
     pub fn mesh_ipv6(&self) -> String {
         derive_mesh_ipv6(&self.public_key)
     }
+
+    /// Returns the honest, verified PQ posture of this WireGuard peer link.
+    /// NEVER claims `HybridPqPsk` unless a non-zero 256-bit `preshared_key_hex` is actively present!
+    pub fn effective_pq_posture(&self) -> WireGuardPqPosture {
+        let psk_active = self.preshared_key_hex.as_deref().is_some_and(|h| {
+            h.len() == 64
+                && h.bytes().all(|b| b.is_ascii_hexdigit())
+                && h.bytes().any(|b| b != b'0')
+        });
+        if psk_active {
+            self.pq_posture.clone()
+        } else {
+            WireGuardPqPosture::ClassicalOnly
+        }
+    }
+}
+
+/// Authenticated PQ KEM offer used to negotiate & rotate a 256-bit WireGuard `preshared_key`
+/// between two cluster peers without trusting the underlying classical transport alone.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PqPskOffer {
+    pub initiator_node_id: String,
+    pub responder_node_id: String,
+    pub psk_epoch: u64,
+    pub kem_alg: KemAlgorithm,
+    pub kem_ciphertext_b64: String,
+    pub timestamp_ms: u64,
+    pub sig_alg: SignatureAlgorithm,
+    pub signature_b64: String,
+}
+
+fn canonical_psk_offer_bytes(
+    initiator_node_id: &str,
+    responder_node_id: &str,
+    psk_epoch: u64,
+    kem_alg: KemAlgorithm,
+    kem_ciphertext_b64: &str,
+    timestamp_ms: u64,
+) -> Vec<u8> {
+    format!(
+        "NEXUS-WG-PQ-PSK-v1|{}|{}|{}|{}|{}|{}",
+        initiator_node_id,
+        responder_node_id,
+        psk_epoch,
+        kem_alg.as_str(),
+        kem_ciphertext_b64,
+        timestamp_ms
+    )
+    .into_bytes()
+}
+
+/// Deterministically derive the 256-bit WireGuard `preshared_key` from a PQ KEM shared secret.
+/// Sorts `(node_a, node_b)` lexicographically so initiator and responder derive identical bytes.
+pub fn derive_wg_psk_256(
+    shared_secret: &[u8; 32],
+    node_a: &str,
+    node_b: &str,
+    psk_epoch: u64,
+    kem_alg: KemAlgorithm,
+) -> Result<[u8; 32]> {
+    let (first, second) = if node_a <= node_b {
+        (node_a, node_b)
+    } else {
+        (node_b, node_a)
+    };
+    let info = format!(
+        "NEXUS-WG-PSK-256-v1|{}|{}|{}|{}",
+        first,
+        second,
+        psk_epoch,
+        kem_alg.as_str()
+    );
+    hkdf_sha256_derive_32(b"nexus-wg-pq-psk", shared_secret, info.as_bytes())
+}
+
+/// Non-secret confirmation digest proving both peers derived the exact same 256-bit WireGuard PSK.
+pub fn wg_psk_confirmation_digest(psk: &[u8; 32], psk_epoch: u64) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"NEXUS-WG-PSK-ACK-v1|");
+    hasher.update(&psk_epoch.to_be_bytes());
+    hasher.update(psk);
+    format!("blake3:{}", hasher.finalize().to_hex())
+}
+
+/// Initiator side of an authenticated PQ WireGuard PSK rotation (`X-Wing` / `ML-KEM-1024`).
+#[allow(clippy::too_many_arguments)]
+pub fn initiate_authenticated_wg_psk_rotation(
+    initiator_node_id: &str,
+    initiator_sig_alg: SignatureAlgorithm,
+    initiator_sk_b64: &str,
+    responder_node_id: &str,
+    responder_kem_alg: KemAlgorithm,
+    responder_kem_pubkey: &[u8],
+    psk_epoch: u64,
+    timestamp_ms: u64,
+) -> Result<(PqPskOffer, [u8; 32])> {
+    let (kem_ct, ss) = kem_encapsulate(responder_kem_alg, responder_kem_pubkey)?;
+    let kem_ct_b64 = general_purpose::STANDARD.encode(&kem_ct);
+    let canonical = canonical_psk_offer_bytes(
+        initiator_node_id,
+        responder_node_id,
+        psk_epoch,
+        responder_kem_alg,
+        &kem_ct_b64,
+        timestamp_ms,
+    );
+    let signature_b64 = sign_message(initiator_sig_alg, initiator_sk_b64, &canonical)?;
+    let psk = derive_wg_psk_256(
+        &ss,
+        initiator_node_id,
+        responder_node_id,
+        psk_epoch,
+        responder_kem_alg,
+    )?;
+    Ok((
+        PqPskOffer {
+            initiator_node_id: initiator_node_id.to_string(),
+            responder_node_id: responder_node_id.to_string(),
+            psk_epoch,
+            kem_alg: responder_kem_alg,
+            kem_ciphertext_b64: kem_ct_b64,
+            timestamp_ms,
+            sig_alg: initiator_sig_alg,
+            signature_b64,
+        },
+        psk,
+    ))
+}
+
+/// Responder side of an authenticated PQ WireGuard PSK rotation.
+/// Verifies the initiator's cryptographic signature BEFORE decapsulating and installing the PSK.
+pub fn accept_authenticated_wg_psk_rotation(
+    offer: &PqPskOffer,
+    expected_responder_node_id: &str,
+    initiator_pubkey_b64: &str,
+    responder_kem_alg: KemAlgorithm,
+    responder_kem_sk: &[u8],
+) -> Result<[u8; 32]> {
+    if offer.responder_node_id != expected_responder_node_id {
+        return Err(anyhow!(
+            "PQ PSK offer responder mismatch: expected '{}', got '{}'",
+            expected_responder_node_id,
+            offer.responder_node_id
+        ));
+    }
+    if offer.kem_alg != responder_kem_alg {
+        return Err(anyhow!(
+            "PQ PSK offer KEM algorithm mismatch: expected {}, got {}",
+            responder_kem_alg.as_str(),
+            offer.kem_alg.as_str()
+        ));
+    }
+    let canonical = canonical_psk_offer_bytes(
+        &offer.initiator_node_id,
+        &offer.responder_node_id,
+        offer.psk_epoch,
+        offer.kem_alg,
+        &offer.kem_ciphertext_b64,
+        offer.timestamp_ms,
+    );
+    verify_message(
+        offer.sig_alg,
+        initiator_pubkey_b64,
+        &canonical,
+        &offer.signature_b64,
+    )
+    .map_err(|e| {
+        anyhow!(
+            "PQ PSK offer failed {} signature verification for initiator '{}': {}",
+            offer.sig_alg.as_str(),
+            offer.initiator_node_id,
+            e
+        )
+    })?;
+    let kem_ct = general_purpose::STANDARD
+        .decode(&offer.kem_ciphertext_b64)
+        .map_err(|e| anyhow!("Invalid PQ PSK kem_ciphertext_b64: {}", e))?;
+    let ss = kem_decapsulate(offer.kem_alg, responder_kem_sk, &kem_ct)?;
+    derive_wg_psk_256(
+        &ss,
+        &offer.initiator_node_id,
+        &offer.responder_node_id,
+        offer.psk_epoch,
+        offer.kem_alg,
+    )
 }
 
 /// Deterministically derive an RFC 6598 CGNAT IPv4 (`100.64.0.1` – `100.127.255.254`) from a WireGuard public key.
@@ -252,13 +465,22 @@ impl WireGuardInterface {
     
     /// Format a WireGuard UAPI `set=1` peer configuration block for live interface sync.
     /// Automatically assigns each peer's deterministic CGNAT `<mesh_ipv4>/32` and ULA `<mesh_ipv6>/128`
-    /// when `_allowed_ips` is empty or wildcard, preventing route collisions across the mesh.
+    /// when `_allowed_ips` is empty or wildcard, and injects the negotiated 256-bit PQ `preshared_key`
+    /// whenever active!
     pub fn format_uapi_set_peers(peers: &[PeerConfig]) -> String {
         let mut out = String::from("set=1\n");
         for peer in peers {
             if let Ok(raw) = general_purpose::STANDARD.decode(&peer.public_key) {
                 let hex_pk: String = raw.iter().map(|b| format!("{:02x}", b)).collect();
                 out.push_str(&format!("public_key={}\n", hex_pk));
+                if let Some(ref psk_hex) = peer.preshared_key_hex {
+                    if psk_hex.len() == 64
+                        && psk_hex.bytes().all(|b| b.is_ascii_hexdigit())
+                        && psk_hex.bytes().any(|b| b != b'0')
+                    {
+                        out.push_str(&format!("preshared_key={}\n", psk_hex.to_ascii_lowercase()));
+                    }
+                }
                 if let Some(ref ep) = peer.endpoint {
                     out.push_str(&format!("endpoint={}\n", ep));
                 }

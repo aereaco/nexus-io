@@ -27,6 +27,7 @@ pub mod compute_econ;
 pub mod fabric;
 pub mod host_guard;
 pub mod idp_plane;
+pub mod mesh_overlay;
 pub mod nexus_db_plane;
 pub mod nexus_db_wire;
 pub mod vault_plane;
@@ -322,6 +323,12 @@ pub struct NodeDaemonConfig {
     pub mysqlwire_addr: Option<String>,
     /// Workstream 1: Require `nexus-db` user password auth on `pgwire`/`mysqlwire` listeners (default `false` for loopback dev; set `true` in production).
     pub wire_require_auth: bool,
+    /// Workstream 4: Enable WireGuard PQ overlay management (`--overlay-wg`).
+    pub overlay_wg: bool,
+    /// Workstream 4: Optional external/STUN-discovered `ip:port` endpoint advertised in OpenRaft (`--stun-endpoint`).
+    pub stun_endpoint: Option<String>,
+    /// Workstream 4: Optional KEM algorithm for WireGuard PQ PSK rotation (defaults to `XWing768`).
+    pub overlay_pq_kem: crate::security::KemAlgorithm,
     /// Production Iroh/QUIC mutual-identity OpenRaft transport config (`storage-p2p`).
     #[cfg(feature = "storage-p2p")]
     pub iroh_transport: Option<DaemonIrohTransportConfig>,
@@ -359,6 +366,9 @@ impl NodeDaemonConfig {
             pgwire_addr: None,
             mysqlwire_addr: None,
             wire_require_auth: false,
+            overlay_wg: false,
+            stun_endpoint: None,
+            overlay_pq_kem: crate::security::KemAlgorithm::XWing768,
             #[cfg(feature = "storage-p2p")]
             iroh_transport: None,
         }
@@ -631,6 +641,8 @@ pub struct DaemonState {
     pub health_probe_interval_ms: u64,
     pub node_dead_timeout_ms: u64,
     pub storage_replication_factor: usize,
+    /// Workstream 4: Node-local WireGuard PQ overlay state (X25519 + X-Wing/ML-KEM-1024 PSK rotation).
+    pub overlay: Arc<RwLock<mesh_overlay::LocalOverlayState>>,
 }
 
 impl DaemonState {
@@ -3396,6 +3408,31 @@ pub fn build_daemon_router(state: Arc<DaemonState>) -> Router {
         .push(Router::with_path("/api/v1/node/capabilities").get(api_node_capabilities))
         .push(Router::with_path("/api/v1/node/reconciliation").get(api_node_reconciliation))
         .push(Router::with_path("/api/v1/mesh/status").get(api_mesh_status))
+        // Workstream 4: Mesh PQ WireGuard Overlay & Internal DNS Service Discovery
+        .push(Router::with_path("/api/v1/mesh/overlay").get(mesh_overlay::api_mesh_overlay_status))
+        .push(
+            Router::with_path("/api/v1/mesh/overlay/endpoint")
+                .post(mesh_overlay::api_mesh_overlay_update_endpoint),
+        )
+        .push(
+            Router::with_path("/api/v1/mesh/overlay/rotate-psk")
+                .post(mesh_overlay::api_mesh_overlay_rotate_psk),
+        )
+        .push(Router::with_path("/api/v1/mesh/dns").get(mesh_overlay::api_mesh_dns_query))
+        .push(
+            Router::with_path("/api/v1/mesh/service/{fqdn}")
+                .get(mesh_overlay::api_mesh_dns_service_proxy)
+                .post(mesh_overlay::api_mesh_dns_service_proxy)
+                .put(mesh_overlay::api_mesh_dns_service_proxy)
+                .delete(mesh_overlay::api_mesh_dns_service_proxy),
+        )
+        .push(
+            Router::with_path("/api/v1/mesh/service/{fqdn}/{**rest}")
+                .get(mesh_overlay::api_mesh_dns_service_proxy)
+                .post(mesh_overlay::api_mesh_dns_service_proxy)
+                .put(mesh_overlay::api_mesh_dns_service_proxy)
+                .delete(mesh_overlay::api_mesh_dns_service_proxy),
+        )
         .push(Router::with_path("/api/v1/dispatch/intents").get(api_dispatch_intents))
         .push(Router::with_path("/api/v1/keys").get(api_list_keys))
         .push(Router::with_path("/api/v1/keys/enroll").post(api_enroll_key))
@@ -3484,6 +3521,17 @@ pub fn build_daemon_router(state: Arc<DaemonState>) -> Router {
         .push(Router::with_path("/api/v1/economy/ledger").get(compute_econ::api_economy_ledger))
         // Internal node-authenticated `/mesh/v1/...` fabric endpoints
         .push(Router::with_path("/mesh/v1/capabilities").get(mesh_node_capabilities))
+        .push(
+            Router::with_path("/mesh/v1/overlay/metadata").get(mesh_overlay::mesh_overlay_metadata),
+        )
+        .push(
+            Router::with_path("/mesh/v1/overlay/register")
+                .post(mesh_overlay::mesh_overlay_register),
+        )
+        .push(
+            Router::with_path("/mesh/v1/overlay/psk-offer")
+                .post(mesh_overlay::mesh_overlay_psk_offer),
+        )
         .push(Router::with_path("/mesh/v1/artifacts/replicate").post(mesh_replicate_artifact))
         .push(
             Router::with_path("/mesh/v1/blobs/{bucket}/{cid}")
@@ -3998,7 +4046,40 @@ pub async fn spawn_node_daemon(cfg: NodeDaemonConfig) -> Result<SpawnedDaemonHan
         health_probe_interval_ms: cfg.health_probe_interval_ms.max(200),
         node_dead_timeout_ms: cfg.node_dead_timeout_ms.max(800),
         storage_replication_factor: cfg.storage_replication_factor.max(1),
+        overlay: Arc::new(RwLock::new(mesh_overlay::LocalOverlayState::generate(
+            node_entry.node_id.clone(),
+            cfg.overlay_wg,
+            Some(node_entry.mesh_addr.clone()),
+            cfg.stun_endpoint.clone(),
+            cfg.overlay_pq_kem,
+        )?)),
     });
+
+    // Best-effort background publication of local WireGuard PQ overlay metadata into OpenRaft
+    // once a leader is elected (never blocks startup!).
+    {
+        let st_ov = state.clone();
+        tokio::spawn(async move {
+            for _ in 0..40 {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                if st_ov
+                    .openraft
+                    .raft
+                    .metrics()
+                    .borrow()
+                    .current_leader
+                    .is_some()
+                {
+                    if mesh_overlay::publish_local_overlay_metadata(&st_ov)
+                        .await
+                        .is_ok()
+                    {
+                        break;
+                    }
+                }
+            }
+        });
+    }
 
     let reconciler_task = spawn_dispatch_reconciler(state.clone());
     let health_task = fabric::spawn_health_and_healing_worker(state.clone());

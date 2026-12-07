@@ -290,11 +290,15 @@ mod tests {
                 public_key: "node-cpu-1".into(),
                 endpoint: Some("10.0.0.1:51820".into()),
                 _allowed_ips: vec![],
+                preshared_key_hex: None,
+                pq_posture: Default::default(),
             },
             PeerConfig {
                 public_key: "node-gpu-green".into(),
                 endpoint: Some("10.0.0.2:51820".into()),
                 _allowed_ips: vec![],
+                preshared_key_hex: None,
+                pq_posture: Default::default(),
             },
         ];
 

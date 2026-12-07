@@ -524,6 +524,10 @@ pub enum NexusRaftCommand {
     SetClusterCryptoPolicy {
         policy: ClusterCryptoPolicy,
     },
+    /// Workstream 4: Replicate a node's WireGuard PQ overlay & STUN/NAT peer endpoint metadata.
+    UpdateOverlayPeer {
+        peer: OverlayPeerMetadata,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -606,9 +610,33 @@ pub enum NexusRaftResponse {
         policy: ClusterCryptoPolicy,
         committed_index: u64,
     },
+    OverlayPeerUpdated {
+        node_id: String,
+        committed_index: u64,
+    },
     Rejected {
         reason: String,
     },
+}
+
+/// Workstream 4: Replicated WireGuard PQ overlay & STUN/NAT peer endpoint metadata committed
+/// into OpenRaft so every cluster peer can negotiate PQ WireGuard PSKs and resolve mesh DNS!
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverlayPeerMetadata {
+    pub node_id: String,
+    pub wg_pubkey: String,
+    pub mesh_ipv4: String,
+    pub mesh_ipv6: String,
+    pub pq_kem_alg: crate::security::KemAlgorithm,
+    pub pq_kem_pubkey_b64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_endpoint: Option<String>,
+    pub nat_type: String,
+    pub pq_posture: crate::storage::wireguard::WireGuardPqPosture,
+    pub overlay_enabled: bool,
+    pub updated_at_ms: u64,
 }
 
 /// Complete Nexus application state replicated by OpenRaft and stored atomically with `last_applied`.
@@ -659,6 +687,9 @@ pub struct NexusAppliedState {
     /// Slice 4: Global Cluster Index (GCI).
     #[serde(default)]
     pub gci: GlobalClusterIndex,
+    /// Workstream 4: Replicated WireGuard PQ overlay & STUN/NAT peer directory (`node_id -> metadata`).
+    #[serde(default)]
+    pub overlay_peers: BTreeMap<String, OverlayPeerMetadata>,
 }
 
 impl NexusAppliedState {
@@ -1350,6 +1381,14 @@ impl NexusAppliedState {
                 self.crypto_policy = policy.clone();
                 NexusRaftResponse::CryptoPolicyUpdated {
                     policy: policy.clone(),
+                    committed_index: log_index,
+                }
+            }
+            NexusRaftCommand::UpdateOverlayPeer { peer } => {
+                self.overlay_peers
+                    .insert(peer.node_id.clone(), peer.clone());
+                NexusRaftResponse::OverlayPeerUpdated {
+                    node_id: peer.node_id.clone(),
                     committed_index: log_index,
                 }
             }

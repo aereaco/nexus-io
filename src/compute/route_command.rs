@@ -68,6 +68,8 @@ impl Command for ComputeRouteCommand {
                                     public_key: record.pubkey.clone(),
                                     endpoint: record.endpoint,
                                     _allowed_ips: vec![],
+                                    preshared_key_hex: None,
+                                    pq_posture: Default::default(),
                                 });
                             }
 

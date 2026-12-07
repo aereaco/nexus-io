@@ -200,6 +200,8 @@ impl MeshReactor {
                 public_key: record.pubkey.clone(),
                 endpoint: record.endpoint.clone().or_else(|| Some(format!("{}:8443", wg_v4))),
                 _allowed_ips: vec![format!("{}/32", wg_v4), format!("{}/128", wg_v6)],
+                preshared_key_hex: None,
+                pq_posture: Default::default(),
             });
         }
 
@@ -219,6 +221,8 @@ impl MeshReactor {
                     public_key: record.pubkey,
                     endpoint: record.endpoint,
                     _allowed_ips: vec![format!("{}/32", wg_v4), format!("{}/128", wg_v6)],
+                    preshared_key_hex: None,
+                    pq_posture: Default::default(),
                 });
             }
         }
