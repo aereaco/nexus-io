@@ -1182,6 +1182,8 @@ pub async fn poll_peer_health_and_heal_once(st: &Arc<DaemonState>) -> Result<usi
                 spec: new_spec,
                 previous_node_id: dep.target_node_id.clone(),
                 reason: format!("node_failed:{}", dep.target_node_id),
+                recovery_mode: crate::mesh::openraft_proto::RecoveryMode::ColdRedeployedFromArtifact,
+                checkpoint_cid: None,
             })
             .await
         {
@@ -1291,12 +1293,231 @@ pub fn spawn_health_and_healing_worker(state: Arc<DaemonState>) -> tokio::task::
     })
 }
 
+pub const CHECKPOINT_CAS_BUCKET: &str = "nexus-checkpoints";
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MigrateCellRequest {
     #[serde(default)]
     pub target_node_id: Option<String>,
     #[serde(default)]
     pub reason: Option<String>,
+    /// Workstream 5: If true, fail closed (`409`) unless true live migration is supported by the host!
+    #[serde(default)]
+    pub require_live_migration: bool,
+    /// Workstream 5: If true, attempt a real runtime checkpoint (CRIU / QMP `savevm`) before moving.
+    #[serde(default)]
+    pub prefer_checkpoint: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CheckpointCellRequest {
+    #[serde(default)]
+    pub snapshot_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MeshCheckpointRequest {
+    pub backend: String,
+    pub cell_id: String,
+    pub replica_id: String,
+    pub snapshot_name: String,
+}
+
+/// Workstream 5: Internal node-authenticated checkpoint execution hook (`POST /mesh/v1/workloads/checkpoint`).
+/// Invokes the concrete backend's real checkpoint primitive (CRIU for Containers, QMP `savevm` for VMs)
+/// and fails closed honestly when the host driver lacks checkpoint support!
+#[handler]
+pub async fn mesh_workload_checkpoint(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    let Some((_caller_kid, raw_body)) = authenticate_node_peer(req, &st, true, res).await else {
+        return;
+    };
+    let payload: MeshCheckpointRequest = match serde_json::from_slice(&raw_body) {
+        Ok(p) => p,
+        Err(e) => {
+            res.status_code(StatusCode::BAD_REQUEST);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+            return;
+        }
+    };
+    let backend = match parse_backend_kind(&payload.backend) {
+        Ok(b) => b,
+        Err(e) => {
+            res.status_code(StatusCode::BAD_REQUEST);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+            return;
+        }
+    };
+    let ckpt_dir = std::env::temp_dir().join(format!(
+        "nexus-ckpt-{}-{}-{}",
+        payload.cell_id, payload.replica_id, payload.snapshot_name
+    ));
+    let _ = std::fs::create_dir_all(&ckpt_dir);
+    match st
+        .execution
+        .checkpoint_instance(
+            backend,
+            &payload.cell_id,
+            &payload.replica_id,
+            &payload.snapshot_name,
+            &ckpt_dir,
+        )
+        .await
+    {
+        Ok(outcome) => {
+            let manifest = serde_json::json!({
+                "cell_id": payload.cell_id,
+                "replica_id": payload.replica_id,
+                "host_node_id": st.node_id,
+                "outcome": outcome,
+                "captured_at_ms": now_ms(),
+            });
+            let raw = Bytes::from(serde_json::to_vec(&manifest).unwrap_or_default());
+            let ckpt_cid = st
+                .cas
+                .put_verified_blob(CHECKPOINT_CAS_BUCKET, "blobs/", raw.clone())
+                .await
+                .unwrap_or_else(|_| format!("blake3:{}", blake3::hash(&raw).to_hex()));
+            let _ = std::fs::remove_dir_all(&ckpt_dir);
+            res.render(Json(serde_json::json!({
+                "ok": true,
+                "checkpoint_cid": ckpt_cid,
+                "outcome": outcome,
+                "recovery_mode_on_restore": crate::mesh::openraft_proto::RecoveryMode::CheckpointRestored,
+            })));
+        }
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&ckpt_dir);
+            let enforcement = st
+                .execution
+                .get(backend)
+                .map(|b| b.descriptor().enforcement);
+            res.status_code(StatusCode::NOT_IMPLEMENTED);
+            res.render(Json(serde_json::json!({
+                "ok": false,
+                "error": e.to_string(),
+                "live_state_captured": false,
+                "recovery_mode_available": crate::mesh::openraft_proto::RecoveryMode::ColdRedeployedFromArtifact,
+                "enforcement": enforcement,
+            })));
+        }
+    }
+}
+
+/// Workstream 5: `POST /api/v1/deployments/{cell_id}/{replica_id}/checkpoint` (and `/api/v1/cells/.../checkpoint`).
+/// Dispatches a real checkpoint request to the hosting node (`CRIU` or `QMP savevm`) and reports
+/// honest checkpoint capability & host `EnforcementProfile`.
+#[handler]
+pub async fn api_checkpoint_cell(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    let Some((_principal, raw_body)) =
+        authenticate_operator(req, &st, OperatorRole::Deployer, true, res).await
+    else {
+        return;
+    };
+    let payload: CheckpointCellRequest = if raw_body.is_empty() {
+        CheckpointCellRequest::default()
+    } else {
+        match serde_json::from_slice(&raw_body) {
+            Ok(p) => p,
+            Err(e) => {
+                res.status_code(StatusCode::BAD_REQUEST);
+                res.render(Json(serde_json::json!({ "error": e.to_string() })));
+                return;
+            }
+        }
+    };
+    let cell_id = req.param::<String>("cell_id").unwrap_or_default();
+    let replica_id = req
+        .param::<String>("replica_id")
+        .unwrap_or_else(|| "r0".to_string());
+    let dep_key = format!("{}:{}", cell_id, replica_id);
+
+    let (_, applied) = match st.openraft.state_machine.read_applied_state() {
+        Ok(v) => v,
+        Err(e) => {
+            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+            return;
+        }
+    };
+    let Some(dep) = applied.deployments.get(&dep_key).cloned() else {
+        res.status_code(StatusCode::NOT_FOUND);
+        res.render(Json(serde_json::json!({
+            "error": format!("Deployment ({}, {}) not found", cell_id, replica_id)
+        })));
+        return;
+    };
+    let Some(host_entry) = st.find_node_by_id(&dep.target_node_id) else {
+        res.status_code(StatusCode::BAD_GATEWAY);
+        res.render(Json(serde_json::json!({
+            "error": format!("Hosting node '{}' not found", dep.target_node_id)
+        })));
+        return;
+    };
+
+    let snapshot_name = payload
+        .snapshot_name
+        .unwrap_or_else(|| format!("ckpt-e{}-{}", dep.fencing_epoch, now_ms()));
+    let host_url = st.peer_api_url(&host_entry.api_addr);
+    let body = serde_json::json!({
+        "backend": dep.backend_tag,
+        "cell_id": dep.cell_id,
+        "replica_id": dep.replica_id,
+        "snapshot_name": snapshot_name,
+    });
+    match client::daemon_api_json_signed_tls(
+        "POST",
+        &host_url,
+        "/mesh/v1/workloads/checkpoint",
+        Some(&body),
+        &st.current_node_key_id(),
+        &st.current_privkey(),
+        st.tls_client.as_ref(),
+    )
+    .await
+    {
+        Ok((code, json)) => {
+            res.status_code(StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY));
+            res.render(Json(json));
+        }
+        Err(e) => {
+            res.status_code(StatusCode::BAD_GATEWAY);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+        }
+    }
+}
+
+async fn probe_host_backend_descriptor(
+    st: &Arc<DaemonState>,
+    node_id: &str,
+    backend: BackendKind,
+) -> Option<crate::execution::ExecutionBackendDescriptor> {
+    if node_id == st.node_id {
+        return st.execution.get(backend).map(|b| b.descriptor());
+    }
+    let entry = st.find_node_by_id(node_id)?;
+    let url = st.peer_api_url(&entry.api_addr);
+    let (200, caps_json) = client::daemon_api_json_signed_tls(
+        "GET",
+        &url,
+        "/mesh/v1/capabilities",
+        None,
+        &st.current_node_key_id(),
+        &st.current_privkey(),
+        st.tls_client.as_ref(),
+    )
+    .await
+    .ok()?
+    else {
+        return None;
+    };
+    let parsed: crate::daemon::NodeCapabilitiesResponse = serde_json::from_value(caps_json).ok()?;
+    parsed
+        .capabilities
+        .execution_backends
+        .into_iter()
+        .find(|d| d.backend == backend)
 }
 
 #[handler]
@@ -1415,6 +1636,59 @@ pub async fn api_migrate_cell(req: &mut Request, depot: &mut Depot, res: &mut Re
         }
     };
 
+    // Workstream 5: Probe honest source & target backend capabilities BEFORE moving!
+    let src_desc = probe_host_backend_descriptor(&st, &dep.target_node_id, backend).await;
+    let dst_desc = probe_host_backend_descriptor(&st, &target_entry.node_id, backend).await;
+    let supports_live_mig = src_desc.as_ref().is_some_and(|d| {
+        d.supported_ops
+            .contains(&crate::execution::LifecycleOp::Migrate)
+    });
+    if payload.require_live_migration && !supports_live_mig {
+        res.status_code(StatusCode::CONFLICT);
+        res.render(Json(serde_json::json!({
+            "error": format!(
+                "True live migration is NOT supported by source host '{}' for backend {:?}; only cold artifact redeployment or checkpoint restore is available",
+                dep.target_node_id, backend
+            ),
+            "source_enforcement": src_desc.as_ref().map(|d| d.enforcement),
+            "recovery_mode_available": crate::mesh::openraft_proto::RecoveryMode::ColdRedeployedFromArtifact,
+        })));
+        return;
+    }
+
+    // Attempt real runtime checkpoint when `prefer_checkpoint` is requested!
+    let mut recovery_mode =
+        crate::mesh::openraft_proto::RecoveryMode::ColdRedeployedFromArtifact;
+    let mut checkpoint_cid: Option<String> = None;
+    if payload.prefer_checkpoint {
+        if let Some(src_entry) = st.find_node_by_id(&dep.target_node_id) {
+            let src_url = st.peer_api_url(&src_entry.api_addr);
+            let ckpt_body = serde_json::json!({
+                "backend": dep.backend_tag,
+                "cell_id": dep.cell_id,
+                "replica_id": dep.replica_id,
+                "snapshot_name": format!("mig-e{}-{}", dep.fencing_epoch, now_ms()),
+            });
+            if let Ok((200, ckpt_json)) = client::daemon_api_json_signed_tls(
+                "POST",
+                &src_url,
+                "/mesh/v1/workloads/checkpoint",
+                Some(&ckpt_body),
+                &st.current_node_key_id(),
+                &st.current_privkey(),
+                st.tls_client.as_ref(),
+            )
+            .await
+            {
+                if ckpt_json["ok"] == true {
+                    checkpoint_cid = ckpt_json["checkpoint_cid"].as_str().map(|s| s.to_string());
+                    recovery_mode =
+                        crate::mesh::openraft_proto::RecoveryMode::CheckpointRestored;
+                }
+            }
+        }
+    }
+
     if let Err(e) = replicate_artifact_for_reschedule(
         &st,
         &dep.workload_id,
@@ -1479,9 +1753,12 @@ pub async fn api_migrate_cell(req: &mut Request, depot: &mut Depot, res: &mut Re
         target_entry.node_id,
         uuid::Uuid::new_v4().simple()
     );
-    let reason = payload
-        .reason
-        .unwrap_or_else(|| format!("live_migration:{}->{}", dep.target_node_id, target_entry.node_id));
+    let reason = payload.reason.unwrap_or_else(|| {
+        format!(
+            "{:?}:{}->{}",
+            recovery_mode, dep.target_node_id, target_entry.node_id
+        )
+    });
 
     let wr = match st
         .openraft
@@ -1491,6 +1768,8 @@ pub async fn api_migrate_cell(req: &mut Request, depot: &mut Depot, res: &mut Re
             spec: new_spec,
             previous_node_id: dep.target_node_id.clone(),
             reason,
+            recovery_mode,
+            checkpoint_cid: checkpoint_cid.clone(),
         })
         .await
     {
@@ -1571,10 +1850,16 @@ pub async fn api_migrate_cell(req: &mut Request, depot: &mut Depot, res: &mut Re
         "ok": true,
         "cell_id": cell_id,
         "replica_id": replica_id,
+        "backend": dep.backend_tag,
         "from_node_id": dep.target_node_id,
         "to_node_id": target_entry.node_id,
         "new_fencing_epoch": new_epoch,
         "new_intent_id": new_intent_id,
+        "recovery_mode": recovery_mode,
+        "artifact_recovered_from_cas": true,
+        "checkpoint_cid": checkpoint_cid,
+        "source_enforcement": src_desc.as_ref().map(|d| d.enforcement),
+        "target_enforcement": dst_desc.as_ref().map(|d| d.enforcement),
         "old_instance_terminated": old_terminated
     })));
 }

@@ -293,6 +293,9 @@ pub struct NodeDaemonConfig {
     /// Explicit development opt-in allowing plaintext HTTP on `/api/v1/*` and `/mesh/v1/*`.
     /// MUST default to `false` (fail closed — TLS 1.3 required unless explicitly opted in)!
     pub dev_allow_insecure_http: bool,
+    /// Workstream 5: Explicit opt-in allowing honest `Advisory` local bundle/QMP fallback drivers
+    /// when `crun`/`runc`/`docker`/`qemu-system-*` are absent on the host (defaults to `false`).
+    pub dev_allow_local_exec_fallback: bool,
     pub allowed_registries: Vec<String>,
     /// Maximum staleness allowed for real OpenRaft quorum freshness before failing closed (`503`).
     pub freshness_max_stale_ms: u64,
@@ -351,6 +354,7 @@ impl NodeDaemonConfig {
             vm_slots: 0,
             dev_allow_unsigned_artifacts: false,
             dev_allow_insecure_http: false,
+            dev_allow_local_exec_fallback: false,
             allowed_registries: vec!["ghcr.io".to_string()],
             freshness_max_stale_ms: DEFAULT_SENSITIVE_OP_MAX_STALE_MS,
             tls_cert_pem: None,
@@ -3450,10 +3454,22 @@ pub fn build_daemon_router(state: Arc<DaemonState>) -> Router {
                 .get(api_inspect_cell)
                 .delete(api_terminate_cell),
         )
-        // Slice 2: Live migration, healing audit, dynamic cluster membership
+        // Slice 2 & Workstream 5: Checkpoint, honest migration, healing audit, dynamic cluster membership
         .push(
             Router::with_path("/api/v1/cells/{cell_id}/{replica_id}/migrate")
                 .post(fabric::api_migrate_cell),
+        )
+        .push(
+            Router::with_path("/api/v1/cells/{cell_id}/{replica_id}/checkpoint")
+                .post(fabric::api_checkpoint_cell),
+        )
+        .push(
+            Router::with_path("/api/v1/deployments/{cell_id}/{replica_id}/migrate")
+                .post(fabric::api_migrate_cell),
+        )
+        .push(
+            Router::with_path("/api/v1/deployments/{cell_id}/{replica_id}/checkpoint")
+                .post(fabric::api_checkpoint_cell),
         )
         .push(Router::with_path("/api/v1/healing/events").get(fabric::api_healing_events))
         .push(Router::with_path("/api/v1/cluster/join").post(fabric::api_cluster_join))
@@ -3573,6 +3589,10 @@ pub fn build_daemon_router(state: Arc<DaemonState>) -> Router {
                 .get(mesh_workload_inspect),
         )
         .push(Router::with_path("/mesh/v1/workloads/terminate").post(mesh_workload_terminate))
+        .push(
+            Router::with_path("/mesh/v1/workloads/checkpoint")
+                .post(fabric::mesh_workload_checkpoint),
+        )
 }
 
 /// Build the initial list of `KeyRegistryEntry` records from `cluster.json` for OpenRaft bootstrap.
@@ -3892,10 +3912,20 @@ pub async fn spawn_node_daemon(cfg: NodeDaemonConfig) -> Result<SpawnedDaemonHan
     if cfg.enable_container {
         #[cfg(feature = "exec-container")]
         {
-            let ctr = crate::execution::container::ContainerExecutionBackend::probe_host(
+            let ctr = match crate::execution::container::ContainerExecutionBackend::probe_host(
                 cfg.data_dir.join("containers"),
                 Some(artifacts.clone()),
-            )?;
+            ) {
+                Ok(b) => b,
+                Err(_) if cfg.dev_allow_local_exec_fallback => {
+                    crate::execution::container::ContainerExecutionBackend::with_capabilities(
+                        crate::execution::container::ContainerHostCapabilities::local_bundle_process(),
+                        cfg.data_dir.join("containers"),
+                        Some(artifacts.clone()),
+                    )?
+                }
+                Err(e) => return Err(e),
+            };
             exec_mgr.register_backend(Arc::new(ctr));
             slot_caps.insert(BackendKind::Container, cfg.container_slots.max(1));
         }
@@ -3908,10 +3938,20 @@ pub async fn spawn_node_daemon(cfg: NodeDaemonConfig) -> Result<SpawnedDaemonHan
     if cfg.enable_vm {
         #[cfg(feature = "exec-vm")]
         {
-            let vm = crate::execution::vm::QemuVmExecutionBackend::probe_host(
+            let vm = match crate::execution::vm::QemuVmExecutionBackend::probe_host(
                 cfg.data_dir.join("vms"),
                 Some(artifacts.clone()),
-            )?;
+            ) {
+                Ok(b) => b,
+                Err(_) if cfg.dev_allow_local_exec_fallback => {
+                    crate::execution::vm::QemuVmExecutionBackend::with_capabilities(
+                        crate::execution::vm::VmHostCapabilities::local_qmp_supervised(),
+                        cfg.data_dir.join("vms"),
+                        Some(artifacts.clone()),
+                    )?
+                }
+                Err(e) => return Err(e),
+            };
             exec_mgr.register_backend(Arc::new(vm));
             slot_caps.insert(BackendKind::Vm, cfg.vm_slots.max(1));
         }

@@ -542,6 +542,36 @@ pub trait ExecutionBackend: Send + Sync {
         lease_digest: &str,
         fencing_epoch: u64,
     ) -> Result<()>;
+
+    /// Workstream 5: Optional runtime checkpoint hook (e.g. CRIU for containers, QMP `savevm` for VMs).
+    /// Fails closed honestly when the concrete backend/host lacks checkpoint support — never fabricates!
+    fn checkpoint_instance<'a>(
+        &'a self,
+        _cell_id: &'a str,
+        _replica_id: &'a str,
+        _checkpoint_name: &'a str,
+        _checkpoint_dir: &'a std::path::Path,
+    ) -> Pin<Box<dyn Future<Output = Result<CheckpointOutcome>> + Send + 'a>> {
+        let desc = self.descriptor();
+        Box::pin(async move {
+            anyhow::bail!(
+                "Checkpoint not supported by backend {:?} ({})",
+                desc.backend,
+                desc.runtime_name
+            )
+        })
+    }
+}
+
+/// Honest outcome of a runtime checkpoint attempt (`CRIU` or `QMP savevm`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointOutcome {
+    pub backend: BackendKind,
+    pub runtime_name: String,
+    pub checkpoint_kind: String,
+    pub snapshot_name: String,
+    pub live_state_captured: bool,
+    pub enforcement: EnforcementProfile,
 }
 
 /// Host-local registry of available `ExecutionBackend` implementations.
@@ -619,6 +649,25 @@ impl ExecutionManager {
             )
         })?;
         backend.inspect(cell_id, replica_id).await
+    }
+
+    pub async fn checkpoint_instance(
+        &self,
+        backend_kind: BackendKind,
+        cell_id: &str,
+        replica_id: &str,
+        checkpoint_name: &str,
+        checkpoint_dir: &std::path::Path,
+    ) -> Result<CheckpointOutcome> {
+        let backend = self.get(backend_kind).ok_or_else(|| {
+            anyhow!(
+                "Execution backend {:?} is not available on this node",
+                backend_kind
+            )
+        })?;
+        backend
+            .checkpoint_instance(cell_id, replica_id, checkpoint_name, checkpoint_dir)
+            .await
     }
 
     pub async fn terminate(

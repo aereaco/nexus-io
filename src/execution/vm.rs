@@ -851,6 +851,27 @@ impl ExecutionBackend for QemuVmExecutionBackend {
             resource_key
         )
     }
+
+    fn checkpoint_instance<'a>(
+        &'a self,
+        cell_id: &'a str,
+        replica_id: &'a str,
+        checkpoint_name: &'a str,
+        _checkpoint_dir: &'a Path,
+    ) -> Pin<Box<dyn Future<Output = Result<crate::execution::CheckpointOutcome>> + Send + 'a>> {
+        Box::pin(async move {
+            self.snapshot_vm(cell_id, replica_id, checkpoint_name)
+                .await?;
+            Ok(crate::execution::CheckpointOutcome {
+                backend: BackendKind::Vm,
+                runtime_name: self.capabilities.qemu_binary.clone(),
+                checkpoint_kind: "qmp_savevm".to_string(),
+                snapshot_name: checkpoint_name.to_string(),
+                live_state_captured: true,
+                enforcement: self.capabilities.enforcement,
+            })
+        })
+    }
 }
 
 fn sanitize_vm_id(raw: &str) -> String {

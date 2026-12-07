@@ -980,6 +980,27 @@ impl ExecutionBackend for ContainerExecutionBackend {
             resource_key
         )
     }
+
+    fn checkpoint_instance<'a>(
+        &'a self,
+        cell_id: &'a str,
+        replica_id: &'a str,
+        checkpoint_name: &'a str,
+        checkpoint_dir: &'a Path,
+    ) -> Pin<Box<dyn Future<Output = Result<crate::execution::CheckpointOutcome>> + Send + 'a>> {
+        Box::pin(async move {
+            self.checkpoint_container(cell_id, replica_id, checkpoint_dir)
+                .await?;
+            Ok(crate::execution::CheckpointOutcome {
+                backend: BackendKind::Container,
+                runtime_name: self.capabilities.runtime_name.clone(),
+                checkpoint_kind: "criu".to_string(),
+                snapshot_name: checkpoint_name.to_string(),
+                live_state_captured: true,
+                enforcement: self.capabilities.enforcement,
+            })
+        })
+    }
 }
 
 fn spawn_supervised_sleep_process() -> Result<tokio::process::Child> {

@@ -219,7 +219,22 @@ pub struct ReplicatedObjectMeta {
     pub committed_index: u64,
 }
 
-/// Replicated audit record for every autonomous healing or live migration reschedule event.
+/// Workstream 5: Honest execution recovery classification.
+/// Strictly separates **artifact recovery** (cold redeploy from CAS) from real runtime state
+/// transfer (`CheckpointRestored` via CRIU/QMP or `LiveMigrated` via KVM/QMP live migration).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryMode {
+    /// True hypervisor/runtime live state migration without cold restart.
+    LiveMigrated,
+    /// Restored from a captured CRIU container checkpoint or QEMU QMP `savevm` snapshot.
+    CheckpointRestored,
+    /// Replicated signed OCI/VM/WASM artifact from CAS and cold-started a fresh instance.
+    #[default]
+    ColdRedeployedFromArtifact,
+}
+
+/// Replicated audit record for every autonomous healing or migration reschedule event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HealingEventRecord {
     pub cell_id: String,
@@ -229,6 +244,10 @@ pub struct HealingEventRecord {
     pub to_node_id: String,
     pub new_fencing_epoch: u64,
     pub reason: String,
+    #[serde(default)]
+    pub recovery_mode: RecoveryMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_cid: Option<String>,
     pub timestamp_ms: u64,
     pub committed_index: u64,
 }
@@ -501,6 +520,10 @@ pub enum NexusRaftCommand {
         spec: DurableIntentSpec,
         previous_node_id: String,
         reason: String,
+        #[serde(default)]
+        recovery_mode: RecoveryMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checkpoint_cid: Option<String>,
     },
     /// Slice 4: Deterministic Economic Kernel usage metering (`VPR` + `RLP` + `GCI` + micro-ZA ledger).
     RecordEconomicUsage {
@@ -1159,6 +1182,8 @@ impl NexusAppliedState {
                 spec,
                 previous_node_id,
                 reason,
+                recovery_mode,
+                checkpoint_cid,
             } => {
                 if let Some(prev) = self.idempotency_results.get(request_id) {
                     if let NexusRaftResponse::WorkloadRescheduled {
@@ -1254,6 +1279,8 @@ impl NexusAppliedState {
                     to_node_id: spec.target_node_id.clone(),
                     new_fencing_epoch: next_epoch,
                     reason: reason.clone(),
+                    recovery_mode: *recovery_mode,
+                    checkpoint_cid: checkpoint_cid.clone(),
                     timestamp_ms: spec.created_at_ms,
                     committed_index: log_index,
                 });
