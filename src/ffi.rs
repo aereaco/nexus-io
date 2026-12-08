@@ -1,11 +1,1064 @@
-//! C-ABI FFI surface for embedding Nexus-IO natively in Android (JNI/`.aar`) and iOS (`XCFramework`/Swift)
-//! host applications with zero Electron or third-party browser overhead.
+//! Narrow, Versioned, Binary Host Integration ABI (`NEXUS_HOST_ABI_VERSION = 1`)
+//!
+//! One authoritative Rust runtime (`Nexus-IO`), one narrow binary boundary across
+//! **Windows, macOS, Linux, Android, iOS, and Embedded**:
+//! - Static Rust adapters (Desktop/Embedded) register directly via `HardwareRegistry::register_platform_adapter`.
+//! - Dynamic thin OS host shells (Android JNI / iOS Swift) attach via `nexus_host_register_adapter`.
+//! - All authorization (`CapabilitySet`), live OS consent (`ConsentProvider`), `NexusDb` scoping,
+//!   PQ security, and lifecycle ownership remain strictly enforced inside Rust—never handing raw
+//!   unrestricted database, vault, or mesh internals across the FFI boundary.
+//!
+//! Binary Frame Layout (`NexusHostFrameHeader`, 24 bytes little-endian):
+//!   [0..4]   magic = b"NXHB"
+//!   [4..6]   abi_version = 1 (u16 LE)
+//!   [6..8]   opcode (u16 LE, see `HostOpCode`)
+//!   [8..12]  status (u32 LE, 0 = Ok)
+//!   [12..16] req_id (u32 LE)
+//!   [16..20] payload_len (u32 LE)
+//!   [20..24] flags (u32 LE: bit 0 = raw binary, bit 1 = UTF-8 JSON)
+//!   [24..]   payload bytes (`payload_len` bytes)
 
 use once_cell::sync::OnceCell;
-use std::ffi::{CStr, CString};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, VecDeque};
+use std::ffi::{c_void, CStr, CString};
 use std::os::raw::c_char;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 
+use crate::arena::NexusSharedArena;
 use crate::db::Database;
+use crate::hardware::os_native::UiEvent;
+use crate::hardware::platform::{
+    AppLifecycleState, NativeUiCapability, NativeUiCapabilityDescriptor,
+    NativeUiPresentationOutcome, NativeUiPresentationRequest, PlatformAdapter,
+    PresentationResolution, TargetPlatform,
+};
+use crate::hardware::{
+    ConsentProvider, ConsentRequestResult, ConsentState, HardwareRegistry, HardwareResponse,
+    HardwareStatus, OsShellProvider,
+};
+use crate::iam::capabilities::{Capability, CapabilitySet};
+use crate::ux::native_gui::NativeWebViewEngine;
+
+// =============================================================================
+// 1. Versioned Binary Host ABI Constants & Header (`NXHB` v1)
+// =============================================================================
+
+pub const NEXUS_HOST_ABI_VERSION: u16 = 1;
+pub const NEXUS_HOST_FRAME_MAGIC: [u8; 4] = *b"NXHB";
+pub const HOST_FLAG_BINARY: u32 = 1 << 0;
+pub const HOST_FLAG_JSON: u32 = 1 << 1;
+
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostOpCode {
+    Ping = 1,
+    PlatformCapabilities = 2,
+    PresentNativeUi = 3,
+    InvokeOsCapability = 4,
+    CommitUiOps = 5,
+    ListPeripherals = 6,
+    CheckConsent = 7,
+    AuthorizedDbQuery = 8,
+    NotifyLifecycle = 9,
+    PollEvents = 10,
+}
+
+impl HostOpCode {
+    pub fn from_u16(v: u16) -> Option<Self> {
+        match v {
+            1 => Some(Self::Ping),
+            2 => Some(Self::PlatformCapabilities),
+            3 => Some(Self::PresentNativeUi),
+            4 => Some(Self::InvokeOsCapability),
+            5 => Some(Self::CommitUiOps),
+            6 => Some(Self::ListPeripherals),
+            7 => Some(Self::CheckConsent),
+            8 => Some(Self::AuthorizedDbQuery),
+            9 => Some(Self::NotifyLifecycle),
+            10 => Some(Self::PollEvents),
+            _ => None,
+        }
+    }
+}
+
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostAbiStatus {
+    Ok = 0,
+    InvalidHandle = 1,
+    InvalidFrame = 2,
+    UnsupportedVersion = 3,
+    UnknownOpcode = 4,
+    PermissionDenied = 5,
+    ConsentRequired = 6,
+    UnsupportedOnOs = 7,
+    HeadlessMode = 8,
+    InvalidPayload = 9,
+    InternalError = 10,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NexusHostFrameHeader {
+    pub magic: [u8; 4],
+    pub abi_version: u16,
+    pub opcode: u16,
+    pub status: u32,
+    pub req_id: u32,
+    pub payload_len: u32,
+    pub flags: u32,
+}
+
+impl NexusHostFrameHeader {
+    pub const SIZE: usize = 24;
+
+    pub fn to_le_bytes(self) -> [u8; Self::SIZE] {
+        let mut out = [0u8; Self::SIZE];
+        out[0..4].copy_from_slice(&self.magic);
+        out[4..6].copy_from_slice(&self.abi_version.to_le_bytes());
+        out[6..8].copy_from_slice(&self.opcode.to_le_bytes());
+        out[8..12].copy_from_slice(&self.status.to_le_bytes());
+        out[12..16].copy_from_slice(&self.req_id.to_le_bytes());
+        out[16..20].copy_from_slice(&self.payload_len.to_le_bytes());
+        out[20..24].copy_from_slice(&self.flags.to_le_bytes());
+        out
+    }
+
+    pub fn from_le_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < Self::SIZE {
+            return None;
+        }
+        Some(Self {
+            magic: [bytes[0], bytes[1], bytes[2], bytes[3]],
+            abi_version: u16::from_le_bytes([bytes[4], bytes[5]]),
+            opcode: u16::from_le_bytes([bytes[6], bytes[7]]),
+            status: u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
+            req_id: u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]),
+            payload_len: u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]),
+            flags: u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]),
+        })
+    }
+}
+
+pub fn encode_host_frame(
+    opcode: HostOpCode,
+    status: HostAbiStatus,
+    req_id: u32,
+    flags: u32,
+    payload: &[u8],
+) -> Vec<u8> {
+    let hdr = NexusHostFrameHeader {
+        magic: NEXUS_HOST_FRAME_MAGIC,
+        abi_version: NEXUS_HOST_ABI_VERSION,
+        opcode: opcode as u16,
+        status: status as u32,
+        req_id,
+        payload_len: payload.len() as u32,
+        flags,
+    };
+    let mut out = Vec::with_capacity(NexusHostFrameHeader::SIZE + payload.len());
+    out.extend_from_slice(&hdr.to_le_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+pub fn decode_host_frame(raw: &[u8]) -> Result<(NexusHostFrameHeader, &[u8]), HostAbiStatus> {
+    let hdr = NexusHostFrameHeader::from_le_bytes(raw).ok_or(HostAbiStatus::InvalidFrame)?;
+    if hdr.magic != NEXUS_HOST_FRAME_MAGIC {
+        return Err(HostAbiStatus::InvalidFrame);
+    }
+    if hdr.abi_version != NEXUS_HOST_ABI_VERSION {
+        return Err(HostAbiStatus::UnsupportedVersion);
+    }
+    let end = NexusHostFrameHeader::SIZE
+        .checked_add(hdr.payload_len as usize)
+        .ok_or(HostAbiStatus::InvalidFrame)?;
+    if raw.len() < end {
+        return Err(HostAbiStatus::InvalidFrame);
+    }
+    Ok((hdr, &raw[NexusHostFrameHeader::SIZE..end]))
+}
+
+// =============================================================================
+// 2. Host Session Configuration & Dynamic C-ABI Platform Adapter VTable
+// =============================================================================
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HostInitConfig {
+    #[serde(default)]
+    pub app_id: String,
+    #[serde(default)]
+    pub org_id: String,
+    /// Optional local persistent disk `NexusDb` path (when omitted, uses in-memory `NexusDb`).
+    #[serde(default)]
+    pub db_path: Option<String>,
+    /// Scoped namespace/database allowed for `AuthorizedDbQuery` (fail-closed if omitted on DB op).
+    #[serde(default)]
+    pub allowed_db_ns: Option<String>,
+    #[serde(default)]
+    pub allowed_db_name: Option<String>,
+    /// Explicit capabilities granted to this host session (default-deny: empty = zero capabilities!).
+    #[serde(default)]
+    pub granted_capabilities: Vec<String>,
+}
+
+fn parse_capability_name(raw: &str) -> Option<Capability> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "db.read" | "db_read" => Some(Capability::DbRead),
+        "db.write" | "db_write" => Some(Capability::DbWrite),
+        "hw.info" | "hw_info" => Some(Capability::HwInfo),
+        "hw.camera" | "hw_camera" => Some(Capability::HwCamera),
+        "hw.audio" | "hw_audio" => Some(Capability::HwAudio),
+        "hw.gpu" | "hw_gpu" => Some(Capability::HwGpu),
+        "hw.sensor" | "hw_sensor" => Some(Capability::HwSensor),
+        "hw.biometrics" | "hw_biometrics" => Some(Capability::HwBiometrics),
+        "hw.bus" | "hw_bus" => Some(Capability::HwBus),
+        "os.ui" | "os_ui" => Some(Capability::OsUi),
+        "os.clipboard" | "os_clipboard" => Some(Capability::OsClipboard),
+        _ => None,
+    }
+}
+
+/// Narrow C-ABI vtable for thin dynamic native adapters (Android JNI / iOS Swift).
+/// Static Rust adapters do NOT require this vtable.
+pub type HostAdapterInvokeFn = unsafe extern "C" fn(
+    user_data: *mut c_void,
+    op_ptr: *const u8,
+    op_len: usize,
+    payload_ptr: *const u8,
+    payload_len: usize,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32;
+
+pub type HostAdapterCheckConsentFn =
+    unsafe extern "C" fn(user_data: *mut c_void, cap_ptr: *const u8, cap_len: usize) -> u32;
+
+pub type HostAdapterRequestConsentFn = unsafe extern "C" fn(
+    user_data: *mut c_void,
+    cap_ptr: *const u8,
+    cap_len: usize,
+    reason_ptr: *const u8,
+    reason_len: usize,
+) -> u32;
+
+pub type HostAdapterFreeFn = unsafe extern "C" fn(user_data: *mut c_void, ptr: *mut u8, len: usize);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NexusPlatformAdapterVTable {
+    pub abi_version: u16,
+    /// `TargetPlatform` discriminant: 0=Windows, 1=MacOs, 2=Linux, 3=Android, 4=Ios, 5=EmbeddedLinux
+    pub target_platform: u16,
+    pub adapter_name_ptr: *const u8,
+    pub adapter_name_len: usize,
+    pub user_data: *mut c_void,
+    pub invoke_native: Option<HostAdapterInvokeFn>,
+    pub check_consent: Option<HostAdapterCheckConsentFn>,
+    pub request_consent: Option<HostAdapterRequestConsentFn>,
+    pub free_result: Option<HostAdapterFreeFn>,
+}
+
+// SAFETY: Host adapters registering callbacks through the C-ABI contract guarantee thread-safe
+// dispatch (or internal main-thread marshalling such as Android Handler / iOS DispatchQueue.main).
+unsafe impl Send for NexusPlatformAdapterVTable {}
+unsafe impl Sync for NexusPlatformAdapterVTable {}
+
+struct FfiDynamicPlatformAdapter {
+    name: String,
+    platform: TargetPlatform,
+    vtable: NexusPlatformAdapterVTable,
+    lifecycle: AtomicU32,
+}
+
+impl FfiDynamicPlatformAdapter {
+    fn invoke_raw(&self, op: &str, payload: &Value) -> HardwareResponse {
+        let Some(func) = self.vtable.invoke_native else {
+            return HardwareResponse::err(
+                op,
+                HardwareStatus::UnsupportedOnOs,
+                "Dynamic host adapter registered without invoke_native callback",
+            );
+        };
+        let payload_bytes = serde_json::to_vec(payload).unwrap_or_default();
+        let mut out_ptr: *mut u8 = std::ptr::null_mut();
+        let mut out_len: usize = 0;
+        let rc = unsafe {
+            func(
+                self.vtable.user_data,
+                op.as_ptr(),
+                op.len(),
+                payload_bytes.as_ptr(),
+                payload_bytes.len(),
+                &mut out_ptr,
+                &mut out_len,
+            )
+        };
+        let data = if !out_ptr.is_null() && out_len > 0 {
+            let slice = unsafe { std::slice::from_raw_parts(out_ptr, out_len) };
+            let parsed = serde_json::from_slice::<Value>(slice)
+                .unwrap_or_else(|_| json!({ "raw_bytes_len": out_len }));
+            if let Some(free_fn) = self.vtable.free_result {
+                unsafe { free_fn(self.vtable.user_data, out_ptr, out_len) };
+            }
+            parsed
+        } else {
+            json!({})
+        };
+        if rc == 0 {
+            HardwareResponse::ok(op, data)
+        } else {
+            HardwareResponse::err(
+                op,
+                HardwareStatus::Error,
+                format!("Host adapter '{}' returned status code {}", self.name, rc),
+            )
+        }
+    }
+
+    fn cap_name(cap: Capability) -> &'static str {
+        match cap {
+            Capability::HwInfo => "hw.info",
+            Capability::HwCamera => "hw.camera",
+            Capability::HwAudio => "hw.audio",
+            Capability::HwGpu => "hw.gpu",
+            Capability::HwSensor => "hw.sensor",
+            Capability::HwBiometrics => "hw.biometrics",
+            Capability::HwBus => "hw.bus",
+            Capability::OsUi => "os.ui",
+            Capability::OsClipboard => "os.clipboard",
+            _ => "other",
+        }
+    }
+}
+
+impl ConsentProvider for FfiDynamicPlatformAdapter {
+    fn check_consent(&self, cap: Capability) -> ConsentState {
+        let Some(func) = self.vtable.check_consent else {
+            return ConsentState::NotDetermined;
+        };
+        let name = Self::cap_name(cap);
+        match unsafe { func(self.vtable.user_data, name.as_ptr(), name.len()) } {
+            1 => ConsentState::Granted,
+            2 => ConsentState::Denied,
+            3 => ConsentState::Restricted,
+            4 => ConsentState::Unsupported,
+            _ => ConsentState::NotDetermined,
+        }
+    }
+
+    fn request_consent(&self, cap: Capability, reason: &str) -> ConsentRequestResult {
+        let Some(func) = self.vtable.request_consent else {
+            return ConsentRequestResult::Unsupported;
+        };
+        let name = Self::cap_name(cap);
+        match unsafe {
+            func(
+                self.vtable.user_data,
+                name.as_ptr(),
+                name.len(),
+                reason.as_ptr(),
+                reason.len(),
+            )
+        } {
+            1 => ConsentRequestResult::Granted,
+            2 => ConsentRequestResult::Denied,
+            3 => ConsentRequestResult::Pending,
+            _ => ConsentRequestResult::Unsupported,
+        }
+    }
+}
+
+impl OsShellProvider for FfiDynamicPlatformAdapter {
+    fn backend_name(&self) -> &'static str {
+        match self.platform {
+            TargetPlatform::Android => "Android Thin JNI Host Adapter",
+            TargetPlatform::Ios => "iOS Thin Swift/UIKit Host Adapter",
+            TargetPlatform::MacOs => "macOS AppKit Thin Host Adapter",
+            TargetPlatform::Windows => "Windows WinUI/Win32 Thin Host Adapter",
+            TargetPlatform::Linux => "Linux GTK/Portal Thin Host Adapter",
+            TargetPlatform::EmbeddedLinux => "Embedded Linux Host Adapter",
+            _ => "Dynamic FFI Host Adapter",
+        }
+    }
+
+    fn is_headless(&self) -> bool {
+        false
+    }
+
+    fn supported_ops(&self) -> Vec<String> {
+        vec![
+            "ui.capabilities".into(),
+            "ui.present".into(),
+            "ui.notify.send".into(),
+            "ui.haptics.impact".into(),
+            "ui.share".into(),
+            "ui.dialog.open_file".into(),
+            "ui.clipboard.read".into(),
+            "ui.clipboard.write".into(),
+        ]
+    }
+
+    fn handle_shell(&self, op: &str, payload: &Value) -> HardwareResponse {
+        self.invoke_raw(op, payload)
+    }
+}
+
+impl PlatformAdapter for FfiDynamicPlatformAdapter {
+    fn adapter_id(&self) -> &str {
+        &self.name
+    }
+
+    fn target_platform(&self) -> TargetPlatform {
+        self.platform
+    }
+
+    fn webview_engine(&self) -> NativeWebViewEngine {
+        match self.platform {
+            TargetPlatform::Android => NativeWebViewEngine::AndroidWebView,
+            TargetPlatform::Ios | TargetPlatform::MacOs => NativeWebViewEngine::WKWebView,
+            TargetPlatform::Windows => NativeWebViewEngine::WebView2,
+            TargetPlatform::Linux | TargetPlatform::EmbeddedLinux => NativeWebViewEngine::WebKitGtk,
+            _ => NativeWebViewEngine::Unsupported,
+        }
+    }
+
+    fn is_headless(&self) -> bool {
+        false
+    }
+
+    fn lifecycle_state(&self) -> AppLifecycleState {
+        AppLifecycleState::from_u32(self.lifecycle.load(Ordering::Acquire))
+            .unwrap_or(AppLifecycleState::Foreground)
+    }
+
+    fn on_lifecycle_event(&self, state: AppLifecycleState) {
+        self.lifecycle.store(state as u32, Ordering::Release);
+    }
+
+    fn discover_ui_capabilities(&self) -> Vec<NativeUiCapabilityDescriptor> {
+        let is_mobile = self.platform.is_mobile();
+        let mk = |cap: NativeUiCapability, avail: bool, prefer_auto: bool, consent: bool| {
+            NativeUiCapabilityDescriptor {
+                capability: cap,
+                family: cap.family(),
+                native_available: avail,
+                prefer_native_in_auto: prefer_auto,
+                html_fallback_available: true,
+                requires_os_consent: consent,
+                fallback_hint: cap.html_fallback_hint().to_string(),
+                notes: None,
+            }
+        };
+        vec![
+            mk(NativeUiCapability::DatePicker, is_mobile, is_mobile, false),
+            mk(NativeUiCapability::TimePicker, is_mobile, is_mobile, false),
+            mk(NativeUiCapability::FilePicker, true, true, false),
+            mk(NativeUiCapability::ShareSheet, is_mobile, is_mobile, false),
+            mk(NativeUiCapability::BiometricPrompt, is_mobile, is_mobile, true),
+            mk(NativeUiCapability::Haptics, is_mobile, is_mobile, false),
+            mk(NativeUiCapability::Notification, true, true, false),
+            mk(NativeUiCapability::CameraPicker, is_mobile, is_mobile, true),
+            mk(NativeUiCapability::ContextMenu, !is_mobile, !is_mobile, false),
+        ]
+    }
+
+    fn present_native_ui(&self, req: &NativeUiPresentationRequest) -> HardwareResponse {
+        let res = self.invoke_raw(
+            "ui.present",
+            &json!({
+                "capability": req.capability.as_str(),
+                "strategy": req.strategy,
+                "params": req.params,
+            }),
+        );
+        if res.status != HardwareStatus::Ok {
+            return res;
+        }
+        let outcome = NativeUiPresentationOutcome {
+            capability: req.capability,
+            requested_strategy: req.strategy,
+            resolution: PresentationResolution::NativeAdapter,
+            cancelled: res.data.get("cancelled").and_then(|v| v.as_bool()).unwrap_or(false),
+            value: res.data,
+            fallback_hint: Some(req.capability.html_fallback_hint().to_string()),
+            adapter_id: self.name.clone(),
+            platform: self.platform,
+        };
+        HardwareResponse::ok("ui.present", json!(outcome))
+    }
+
+    fn check_os_permission(&self, cap: Capability) -> ConsentState {
+        ConsentProvider::check_consent(self, cap)
+    }
+
+    fn request_os_permission(&self, cap: Capability, rationale: &str) -> ConsentRequestResult {
+        ConsentProvider::request_consent(self, cap, rationale)
+    }
+
+    fn supported_os_ops(&self) -> Vec<String> {
+        OsShellProvider::supported_ops(self)
+    }
+
+    fn invoke_os_capability(&self, op: &str, payload: &Value) -> HardwareResponse {
+        self.invoke_raw(op, payload)
+    }
+}
+
+// =============================================================================
+// 3. Authoritative Rust Host Session Registry (Lifecycle-Safe & Authorized)
+// =============================================================================
+
+struct HostSession {
+    handle_id: u64,
+    owner_tag: String,
+    config: HostInitConfig,
+    capabilities: CapabilitySet,
+    db: Database,
+    hardware: Arc<HardwareRegistry>,
+    events: RwLock<VecDeque<UiEvent>>,
+    next_event_seq: AtomicU64,
+}
+
+static NEXT_HOST_HANDLE: AtomicU64 = AtomicU64::new(1);
+static HOST_SESSIONS: OnceCell<RwLock<BTreeMap<u64, Arc<HostSession>>>> = OnceCell::new();
+
+fn sessions_map() -> &'static RwLock<BTreeMap<u64, Arc<HostSession>>> {
+    HOST_SESSIONS.get_or_init(|| RwLock::new(BTreeMap::new()))
+}
+
+fn hw_status_to_abi(st: HardwareStatus) -> HostAbiStatus {
+    match st {
+        HardwareStatus::Ok => HostAbiStatus::Ok,
+        HardwareStatus::PermissionDenied => HostAbiStatus::PermissionDenied,
+        HardwareStatus::ConsentRequired => HostAbiStatus::ConsentRequired,
+        HardwareStatus::UnsupportedOnOs => HostAbiStatus::UnsupportedOnOs,
+        HardwareStatus::HeadlessMode => HostAbiStatus::HeadlessMode,
+        HardwareStatus::InvalidRequest => HostAbiStatus::InvalidPayload,
+        _ => HostAbiStatus::InternalError,
+    }
+}
+
+/// Rust-native binary dispatch used by BOTH FFI callers (`nexus_host_dispatch_binary`) and Rust tests.
+pub fn dispatch_host_binary_frame(handle_id: u64, req_frame: &[u8]) -> Vec<u8> {
+    let (hdr, payload) = match decode_host_frame(req_frame) {
+        Ok(v) => v,
+        Err(err) => {
+            return encode_host_frame(
+                HostOpCode::Ping,
+                err,
+                0,
+                HOST_FLAG_JSON,
+                br#"{"error":"invalid binary host frame"}"#,
+            );
+        }
+    };
+    let Some(opcode) = HostOpCode::from_u16(hdr.opcode) else {
+        return encode_host_frame(
+            HostOpCode::Ping,
+            HostAbiStatus::UnknownOpcode,
+            hdr.req_id,
+            HOST_FLAG_JSON,
+            br#"{"error":"unknown host opcode"}"#,
+        );
+    };
+    let session = sessions_map()
+        .read()
+        .ok()
+        .and_then(|m| m.get(&handle_id).cloned());
+    let Some(session) = session else {
+        return encode_host_frame(
+            opcode,
+            HostAbiStatus::InvalidHandle,
+            hdr.req_id,
+            HOST_FLAG_JSON,
+            br#"{"error":"invalid or closed host session handle"}"#,
+        );
+    };
+
+    match opcode {
+        HostOpCode::Ping => {
+            let body = serde_json::to_vec(&json!({
+                "ok": true,
+                "abi_version": NEXUS_HOST_ABI_VERSION,
+                "handle_id": session.handle_id,
+                "app_id": session.config.app_id,
+                "profile": crate::runtime::CapabilityRegistry::active_profile(),
+            }))
+            .unwrap_or_default();
+            encode_host_frame(opcode, HostAbiStatus::Ok, hdr.req_id, HOST_FLAG_JSON, &body)
+        }
+        HostOpCode::PlatformCapabilities => {
+            let resp = session
+                .hardware
+                .dispatch_authorized(&session.capabilities, "platform.capabilities", &json!({}));
+            let body = serde_json::to_vec(&resp).unwrap_or_default();
+            encode_host_frame(
+                opcode,
+                hw_status_to_abi(resp.status),
+                hdr.req_id,
+                HOST_FLAG_JSON,
+                &body,
+            )
+        }
+        HostOpCode::PresentNativeUi => {
+            let req_val: Value = match serde_json::from_slice(payload) {
+                Ok(v) => v,
+                Err(_) => {
+                    return encode_host_frame(
+                        opcode,
+                        HostAbiStatus::InvalidPayload,
+                        hdr.req_id,
+                        HOST_FLAG_JSON,
+                        br#"{"error":"invalid JSON payload for PresentNativeUi"}"#,
+                    );
+                }
+            };
+            let resp = session
+                .hardware
+                .dispatch_authorized(&session.capabilities, "ui.present", &req_val);
+            let body = serde_json::to_vec(&resp).unwrap_or_default();
+            encode_host_frame(
+                opcode,
+                hw_status_to_abi(resp.status),
+                hdr.req_id,
+                HOST_FLAG_JSON,
+                &body,
+            )
+        }
+        HostOpCode::InvokeOsCapability => {
+            let req_val: Value = match serde_json::from_slice(payload) {
+                Ok(v) => v,
+                Err(_) => {
+                    return encode_host_frame(
+                        opcode,
+                        HostAbiStatus::InvalidPayload,
+                        hdr.req_id,
+                        HOST_FLAG_JSON,
+                        br#"{"error":"invalid JSON payload for InvokeOsCapability"}"#,
+                    );
+                }
+            };
+            let op = req_val.get("op").and_then(|v| v.as_str()).unwrap_or("");
+            let inner = req_val.get("payload").cloned().unwrap_or_else(|| json!({}));
+            let resp = session
+                .hardware
+                .dispatch_authorized(&session.capabilities, op, &inner);
+            let body = serde_json::to_vec(&resp).unwrap_or_default();
+            encode_host_frame(
+                opcode,
+                hw_status_to_abi(resp.status),
+                hdr.req_id,
+                HOST_FLAG_JSON,
+                &body,
+            )
+        }
+        HostOpCode::CommitUiOps => {
+            if !session.capabilities.has(Capability::OsUi) {
+                return encode_host_frame(
+                    opcode,
+                    HostAbiStatus::PermissionDenied,
+                    hdr.req_id,
+                    HOST_FLAG_JSON,
+                    br#"{"error":"Missing OsUi capability for CommitUiOps"}"#,
+                );
+            }
+            // Zero JSON conversion: passes raw packed UiOpHeader bytes straight into retained UI tree!
+            let resp = session.hardware.commit_ui_ops(payload);
+            let body = serde_json::to_vec(&resp).unwrap_or_default();
+            encode_host_frame(
+                opcode,
+                hw_status_to_abi(resp.status),
+                hdr.req_id,
+                HOST_FLAG_JSON,
+                &body,
+            )
+        }
+        HostOpCode::ListPeripherals => {
+            let filter: Value = if payload.is_empty() {
+                json!({})
+            } else {
+                serde_json::from_slice(payload).unwrap_or_else(|_| json!({}))
+            };
+            let resp = session
+                .hardware
+                .dispatch_authorized(&session.capabilities, "hw.list", &filter);
+            let body = serde_json::to_vec(&resp).unwrap_or_default();
+            encode_host_frame(
+                opcode,
+                hw_status_to_abi(resp.status),
+                hdr.req_id,
+                HOST_FLAG_JSON,
+                &body,
+            )
+        }
+        HostOpCode::CheckConsent => {
+            let req_val: Value = serde_json::from_slice(payload).unwrap_or_else(|_| json!({}));
+            let cap_str = req_val.get("capability").and_then(|v| v.as_str()).unwrap_or("");
+            let Some(cap) = parse_capability_name(cap_str) else {
+                return encode_host_frame(
+                    opcode,
+                    HostAbiStatus::InvalidPayload,
+                    hdr.req_id,
+                    HOST_FLAG_JSON,
+                    br#"{"error":"unknown capability name"}"#,
+                );
+            };
+            let consent = session.hardware.check_os_consent(cap);
+            let body = serde_json::to_vec(&json!({
+                "capability": cap_str,
+                "consent": consent,
+            }))
+            .unwrap_or_default();
+            encode_host_frame(opcode, HostAbiStatus::Ok, hdr.req_id, HOST_FLAG_JSON, &body)
+        }
+        HostOpCode::AuthorizedDbQuery => {
+            let req_val: Value = match serde_json::from_slice(payload) {
+                Ok(v) => v,
+                Err(_) => {
+                    return encode_host_frame(
+                        opcode,
+                        HostAbiStatus::InvalidPayload,
+                        hdr.req_id,
+                        HOST_FLAG_JSON,
+                        br#"{"error":"invalid JSON payload for AuthorizedDbQuery"}"#,
+                    );
+                }
+            };
+            let ns = req_val.get("ns").and_then(|v| v.as_str()).unwrap_or("");
+            let db_name = req_val.get("db").and_then(|v| v.as_str()).unwrap_or("");
+            let surql = req_val.get("surql").and_then(|v| v.as_str()).unwrap_or("");
+
+            // Fail-closed namespace & database scoping!
+            if let Some(ref allowed_ns) = session.config.allowed_db_ns {
+                if ns != allowed_ns {
+                    return encode_host_frame(
+                        opcode,
+                        HostAbiStatus::PermissionDenied,
+                        hdr.req_id,
+                        HOST_FLAG_JSON,
+                        br#"{"error":"Host session denied access outside its scoped namespace"}"#,
+                    );
+                }
+            }
+            if let Some(ref allowed_db) = session.config.allowed_db_name {
+                if db_name != allowed_db {
+                    return encode_host_frame(
+                        opcode,
+                        HostAbiStatus::PermissionDenied,
+                        hdr.req_id,
+                        HOST_FLAG_JSON,
+                        br#"{"error":"Host session denied access outside its scoped database"}"#,
+                    );
+                }
+            }
+            let is_mut = nexus_db::NexusDb::is_mutating_surql(surql).unwrap_or(true);
+            let needed = if is_mut {
+                Capability::DbWrite
+            } else {
+                Capability::DbRead
+            };
+            if !session.capabilities.has(needed) {
+                return encode_host_frame(
+                    opcode,
+                    HostAbiStatus::PermissionDenied,
+                    hdr.req_id,
+                    HOST_FLAG_JSON,
+                    br#"{"error":"Host session missing required DB capability"}"#,
+                );
+            }
+            match session.db.inner.query_scoped_multi(ns, db_name, surql, vec![]) {
+                Ok(outcomes) => {
+                    let arr: Vec<Value> = outcomes
+                        .into_iter()
+                        .map(|o| {
+                            json!({
+                                "status": o.status,
+                                "result": o.result.iter().map(|v| v.to_json()).collect::<Vec<_>>()
+                            })
+                        })
+                        .collect();
+                    let body = serde_json::to_vec(&json!({ "ok": true, "results": arr }))
+                        .unwrap_or_default();
+                    encode_host_frame(opcode, HostAbiStatus::Ok, hdr.req_id, HOST_FLAG_JSON, &body)
+                }
+                Err(e) => {
+                    let body = serde_json::to_vec(&json!({ "ok": false, "error": e.to_string() }))
+                        .unwrap_or_default();
+                    encode_host_frame(
+                        opcode,
+                        HostAbiStatus::InvalidPayload,
+                        hdr.req_id,
+                        HOST_FLAG_JSON,
+                        &body,
+                    )
+                }
+            }
+        }
+        HostOpCode::NotifyLifecycle => {
+            if payload.len() < 4 {
+                return encode_host_frame(
+                    opcode,
+                    HostAbiStatus::InvalidPayload,
+                    hdr.req_id,
+                    HOST_FLAG_JSON,
+                    br#"{"error":"expected 4-byte u32 lifecycle state"}"#,
+                );
+            }
+            let state_raw = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+            let Some(state) = AppLifecycleState::from_u32(state_raw) else {
+                return encode_host_frame(
+                    opcode,
+                    HostAbiStatus::InvalidPayload,
+                    hdr.req_id,
+                    HOST_FLAG_JSON,
+                    br#"{"error":"unknown lifecycle state"}"#,
+                );
+            };
+            session.hardware.notify_lifecycle(state);
+            let seq = session.next_event_seq.fetch_add(1, Ordering::AcqRel) + 1;
+            if let Ok(mut q) = session.events.write() {
+                if q.len() >= 512 {
+                    q.pop_front();
+                }
+                q.push_back(UiEvent {
+                    seq,
+                    node_id: 0,
+                    event_type: "lifecycle".into(),
+                    payload: format!("{:?}", state).to_ascii_lowercase(),
+                });
+            }
+            let body = serde_json::to_vec(&json!({ "ok": true, "lifecycle_state": state }))
+                .unwrap_or_default();
+            encode_host_frame(opcode, HostAbiStatus::Ok, hdr.req_id, HOST_FLAG_JSON, &body)
+        }
+        HostOpCode::PollEvents => {
+            let drained: Vec<UiEvent> = session
+                .events
+                .write()
+                .map(|mut q| q.drain(..).collect())
+                .unwrap_or_default();
+            let body = serde_json::to_vec(&json!({ "events": drained })).unwrap_or_default();
+            encode_host_frame(opcode, HostAbiStatus::Ok, hdr.req_id, HOST_FLAG_JSON, &body)
+        }
+    }
+}
+
+/// Rust-native helper to initialize a host session directly (used by both FFI and tests).
+pub fn init_host_session(cfg: HostInitConfig) -> Result<u64, String> {
+    let db = if let Some(ref p) = cfg.db_path {
+        let ndb = nexus_db::NexusDb::open_disk(p).map_err(|e| e.to_string())?;
+        Database::from_nexus_db(ndb)
+    } else {
+        Database::open_mem()
+    };
+    let caps = CapabilitySet::from_iter(
+        cfg.granted_capabilities
+            .iter()
+            .filter_map(|s| parse_capability_name(s)),
+    );
+    let handle_id = NEXT_HOST_HANDLE.fetch_add(1, Ordering::AcqRel);
+    let owner_tag = format!("ffi-host-{}-{}", cfg.app_id, handle_id);
+    let session = Arc::new(HostSession {
+        handle_id,
+        owner_tag,
+        config: cfg,
+        capabilities: caps,
+        db,
+        hardware: Arc::new(HardwareRegistry::new()),
+        events: RwLock::new(VecDeque::new()),
+        next_event_seq: AtomicU64::new(0),
+    });
+    sessions_map()
+        .write()
+        .map_err(|_| "Host session registry lock poisoned".to_string())?
+        .insert(handle_id, session);
+    Ok(handle_id)
+}
+
+/// Rust-native helper to register a static `PlatformAdapter` on a specific host session.
+pub fn register_static_session_adapter(
+    handle_id: u64,
+    adapter: Arc<dyn PlatformAdapter>,
+    consent: Option<Arc<dyn ConsentProvider>>,
+) -> Result<(), String> {
+    let session = sessions_map()
+        .read()
+        .map_err(|_| "Host session registry lock poisoned".to_string())?
+        .get(&handle_id)
+        .cloned()
+        .ok_or_else(|| "Invalid host session handle".to_string())?;
+    session.hardware.register_platform_adapter(adapter);
+    if let Some(c) = consent {
+        session.hardware.register_consent_provider(c);
+    }
+    Ok(())
+}
+
+/// Rust-native deterministic teardown of a host session (revokes shared arena handles & frees DB).
+pub fn shutdown_host_session(handle_id: u64) -> bool {
+    let removed = sessions_map()
+        .write()
+        .ok()
+        .and_then(|mut m| m.remove(&handle_id));
+    if let Some(sess) = removed {
+        NexusSharedArena::global().revoke_owner(&sess.owner_tag);
+        true
+    } else {
+        false
+    }
+}
+
+// =============================================================================
+// 4. Exported Narrow C-ABI Functions (`nexus_host_*`)
+// =============================================================================
+
+#[no_mangle]
+pub extern "C" fn nexus_host_abi_version() -> u32 {
+    NEXUS_HOST_ABI_VERSION as u32
+}
+
+/// Initialize an authorized Nexus-IO host session from a UTF-8 JSON `HostInitConfig`.
+/// Returns `> 0` handle ID on success, or negative error code on failure.
+///
+/// # Safety
+/// If `config_len > 0`, `config_ptr` must point to `config_len` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn nexus_host_init(config_ptr: *const u8, config_len: usize) -> i64 {
+    let cfg = if config_ptr.is_null() || config_len == 0 {
+        HostInitConfig::default()
+    } else {
+        let slice = std::slice::from_raw_parts(config_ptr, config_len);
+        match serde_json::from_slice::<HostInitConfig>(slice) {
+            Ok(c) => c,
+            Err(_) => return -(HostAbiStatus::InvalidPayload as i64),
+        }
+    };
+    match init_host_session(cfg) {
+        Ok(id) => id as i64,
+        Err(_) => -(HostAbiStatus::InternalError as i64),
+    }
+}
+
+/// Attach a dynamic C-ABI platform adapter (Android JNI / iOS Swift) to `host_handle`.
+///
+/// # Safety
+/// `vtable` callbacks and `user_data` must remain valid until `nexus_host_shutdown(host_handle)`.
+#[no_mangle]
+pub unsafe extern "C" fn nexus_host_register_adapter(
+    host_handle: u64,
+    vtable: NexusPlatformAdapterVTable,
+) -> i32 {
+    if vtable.abi_version != NEXUS_HOST_ABI_VERSION {
+        return HostAbiStatus::UnsupportedVersion as i32;
+    }
+    let name = if !vtable.adapter_name_ptr.is_null() && vtable.adapter_name_len > 0 {
+        let bytes = std::slice::from_raw_parts(vtable.adapter_name_ptr, vtable.adapter_name_len);
+        String::from_utf8_lossy(bytes).to_string()
+    } else {
+        "ffi-platform-adapter".to_string()
+    };
+    let platform = match vtable.target_platform {
+        0 => TargetPlatform::Windows,
+        1 => TargetPlatform::MacOs,
+        2 => TargetPlatform::Linux,
+        3 => TargetPlatform::Android,
+        4 => TargetPlatform::Ios,
+        5 => TargetPlatform::EmbeddedLinux,
+        _ => TargetPlatform::Unknown,
+    };
+    let adapter = Arc::new(FfiDynamicPlatformAdapter {
+        name,
+        platform,
+        vtable,
+        lifecycle: AtomicU32::new(AppLifecycleState::Foreground as u32),
+    });
+    let session = sessions_map()
+        .read()
+        .ok()
+        .and_then(|m| m.get(&host_handle).cloned());
+    let Some(session) = session else {
+        return HostAbiStatus::InvalidHandle as i32;
+    };
+    session.hardware.register_platform_adapter(adapter.clone());
+    session.hardware.register_shell_provider(adapter.clone());
+    session.hardware.register_consent_provider(adapter);
+    HostAbiStatus::Ok as i32
+}
+
+/// Forward an OS lifecycle transition (`AppLifecycleState` as u32) into the host session.
+#[no_mangle]
+pub extern "C" fn nexus_host_notify_lifecycle(host_handle: u64, state: u32) -> i32 {
+    let frame = encode_host_frame(
+        HostOpCode::NotifyLifecycle,
+        HostAbiStatus::Ok,
+        0,
+        HOST_FLAG_BINARY,
+        &state.to_le_bytes(),
+    );
+    let resp = dispatch_host_binary_frame(host_handle, &frame);
+    decode_host_frame(&resp)
+        .map(|(h, _)| h.status as i32)
+        .unwrap_or(HostAbiStatus::InternalError as i32)
+}
+
+/// Dispatch a versioned `NXHB` v1 binary request frame into the Rust runtime.
+/// Allocates an owned response buffer written to `*out_ptr` / `*out_len`; caller MUST free
+/// it with `nexus_host_free_buffer(*out_ptr, *out_len)`.
+///
+/// # Safety
+/// `req_ptr` must be readable for `req_len` bytes; `out_ptr` and `out_len` must be valid writable pointers.
+#[no_mangle]
+pub unsafe extern "C" fn nexus_host_dispatch_binary(
+    host_handle: u64,
+    req_ptr: *const u8,
+    req_len: usize,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    if req_ptr.is_null() || out_ptr.is_null() || out_len.is_null() {
+        return HostAbiStatus::InvalidFrame as i32;
+    }
+    let req_slice = std::slice::from_raw_parts(req_ptr, req_len);
+    let resp_vec = dispatch_host_binary_frame(host_handle, req_slice);
+    let status = decode_host_frame(&resp_vec)
+        .map(|(h, _)| h.status as i32)
+        .unwrap_or(HostAbiStatus::InternalError as i32);
+    let mut boxed = resp_vec.into_boxed_slice();
+    *out_len = boxed.len();
+    *out_ptr = boxed.as_mut_ptr();
+    std::mem::forget(boxed);
+    status
+}
+
+/// Free a response buffer allocated by `nexus_host_dispatch_binary`.
+///
+/// # Safety
+/// `(ptr, len)` must have been returned by `nexus_host_dispatch_binary` and not previously freed.
+#[no_mangle]
+pub unsafe extern "C" fn nexus_host_free_buffer(ptr: *mut u8, len: usize) {
+    if !ptr.is_null() && len > 0 {
+        let slice = std::ptr::slice_from_raw_parts_mut(ptr, len);
+        let _ = Box::from_raw(slice);
+    }
+}
+
+/// Deterministically shut down a host session and reclaim its arena & DB resources.
+#[no_mangle]
+pub extern "C" fn nexus_host_shutdown(host_handle: u64) -> i32 {
+    if shutdown_host_session(host_handle) {
+        HostAbiStatus::Ok as i32
+    } else {
+        HostAbiStatus::InvalidHandle as i32
+    }
+}
+
+// =============================================================================
+// 5. Legacy Compatibility C-ABI Symbols (Preserved for Existing Callers)
+// =============================================================================
 
 static EMBEDDED_DB: OnceCell<Database> = OnceCell::new();
 

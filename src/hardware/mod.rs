@@ -18,6 +18,7 @@
 //!    `crate::arena::NexusSharedArena` (`SharedBufferHandle`, `RingBufferHandle`, `SpscRingBuffer`).
 
 pub mod os_native;
+pub mod platform;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -259,6 +260,9 @@ pub fn required_capability_for_op(op: &str) -> Capability {
         || lower == "hw.list"
         || lower == "device.info"
         || lower == "ui.capabilities"
+        || lower == "ui.present.capabilities"
+        || lower == "platform.capabilities"
+        || lower == "platform.lifecycle"
     {
         Capability::HwInfo
     } else if lower.starts_with("camera.") {
@@ -737,16 +741,19 @@ pub struct HardwareRegistry {
     providers: RwLock<Vec<Arc<dyn HardwareProvider>>>,
     shell_provider: RwLock<Arc<dyn OsShellProvider>>,
     consent_provider: RwLock<Arc<dyn ConsentProvider>>,
+    platform_adapter: RwLock<Arc<dyn platform::PlatformAdapter>>,
 }
 
 static GLOBAL_HW_REGISTRY: OnceLock<Arc<HardwareRegistry>> = OnceLock::new();
 
 impl HardwareRegistry {
     pub fn new() -> Self {
+        let desktop = Arc::new(os_native::NativeDesktopShellProvider::default());
         Self {
             providers: RwLock::new(vec![Arc::new(NativeSystemProvider)]),
-            shell_provider: RwLock::new(Arc::new(os_native::NativeDesktopShellProvider::default())),
+            shell_provider: RwLock::new(desktop.clone()),
             consent_provider: RwLock::new(Arc::new(DefaultConsentProvider)),
+            platform_adapter: RwLock::new(desktop),
         }
     }
 
@@ -754,6 +761,29 @@ impl HardwareRegistry {
         GLOBAL_HW_REGISTRY
             .get_or_init(|| Arc::new(Self::new()))
             .clone()
+    }
+
+    /// Register a universal `PlatformAdapter` (static Desktop/Embedded adapter or dynamic Android/iOS FFI adapter).
+    pub fn register_platform_adapter(&self, adapter: Arc<dyn platform::PlatformAdapter>) {
+        if let Ok(mut guard) = self.platform_adapter.write() {
+            *guard = adapter;
+        }
+    }
+
+    /// Snapshot all 3 platform layers (Native UI, Native OS capabilities, and host peripheral summary).
+    pub fn platform_capabilities(&self) -> platform::PlatformCapabilitiesSnapshot {
+        use platform::PlatformAdapter;
+        self.platform_adapter
+            .read()
+            .map(|a| a.capabilities_snapshot())
+            .unwrap_or_else(|_| os_native::NativeDesktopShellProvider::default().capabilities_snapshot())
+    }
+
+    /// Forward an authoritative OS application lifecycle transition into the active `PlatformAdapter`.
+    pub fn notify_lifecycle(&self, state: platform::AppLifecycleState) {
+        if let Ok(adapter) = self.platform_adapter.read() {
+            adapter.on_lifecycle_event(state);
+        }
     }
 
     /// Register a hardware provider, rejecting duplicate `provider_name()` registrations.
@@ -820,6 +850,17 @@ impl HardwareRegistry {
                 }
             }
         }
+        if let Ok(adapter) = self.platform_adapter.read() {
+            if let Ok(devs) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                adapter.discover_host_peripherals()
+            })) {
+                for d in devs {
+                    if !all.iter().any(|existing| existing.id == d.id) {
+                        all.push(d);
+                    }
+                }
+            }
+        }
         if let Ok(ui) = self.shell_provider.read() {
             all.push(HardwareDevice {
                 id: "os:ui".to_string(),
@@ -862,7 +903,14 @@ impl HardwareRegistry {
         op: &str,
         payload: &Value,
     ) -> HardwareResponse {
-        let req_cap = required_capability_for_op(op);
+        let lower = op.trim().to_ascii_lowercase();
+        let req_cap = if lower == "ui.present" {
+            platform::NativeUiPresentationRequest::from_json(payload)
+                .map(|r| r.capability.required_capability())
+                .unwrap_or(Capability::OsUi)
+        } else {
+            required_capability_for_op(op)
+        };
         if !caps.has(req_cap) {
             return HardwareResponse::err(
                 op,
@@ -878,6 +926,54 @@ impl HardwareRegistry {
     pub fn dispatch(&self, op: &str, payload: &Value) -> HardwareResponse {
         let trimmed = op.trim();
         let lower = trimmed.to_ascii_lowercase();
+        if lower == "platform.capabilities" || lower == "ui.present.capabilities" {
+            return HardwareResponse::ok(trimmed, json!(self.platform_capabilities()));
+        }
+        if lower == "platform.lifecycle" {
+            let snap = self.platform_capabilities();
+            return HardwareResponse::ok(
+                trimmed,
+                json!({
+                    "adapter_id": snap.adapter_id,
+                    "platform": snap.platform,
+                    "lifecycle_state": snap.lifecycle_state,
+                }),
+            );
+        }
+        if lower == "ui.present" {
+            let req = match platform::NativeUiPresentationRequest::from_json(payload) {
+                Ok(r) => r,
+                Err(e) => return HardwareResponse::err(trimmed, HardwareStatus::InvalidRequest, e),
+            };
+            let cap = req.capability.required_capability();
+            if requires_os_consent(cap) {
+                let consent = self.check_os_consent(cap);
+                if consent != ConsentState::Granted {
+                    return HardwareResponse::err(
+                        trimmed,
+                        HardwareStatus::ConsentRequired,
+                        format!(
+                            "OS consent state for {:?} (required by native UI '{}') is {:?} (must be Granted)",
+                            cap,
+                            req.capability.as_str(),
+                            consent
+                        ),
+                    );
+                }
+            }
+            if let Ok(adapter) = self.platform_adapter.read() {
+                return match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    platform::negotiate_and_present_ui(adapter.as_ref(), &req)
+                })) {
+                    Ok(resp) => resp,
+                    Err(_) => HardwareResponse::err(
+                        trimmed,
+                        HardwareStatus::Error,
+                        "PlatformAdapter panicked during ui.present (isolated)",
+                    ),
+                };
+            }
+        }
         let req_cap = required_capability_for_op(trimmed);
 
         if requires_os_consent(req_cap) {

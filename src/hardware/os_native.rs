@@ -20,12 +20,19 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, RwLock};
 
 use crate::arena::{NexusSharedArena, RingBufferHandle, TransportMode};
+use crate::hardware::platform::{
+    AppLifecycleState, NativeUiCapability, NativeUiCapabilityDescriptor,
+    NativeUiPresentationOutcome, NativeUiPresentationRequest, PlatformAdapter,
+    PresentationResolution, TargetPlatform,
+};
 use crate::hardware::{
     native_ui_toolkit_name, native_webview_engine_name, ConsentProvider, ConsentRequestResult,
     ConsentState, HardwareResponse, HardwareStatus, OsShellProvider, UiOpCode, UiOpHeader,
     UI_OP_PROTOCOL_VERSION,
 };
 use crate::iam::capabilities::Capability;
+use crate::ux::native_gui::NativeWebViewEngine;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// A node in the retained-mode native UI widget tree (`UiOp` v1).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -229,6 +236,7 @@ pub struct NativeDesktopShellProvider {
     window: RwLock<DesktopWindowState>,
     tree: RwLock<RetainedUiTree>,
     live_os_bridge: bool,
+    lifecycle: AtomicU32,
 }
 
 impl Default for NativeDesktopShellProvider {
@@ -246,6 +254,7 @@ impl NativeDesktopShellProvider {
             window: RwLock::new(DesktopWindowState::default()),
             tree: RwLock::new(RetainedUiTree::default()),
             live_os_bridge,
+            lifecycle: AtomicU32::new(AppLifecycleState::Foreground as u32),
         }
     }
 
@@ -427,7 +436,7 @@ impl OsShellProvider for NativeDesktopShellProvider {
                     "webview_compiled": cfg!(feature = "gui-webview"),
                     "live_os_bridge": self.live_os_bridge,
                     "ui_op_protocol_version": UI_OP_PROTOCOL_VERSION,
-                    "headless": self.is_headless(),
+                    "headless": OsShellProvider::is_headless(self),
                     "supported_ops": self.supported_ops(),
                 }),
             ),
@@ -465,7 +474,7 @@ impl OsShellProvider for NativeDesktopShellProvider {
                         "notifications_sent": w.notifications_sent,
                         "commit_generation": gen,
                         "node_count": nodes.len(),
-                        "headless": self.is_headless(),
+                        "headless": OsShellProvider::is_headless(self),
                     }),
                 )
             }
@@ -482,7 +491,7 @@ impl OsShellProvider for NativeDesktopShellProvider {
                     op,
                     json!({
                         "delivered": true,
-                        "native_invoked": use_live_os && !self.is_headless(),
+                        "native_invoked": use_live_os && !OsShellProvider::is_headless(self),
                         "title": title,
                         "body": body,
                         "sequence": seq,
@@ -510,7 +519,7 @@ impl OsShellProvider for NativeDesktopShellProvider {
                     w.clipboard_mirror = text.clone();
                 }
                 let mut native_ok = false;
-                if use_live_os && !self.is_headless() {
+                if use_live_os && !OsShellProvider::is_headless(self) {
                     native_ok = self.native_clipboard_write(&text).is_ok();
                 }
                 HardwareResponse::ok(
@@ -519,7 +528,7 @@ impl OsShellProvider for NativeDesktopShellProvider {
                 )
             }
             "ui.clipboard.read" => {
-                let text = if use_live_os && !self.is_headless() {
+                let text = if use_live_os && !OsShellProvider::is_headless(self) {
                     self.native_clipboard_read().unwrap_or_else(|_| {
                         self.window
                             .read()
@@ -564,7 +573,7 @@ impl OsShellProvider for NativeDesktopShellProvider {
             | "ui.haptics.impact"
             | "ui.share"
             | "ui.webview.post_message" => {
-                if self.is_headless() {
+                if OsShellProvider::is_headless(self) {
                     return HardwareResponse::err(
                         op,
                         HardwareStatus::HeadlessMode,
@@ -589,6 +598,145 @@ impl OsShellProvider for NativeDesktopShellProvider {
     }
 }
 
+impl PlatformAdapter for NativeDesktopShellProvider {
+    fn adapter_id(&self) -> &str {
+        "nexus-native-desktop-adapter"
+    }
+
+    fn target_platform(&self) -> TargetPlatform {
+        TargetPlatform::current()
+    }
+
+    fn webview_engine(&self) -> NativeWebViewEngine {
+        NativeWebViewEngine::current()
+    }
+
+    fn is_headless(&self) -> bool {
+        OsShellProvider::is_headless(self)
+    }
+
+    fn lifecycle_state(&self) -> AppLifecycleState {
+        AppLifecycleState::from_u32(self.lifecycle.load(Ordering::Acquire))
+            .unwrap_or(AppLifecycleState::Foreground)
+    }
+
+    fn on_lifecycle_event(&self, state: AppLifecycleState) {
+        self.lifecycle.store(state as u32, Ordering::Release);
+        if let Ok(mut tree) = self.tree.write() {
+            tree.push_event(0, "lifecycle", &format!("{:?}", state).to_ascii_lowercase());
+        }
+    }
+
+    fn discover_ui_capabilities(&self) -> Vec<NativeUiCapabilityDescriptor> {
+        let gui_ok = !OsShellProvider::is_headless(self);
+        let mk = |cap: NativeUiCapability,
+                  native_avail: bool,
+                  prefer_auto: bool,
+                  consent: bool,
+                  notes: Option<&str>| {
+            NativeUiCapabilityDescriptor {
+                capability: cap,
+                family: cap.family(),
+                native_available: native_avail,
+                prefer_native_in_auto: prefer_auto,
+                html_fallback_available: true,
+                requires_os_consent: consent,
+                fallback_hint: cap.html_fallback_hint().to_string(),
+                notes: notes.map(|s| s.to_string()),
+            }
+        };
+        // On desktop platforms, HTML-native controls (`<input type="date">`, `<input type="color">`)
+        // remain the default (`prefer_native_in_auto = false`), while OS dialogs, notifications,
+        // context menus, and system tray prefer native delegation when GUI is active!
+        vec![
+            mk(NativeUiCapability::DatePicker, false, false, false, Some("HTML <input type=\"date\"> is default on desktop")),
+            mk(NativeUiCapability::TimePicker, false, false, false, Some("HTML <input type=\"time\"> is default on desktop")),
+            mk(NativeUiCapability::ColorPicker, false, false, false, Some("HTML <input type=\"color\"> is default on desktop")),
+            mk(NativeUiCapability::FilePicker, gui_ok, gui_ok, false, Some("OS native open-file dialog")),
+            mk(NativeUiCapability::SaveFilePicker, gui_ok, gui_ok, false, Some("OS native save-file dialog")),
+            mk(NativeUiCapability::ContextMenu, gui_ok, gui_ok, false, Some("OS native context menu")),
+            mk(NativeUiCapability::AlertDialog, gui_ok, false, false, Some("OS native alert dialog")),
+            mk(NativeUiCapability::Notification, gui_ok, gui_ok, false, Some("OS desktop toast notification")),
+            mk(NativeUiCapability::SystemTray, gui_ok, gui_ok, false, Some("OS system tray / status bar")),
+            mk(NativeUiCapability::WindowControls, gui_ok, gui_ok, false, Some("Native window title/theme")),
+            mk(NativeUiCapability::BiometricPrompt, false, false, true, Some("Requires platform biometric provider (Windows Hello / Touch ID)")),
+            mk(NativeUiCapability::ShareSheet, false, false, false, Some("Mobile-first capability; use HTML/clipboard fallback on desktop")),
+            mk(NativeUiCapability::Haptics, false, false, false, Some("Mobile/tactile capability")),
+        ]
+    }
+
+    fn present_native_ui(&self, req: &NativeUiPresentationRequest) -> HardwareResponse {
+        if OsShellProvider::is_headless(self) {
+            return HardwareResponse::err(
+                "ui.present",
+                HardwareStatus::HeadlessMode,
+                "Cannot present native UI in headless mode",
+            );
+        }
+        let delegated_op = match req.capability {
+            NativeUiCapability::FilePicker => "ui.dialog.open_file",
+            NativeUiCapability::SaveFilePicker => "ui.dialog.save_file",
+            NativeUiCapability::Notification => "ui.notify.send",
+            NativeUiCapability::AlertDialog | NativeUiCapability::ConfirmDialog => "ui.dialog.alert",
+            NativeUiCapability::SystemTray => "ui.tray.set_tooltip",
+            NativeUiCapability::WindowControls => "ui.window.set_title",
+            NativeUiCapability::ContextMenu => "ui.context_menu",
+            other => {
+                return HardwareResponse::err(
+                    "ui.present",
+                    HardwareStatus::UnsupportedOnOs,
+                    format!("Desktop adapter does not natively present '{}'", other.as_str()),
+                );
+            }
+        };
+        let value = if delegated_op == "ui.context_menu" {
+            let items = req.params.get("items").cloned().unwrap_or_else(|| json!([]));
+            json!({ "presented": true, "items": items })
+        } else {
+            let inner = self.handle_shell(delegated_op, &req.params);
+            if inner.status != HardwareStatus::Ok {
+                return inner;
+            }
+            inner.data
+        };
+        let outcome = NativeUiPresentationOutcome {
+            capability: req.capability,
+            requested_strategy: req.strategy,
+            resolution: PresentationResolution::NativeAdapter,
+            cancelled: false,
+            value,
+            fallback_hint: Some(req.capability.html_fallback_hint().to_string()),
+            adapter_id: self.adapter_id().to_string(),
+            platform: self.target_platform(),
+        };
+        HardwareResponse::ok("ui.present", json!(outcome))
+    }
+
+    fn check_os_permission(&self, cap: Capability) -> ConsentState {
+        if crate::hardware::requires_os_consent(cap) {
+            ConsentState::NotDetermined
+        } else {
+            ConsentState::Granted
+        }
+    }
+
+    fn request_os_permission(&self, cap: Capability, _rationale: &str) -> ConsentRequestResult {
+        if crate::hardware::requires_os_consent(cap) {
+            ConsentRequestResult::Unsupported
+        } else {
+            ConsentRequestResult::Granted
+        }
+    }
+
+    fn supported_os_ops(&self) -> Vec<String> {
+        self.supported_ops()
+    }
+
+    fn invoke_os_capability(&self, op: &str, payload: &Value) -> HardwareResponse {
+        self.handle_shell(op, payload)
+    }
+}
+
 // =============================================================================
 // Mobile-Oriented Platform Bridge Design (Android JNI / iOS Swift FFI)
 // =============================================================================
@@ -603,18 +751,135 @@ pub trait MobilePlatformBridge: Send + Sync {
     fn invoke_native_shell(&self, op: &str, payload: &Value) -> HardwareResponse;
 }
 
-/// Adapter that exposes any `MobilePlatformBridge` as both an `OsShellProvider` and a `ConsentProvider`.
+/// Adapter that exposes any `MobilePlatformBridge` as an `OsShellProvider`, `ConsentProvider`,
+/// AND universal `PlatformAdapter` (for Android JNI & iOS Swift thin hosts).
 pub struct MobileShellAdapter<B: MobilePlatformBridge + 'static> {
     bridge: Arc<B>,
     tree: RwLock<RetainedUiTree>,
+    platform: TargetPlatform,
+    lifecycle: AtomicU32,
 }
 
 impl<B: MobilePlatformBridge + 'static> MobileShellAdapter<B> {
     pub fn new(bridge: Arc<B>) -> Self {
+        let lower = bridge.platform_name().to_ascii_lowercase();
+        let platform = if lower.contains("ios") || lower.contains("uikit") || lower.contains("swift") {
+            TargetPlatform::Ios
+        } else {
+            TargetPlatform::Android
+        };
         Self {
             bridge,
             tree: RwLock::new(RetainedUiTree::default()),
+            platform,
+            lifecycle: AtomicU32::new(AppLifecycleState::Foreground as u32),
         }
+    }
+}
+
+impl<B: MobilePlatformBridge + 'static> PlatformAdapter for MobileShellAdapter<B> {
+    fn adapter_id(&self) -> &str {
+        self.bridge.platform_name()
+    }
+
+    fn target_platform(&self) -> TargetPlatform {
+        self.platform
+    }
+
+    fn webview_engine(&self) -> NativeWebViewEngine {
+        match self.platform {
+            TargetPlatform::Ios => NativeWebViewEngine::WKWebView,
+            TargetPlatform::Android => NativeWebViewEngine::AndroidWebView,
+            _ => NativeWebViewEngine::current(),
+        }
+    }
+
+    fn is_headless(&self) -> bool {
+        false
+    }
+
+    fn lifecycle_state(&self) -> AppLifecycleState {
+        AppLifecycleState::from_u32(self.lifecycle.load(Ordering::Acquire))
+            .unwrap_or(AppLifecycleState::Foreground)
+    }
+
+    fn on_lifecycle_event(&self, state: AppLifecycleState) {
+        self.lifecycle.store(state as u32, Ordering::Release);
+        if let Ok(mut tree) = self.tree.write() {
+            tree.push_event(0, "lifecycle", &format!("{:?}", state).to_ascii_lowercase());
+        }
+    }
+
+    fn discover_ui_capabilities(&self) -> Vec<NativeUiCapabilityDescriptor> {
+        let mk = |cap: NativeUiCapability,
+                  native_avail: bool,
+                  prefer_auto: bool,
+                  consent: bool| {
+            NativeUiCapabilityDescriptor {
+                capability: cap,
+                family: cap.family(),
+                native_available: native_avail,
+                prefer_native_in_auto: prefer_auto,
+                html_fallback_available: true,
+                requires_os_consent: consent,
+                fallback_hint: cap.html_fallback_hint().to_string(),
+                notes: None,
+            }
+        };
+        // On Android & iOS, native pickers, share sheets, biometrics, and haptics materially improve UX!
+        vec![
+            mk(NativeUiCapability::DatePicker, true, true, false),
+            mk(NativeUiCapability::TimePicker, true, true, false),
+            mk(NativeUiCapability::DateTimePicker, true, true, false),
+            mk(NativeUiCapability::FilePicker, true, true, false),
+            mk(NativeUiCapability::ShareSheet, true, true, false),
+            mk(NativeUiCapability::BiometricPrompt, true, true, true),
+            mk(NativeUiCapability::Haptics, true, true, false),
+            mk(NativeUiCapability::Notification, true, true, false),
+            mk(NativeUiCapability::CameraPicker, true, true, true),
+            mk(NativeUiCapability::SystemTray, false, false, false),
+        ]
+    }
+
+    fn present_native_ui(&self, req: &NativeUiPresentationRequest) -> HardwareResponse {
+        let res = self.bridge.invoke_native_shell(
+            "ui.present",
+            &json!({
+                "capability": req.capability.as_str(),
+                "strategy": req.strategy,
+                "params": req.params,
+            }),
+        );
+        if res.status != HardwareStatus::Ok {
+            return res;
+        }
+        let outcome = NativeUiPresentationOutcome {
+            capability: req.capability,
+            requested_strategy: req.strategy,
+            resolution: PresentationResolution::NativeAdapter,
+            cancelled: res.data.get("cancelled").and_then(|v| v.as_bool()).unwrap_or(false),
+            value: res.data,
+            fallback_hint: Some(req.capability.html_fallback_hint().to_string()),
+            adapter_id: self.adapter_id().to_string(),
+            platform: self.target_platform(),
+        };
+        HardwareResponse::ok("ui.present", json!(outcome))
+    }
+
+    fn check_os_permission(&self, cap: Capability) -> ConsentState {
+        self.bridge.check_mobile_permission(cap)
+    }
+
+    fn request_os_permission(&self, cap: Capability, rationale: &str) -> ConsentRequestResult {
+        self.bridge.request_mobile_permission(cap, rationale)
+    }
+
+    fn supported_os_ops(&self) -> Vec<String> {
+        self.supported_ops()
+    }
+
+    fn invoke_os_capability(&self, op: &str, payload: &Value) -> HardwareResponse {
+        self.handle_shell(op, payload)
     }
 }
 

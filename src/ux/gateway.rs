@@ -1649,7 +1649,7 @@ impl Handler for HardwareCallHandler {
         res: &mut Response,
         _ctrl: &mut FlowCtrl,
     ) {
-        use crate::hardware::{required_capability_for_op, HardwareRegistry, HardwareStatus};
+        use crate::hardware::{HardwareRegistry, HardwareStatus};
         use crate::iam::capabilities::CapabilitySet;
 
         #[derive(serde::Deserialize)]
@@ -1668,19 +1668,12 @@ impl Handler for HardwareCallHandler {
             }
         };
 
-        let req_cap = required_capability_for_op(&body.op);
         let auth = crate::ux::iam::depot_auth_context(depot);
         let caller_caps = CapabilitySet::from_auth_context(auth.as_ref());
-        if !caller_caps.has(req_cap) {
+        let resp = HardwareRegistry::global().dispatch_authorized(&caller_caps, &body.op, &body.payload);
+        if resp.status == HardwareStatus::PermissionDenied {
             crate::observability::global_metrics().inc_iam_auth_denial();
-            res.status_code(StatusCode::FORBIDDEN);
-            res.render(Json(serde_json::json!({
-                "error": format!("Missing required capability {:?} for '{}'", req_cap, body.op)
-            })));
-            return;
         }
-
-        let resp = HardwareRegistry::global().dispatch(&body.op, &body.payload);
         let code = match resp.status {
             HardwareStatus::Ok => StatusCode::OK,
             HardwareStatus::PermissionDenied | HardwareStatus::ConsentRequired => StatusCode::FORBIDDEN,
