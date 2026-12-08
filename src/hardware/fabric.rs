@@ -1,0 +1,601 @@
+//! Universal Distributed Hardware Capability Fabric
+//!
+//! Architectural contracts (strictly distinct from CPU/GPU compute scheduling):
+//! 1. **Peripheral Ownership Semantics (`PeripheralAccessMode`)**:
+//!    - `Exclusive`: Single active lease (e.g., speaker output, GPIO output pin, UART).
+//!    - `Shared`: Multiple concurrent read/stream leases up to `max_shared_leases` (e.g., sensor, mic).
+//!    - `ExclusiveRadio`: Exclusive local radio controller & pairing state (e.g., Bluetooth adapter).
+//! 2. **Host & OS Supremacy**: A mesh lease coordinates access across nodes, but NEVER overrides
+//!    physical device presence, OS permissions (`ConsentProvider`), user consent, or host revocation.
+//! 3. **General-Purpose ZCZS Binary Device Streaming (`NXDF` v1)**:
+//!    - Fixed 32-byte binary header + raw `Bytes` payload (zero JSON/base64 wrapping).
+//!    - Local session rings backed by `NexusSharedArena` SPSC ring buffers with deterministic
+//!      cleanup (`revoke_owner`) on close, revocation, or disconnect.
+//! 4. **Optional Negotiated Clock Sync**: Pure integer 4-timestamp offset/RTT estimator for
+//!    applications that opt into timing guarantees (never required for ordinary peripheral sessions).
+//! 5. **Driver-Flag Independence**: All capability, lease, authorization, and streaming contracts
+//!    compile unconditionally in `core`. Feature flags (`hw-audio`, `hw-embedded`, `hw-bluetooth`)
+//!    only gate optional OS peripheral discovery probes.
+
+use bytes::{BufMut, Bytes, BytesMut};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::RwLock;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::arena::{NexusSharedArena, RingBufferHandle, TransportMode};
+use crate::hardware::{requires_os_consent, HardwareClass, HardwareDevice};
+use crate::iam::capabilities::Capability;
+
+// =============================================================================
+// 1. Peripheral Ownership & Lease Data Model (Distinct from Compute Slots)
+// =============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeripheralAccessMode {
+    /// Only one active lessee at a time (speakers, GPIO output pins, serial ports).
+    Exclusive,
+    /// Multiple concurrent authorized lessees up to `max_shared_leases` (sensors, authorized mics).
+    Shared,
+    /// Exclusive ownership of a local radio & its pairing state (Bluetooth/BLE controller).
+    ExclusiveRadio,
+}
+
+impl PeripheralAccessMode {
+    pub fn default_for_class(class: HardwareClass) -> Self {
+        match class {
+            HardwareClass::Bluetooth | HardwareClass::Nfc => Self::ExclusiveRadio,
+            HardwareClass::Sensor | HardwareClass::Location | HardwareClass::Power | HardwareClass::SystemInfo => {
+                Self::Shared
+            }
+            _ => Self::Exclusive,
+        }
+    }
+}
+
+/// Map a `HardwareClass` to its required Nexus `Capability` for peripheral leases & sessions.
+pub fn required_capability_for_hardware_class(class: HardwareClass) -> Capability {
+    match class {
+        HardwareClass::Audio => Capability::HwAudio,
+        HardwareClass::Camera => Capability::HwCamera,
+        HardwareClass::Sensor | HardwareClass::Location | HardwareClass::Power => {
+            Capability::HwSensor
+        }
+        HardwareClass::Biometrics => Capability::HwBiometrics,
+        HardwareClass::Gpu => Capability::HwGpu,
+        HardwareClass::OsUi | HardwareClass::Display => Capability::OsUi,
+        HardwareClass::SystemInfo | HardwareClass::Storage | HardwareClass::Network => {
+            Capability::HwInfo
+        }
+        HardwareClass::Bluetooth
+        | HardwareClass::Usb
+        | HardwareClass::Serial
+        | HardwareClass::Gpio
+        | HardwareClass::Nfc => Capability::HwBus,
+    }
+}
+
+/// Mesh-advertised descriptor for a physical peripheral hosted by `node_id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeshPeripheralDescriptor {
+    pub node_id: String,
+    pub device_id: String,
+    pub class: HardwareClass,
+    pub name: String,
+    pub vendor: String,
+    pub access_mode: PeripheralAccessMode,
+    #[serde(default = "default_max_shared")]
+    pub max_shared_leases: u32,
+    pub requires_os_consent: bool,
+    pub available: bool,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub metadata: BTreeMap<String, Value>,
+    pub advertised_at_ms: u64,
+}
+
+fn default_max_shared() -> u32 {
+    8
+}
+
+impl MeshPeripheralDescriptor {
+    pub fn from_hardware_device(node_id: &str, dev: &HardwareDevice, now_ms: u64) -> Self {
+        let cap = required_capability_for_hardware_class(dev.class);
+        let access_mode = dev
+            .metadata
+            .get("access_mode")
+            .and_then(|v| v.as_str())
+            .and_then(|s| match s {
+                "exclusive" => Some(PeripheralAccessMode::Exclusive),
+                "shared" => Some(PeripheralAccessMode::Shared),
+                "exclusive_radio" => Some(PeripheralAccessMode::ExclusiveRadio),
+                _ => None,
+            })
+            .unwrap_or_else(|| PeripheralAccessMode::default_for_class(dev.class));
+        let max_shared = dev
+            .metadata
+            .get("max_shared_leases")
+            .and_then(|v| v.as_u64())
+            .map(|n| n.clamp(1, 64) as u32)
+            .unwrap_or(if access_mode == PeripheralAccessMode::Shared {
+                8
+            } else {
+                1
+            });
+        Self {
+            node_id: node_id.to_string(),
+            device_id: dev.id.clone(),
+            class: dev.class,
+            name: dev.name.clone(),
+            vendor: dev.vendor.clone(),
+            access_mode,
+            max_shared_leases: max_shared,
+            requires_os_consent: requires_os_consent(cap),
+            available: dev.available,
+            capabilities: dev.capabilities.clone(),
+            metadata: dev.metadata.clone(),
+            advertised_at_ms: now_ms,
+        }
+    }
+
+    pub fn catalog_key(&self) -> String {
+        format!("{}/{}", self.node_id, self.device_id)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeripheralLeaseState {
+    Active,
+    Released,
+    RevokedByHost,
+    Disconnected,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeripheralLeaseRecord {
+    pub lease_id: String,
+    pub node_id: String,
+    pub device_id: String,
+    pub lessee_id: String,
+    pub access_mode: PeripheralAccessMode,
+    pub fencing_epoch: u64,
+    pub expires_at_ms: u64,
+    pub state: PeripheralLeaseState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoke_reason: Option<String>,
+    /// True ONLY when the application explicitly negotiated mesh clock sync for this session.
+    #[serde(default)]
+    pub clock_sync_enabled: bool,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+    pub committed_index: u64,
+}
+
+// =============================================================================
+// 2. ZCZS General-Purpose Binary Device Streaming Protocol (`NXDF` v1)
+// =============================================================================
+
+pub const DEVICE_FRAME_MAGIC: [u8; 4] = *b"NXDF";
+pub const DEVICE_FRAME_VERSION: u16 = 1;
+pub const DEVICE_FRAME_FLAG_HAS_MESH_TS: u32 = 1 << 0;
+
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceFrameKind {
+    Data = 1,
+    Control = 2,
+    ClockPing = 3,
+    ClockPong = 4,
+    EndOfStream = 5,
+}
+
+impl DeviceFrameKind {
+    pub fn from_u16(v: u16) -> Option<Self> {
+        match v {
+            1 => Some(Self::Data),
+            2 => Some(Self::Control),
+            3 => Some(Self::ClockPing),
+            4 => Some(Self::ClockPong),
+            5 => Some(Self::EndOfStream),
+            _ => None,
+        }
+    }
+}
+
+/// Fixed 32-byte binary header for zero-copy device stream frames (audio PCM, camera frames,
+/// BLE GATT notifications, sensor packets, GPIO pin masks, serial bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeviceFrameHeader {
+    pub magic: [u8; 4],
+    pub version: u16,
+    pub kind: u16,
+    pub flags: u32,
+    pub payload_len: u32,
+    pub seq: u64,
+    pub mesh_timestamp_ns: u64,
+}
+
+impl DeviceFrameHeader {
+    pub const SIZE: usize = 32;
+
+    pub fn to_le_bytes(self) -> [u8; Self::SIZE] {
+        let mut out = [0u8; Self::SIZE];
+        out[0..4].copy_from_slice(&self.magic);
+        out[4..6].copy_from_slice(&self.version.to_le_bytes());
+        out[6..8].copy_from_slice(&self.kind.to_le_bytes());
+        out[8..12].copy_from_slice(&self.flags.to_le_bytes());
+        out[12..16].copy_from_slice(&self.payload_len.to_le_bytes());
+        out[16..24].copy_from_slice(&self.seq.to_le_bytes());
+        out[24..32].copy_from_slice(&self.mesh_timestamp_ns.to_le_bytes());
+        out
+    }
+
+    pub fn from_le_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < Self::SIZE {
+            return None;
+        }
+        Some(Self {
+            magic: [bytes[0], bytes[1], bytes[2], bytes[3]],
+            version: u16::from_le_bytes([bytes[4], bytes[5]]),
+            kind: u16::from_le_bytes([bytes[6], bytes[7]]),
+            flags: u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
+            payload_len: u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]),
+            seq: u64::from_le_bytes(bytes[16..24].try_into().ok()?),
+            mesh_timestamp_ns: u64::from_le_bytes(bytes[24..32].try_into().ok()?),
+        })
+    }
+}
+
+/// Encode a ZCZS `NXDF` v1 binary frame with zero base64 or JSON serialization.
+pub fn encode_device_frame(
+    kind: DeviceFrameKind,
+    seq: u64,
+    mesh_timestamp_ns: Option<u64>,
+    payload: &[u8],
+) -> Bytes {
+    let flags = if mesh_timestamp_ns.is_some() {
+        DEVICE_FRAME_FLAG_HAS_MESH_TS
+    } else {
+        0
+    };
+    let hdr = DeviceFrameHeader {
+        magic: DEVICE_FRAME_MAGIC,
+        version: DEVICE_FRAME_VERSION,
+        kind: kind as u16,
+        flags,
+        payload_len: payload.len() as u32,
+        seq,
+        mesh_timestamp_ns: mesh_timestamp_ns.unwrap_or(0),
+    };
+    let mut buf = BytesMut::with_capacity(DeviceFrameHeader::SIZE + payload.len());
+    buf.put_slice(&hdr.to_le_bytes());
+    buf.put_slice(payload);
+    buf.freeze()
+}
+
+/// Zero-copy borrowed decode of an `NXDF` v1 binary frame.
+pub fn decode_device_frame_borrowed(raw: &[u8]) -> Result<(DeviceFrameHeader, &[u8]), String> {
+    let hdr = DeviceFrameHeader::from_le_bytes(raw)
+        .ok_or_else(|| "Truncated NXDF device frame header".to_string())?;
+    if hdr.magic != DEVICE_FRAME_MAGIC {
+        return Err("Invalid NXDF device frame magic".to_string());
+    }
+    if hdr.version != DEVICE_FRAME_VERSION {
+        return Err(format!(
+            "Unsupported NXDF device frame version {}",
+            hdr.version
+        ));
+    }
+    let end = DeviceFrameHeader::SIZE
+        .checked_add(hdr.payload_len as usize)
+        .ok_or_else(|| "NXDF payload length overflow".to_string())?;
+    if raw.len() < end {
+        return Err(format!(
+            "Truncated NXDF payload (needed {} bytes, have {})",
+            end,
+            raw.len()
+        ));
+    }
+    Ok((hdr, &raw[DeviceFrameHeader::SIZE..end]))
+}
+
+// =============================================================================
+// 3. Optional Negotiated Mesh Clock Offset Estimator (NTP/PTP 4-Timestamp)
+// =============================================================================
+
+pub fn now_unix_ns() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos().min(u64::MAX as u128) as u64)
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClockSyncEstimate {
+    /// Estimated clock offset to add to local clock to match coordinator clock (`(t2-t1 + t3-t4) / 2`).
+    pub offset_ns: i64,
+    /// Measured network round-trip time excluding remote processing (`(t4-t1) - (t3-t2)`).
+    pub rtt_ns: u64,
+}
+
+/// Compute clock offset & RTT from a standard 4-timestamp exchange (`t1` client send,
+/// `t2` server receive, `t3` server send, `t4` client receive).
+pub fn estimate_clock_offset_ns(t1: u64, t2: u64, t3: u64, t4: u64) -> ClockSyncEstimate {
+    let d1 = (t2 as i128) - (t1 as i128);
+    let d2 = (t3 as i128) - (t4 as i128);
+    let offset = ((d1 + d2) / 2).clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+    let total = (t4 as i128).saturating_sub(t1 as i128);
+    let remote = (t3 as i128).saturating_sub(t2 as i128);
+    let rtt = (total - remote).max(0) as u64;
+    ClockSyncEstimate {
+        offset_ns: offset,
+        rtt_ns: rtt,
+    }
+}
+
+// =============================================================================
+// 4. Local Host Device Session Manager (`NexusSharedArena` SPSC Ring Backed)
+// =============================================================================
+
+struct ActiveDeviceSession {
+    lease_id: String,
+    device_id: String,
+    fencing_epoch: u64,
+    owner_tag: String,
+    arena_ring: Option<RingBufferHandle>,
+    frames_in: u64,
+    bytes_in: u64,
+    /// Bounded fallback queue when ring is not attached or drained over HTTP mesh pull.
+    queued_frames: VecDeque<Bytes>,
+}
+
+/// Manages active local peripheral streaming sessions on a host node with deterministic
+/// `NexusSharedArena` ring allocation and cleanup on release, host revocation, or disconnect.
+#[derive(Default)]
+pub struct LocalDeviceSessionManager {
+    sessions: RwLock<BTreeMap<String, ActiveDeviceSession>>,
+}
+
+impl LocalDeviceSessionManager {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn ensure_session(
+        &self,
+        lease_id: &str,
+        device_id: &str,
+        fencing_epoch: u64,
+    ) -> Result<(), String> {
+        let mut map = self
+            .sessions
+            .write()
+            .map_err(|_| "Device session map lock poisoned".to_string())?;
+        if let Some(existing) = map.get(lease_id) {
+            if existing.fencing_epoch == fencing_epoch {
+                return Ok(());
+            }
+            // Stale epoch -> tear down old session first!
+            NexusSharedArena::global().revoke_owner(&existing.owner_tag);
+        }
+        let owner_tag = format!("dev-session:{}:e{}", lease_id, fencing_epoch);
+        let arena_ring = NexusSharedArena::global()
+            .alloc_ring(&owner_tag, device_id, 64 * 1024, TransportMode::PortableCopy)
+            .ok()
+            .map(|d| d.handle);
+        map.insert(
+            lease_id.to_string(),
+            ActiveDeviceSession {
+                lease_id: lease_id.to_string(),
+                device_id: device_id.to_string(),
+                fencing_epoch,
+                owner_tag,
+                arena_ring,
+                frames_in: 0,
+                bytes_in: 0,
+                queued_frames: VecDeque::new(),
+            },
+        );
+        Ok(())
+    }
+
+    /// Push a validated raw `NXDF` binary frame into the session's `NexusSharedArena` SPSC ring
+    /// and bounded read queue (zero JSON conversion!).
+    pub fn push_frame(
+        &self,
+        lease_id: &str,
+        device_id: &str,
+        fencing_epoch: u64,
+        raw_frame: Bytes,
+    ) -> Result<(u64, u64, bool), String> {
+        let (_hdr, _payload) = decode_device_frame_borrowed(&raw_frame)?;
+        self.ensure_session(lease_id, device_id, fencing_epoch)?;
+
+        let mut map = self
+            .sessions
+            .write()
+            .map_err(|_| "Device session map lock poisoned".to_string())?;
+        let sess = map
+            .get_mut(lease_id)
+            .ok_or_else(|| format!("Device session '{}' not found", lease_id))?;
+
+        let mut wrote_arena = false;
+        if let Some(handle) = sess.arena_ring {
+            if let Ok(ring) = NexusSharedArena::global().get_ring(handle, Some(&sess.owner_tag)) {
+                let len_hdr = (raw_frame.len() as u32).to_le_bytes();
+                let mut framed = Vec::with_capacity(4 + raw_frame.len());
+                framed.extend_from_slice(&len_hdr);
+                framed.extend_from_slice(&raw_frame);
+                wrote_arena = ring.write(&framed).is_ok();
+            }
+        }
+        if sess.queued_frames.len() >= 256 {
+            sess.queued_frames.pop_front();
+        }
+        sess.frames_in += 1;
+        sess.bytes_in += raw_frame.len() as u64;
+        sess.queued_frames.push_back(raw_frame);
+        Ok((sess.frames_in, sess.bytes_in, wrote_arena))
+    }
+
+    /// Drain the next raw `NXDF` binary frame from the session (zero-copy `Bytes` ownership transfer).
+    pub fn pop_frame(&self, lease_id: &str) -> Option<Bytes> {
+        let mut map = self.sessions.write().ok()?;
+        let sess = map.get_mut(lease_id)?;
+        sess.queued_frames.pop_front()
+    }
+
+    /// Deterministic teardown on lease release, host consent revocation, or hardware disconnect.
+    pub fn close_session(&self, lease_id: &str) -> bool {
+        let removed = self
+            .sessions
+            .write()
+            .ok()
+            .and_then(|mut m| m.remove(lease_id));
+        if let Some(sess) = removed {
+            NexusSharedArena::global().revoke_owner(&sess.owner_tag);
+            let _ = (&sess.lease_id, &sess.device_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn active_session_count(&self) -> usize {
+        self.sessions.read().map(|m| m.len()).unwrap_or(0)
+    }
+}
+
+// =============================================================================
+// 5. Feature-Gated Local OS Peripheral Discovery Probes (0 New Crates in `core`)
+// =============================================================================
+
+/// Probe real host physical peripherals enabled by feature flags (`hw-audio`, `hw-embedded`,
+/// `hw-bluetooth`) without adding external crates to `core`. Always safe/non-blocking.
+pub fn probe_local_os_peripherals() -> Vec<HardwareDevice> {
+    #[allow(unused_mut)]
+    let mut out = Vec::new();
+    let os = std::env::consts::OS.to_string();
+    let arch = std::env::consts::ARCH.to_string();
+
+    #[cfg(feature = "hw-audio")]
+    {
+        #[cfg(target_os = "linux")]
+        if let Ok(cards) = std::fs::read_to_string("/proc/asound/cards") {
+            for line in cards.lines() {
+                let trimmed = line.trim();
+                if let Some((idx_s, rest)) = trimmed.split_once(' ') {
+                    if idx_s.chars().all(|c| c.is_ascii_digit()) && !idx_s.is_empty() {
+                        out.push(HardwareDevice {
+                            id: format!("audio:alsa:{}", idx_s),
+                            class: HardwareClass::Audio,
+                            name: rest.trim().to_string(),
+                            vendor: "linux-alsa".into(),
+                            os: os.clone(),
+                            arch: arch.clone(),
+                            available: true,
+                            capabilities: vec!["audio.playback".into(), "audio.capture".into()],
+                            metadata: BTreeMap::from([(
+                                "access_mode".into(),
+                                serde_json::json!("exclusive"),
+                            )]),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "hw-embedded")]
+    {
+        #[cfg(target_os = "linux")]
+        if let Ok(entries) = std::fs::read_dir("/dev") {
+            for ent in entries.flatten() {
+                let fname = ent.file_name().to_string_lossy().to_string();
+                if fname.starts_with("gpiochip") {
+                    out.push(HardwareDevice {
+                        id: format!("gpio:{}", fname),
+                        class: HardwareClass::Gpio,
+                        name: format!("Linux GPIO Controller ({})", fname),
+                        vendor: "linux-gpio".into(),
+                        os: os.clone(),
+                        arch: arch.clone(),
+                        available: true,
+                        capabilities: vec!["gpio.read".into(), "gpio.write".into()],
+                        metadata: BTreeMap::from([
+                            ("device_path".into(), serde_json::json!(format!("/dev/{}", fname))),
+                            ("access_mode".into(), serde_json::json!("exclusive")),
+                        ]),
+                    });
+                } else if fname.starts_with("i2c-") || fname.starts_with("spidev") {
+                    out.push(HardwareDevice {
+                        id: format!("bus:{}", fname),
+                        class: HardwareClass::Gpio,
+                        name: format!("Linux Embedded Bus ({})", fname),
+                        vendor: "linux-bus".into(),
+                        os: os.clone(),
+                        arch: arch.clone(),
+                        available: true,
+                        capabilities: vec!["bus.transfer".into()],
+                        metadata: BTreeMap::from([
+                            ("device_path".into(), serde_json::json!(format!("/dev/{}", fname))),
+                            ("access_mode".into(), serde_json::json!("exclusive")),
+                        ]),
+                    });
+                } else if fname.starts_with("ttyUSB")
+                    || fname.starts_with("ttyACM")
+                    || fname.starts_with("ttyAMA")
+                {
+                    out.push(HardwareDevice {
+                        id: format!("serial:{}", fname),
+                        class: HardwareClass::Serial,
+                        name: format!("Serial Port ({})", fname),
+                        vendor: "linux-serial".into(),
+                        os: os.clone(),
+                        arch: arch.clone(),
+                        available: true,
+                        capabilities: vec!["serial.io".into()],
+                        metadata: BTreeMap::from([
+                            ("device_path".into(), serde_json::json!(format!("/dev/{}", fname))),
+                            ("access_mode".into(), serde_json::json!("exclusive")),
+                        ]),
+                    });
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "hw-bluetooth")]
+    {
+        #[cfg(target_os = "linux")]
+        if let Ok(entries) = std::fs::read_dir("/sys/class/bluetooth") {
+            for ent in entries.flatten() {
+                let fname = ent.file_name().to_string_lossy().to_string();
+                if fname.starts_with("hci") {
+                    out.push(HardwareDevice {
+                        id: format!("bt:{}", fname),
+                        class: HardwareClass::Bluetooth,
+                        name: format!("Bluetooth Controller ({})", fname),
+                        vendor: "linux-bluez".into(),
+                        os: os.clone(),
+                        arch: arch.clone(),
+                        available: true,
+                        capabilities: vec!["bluetooth.scan".into(), "bluetooth.gatt".into()],
+                        metadata: BTreeMap::from([(
+                            "access_mode".into(),
+                            serde_json::json!("exclusive_radio"),
+                        )]),
+                    });
+                }
+            }
+        }
+    }
+
+    let _ = (&os, &arch);
+    out
+}

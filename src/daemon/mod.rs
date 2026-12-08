@@ -24,6 +24,7 @@
 
 pub mod client;
 pub mod compute_econ;
+pub mod device_fabric;
 pub mod econ_ops;
 pub mod fabric;
 pub mod host_guard;
@@ -648,6 +649,10 @@ pub struct DaemonState {
     pub storage_replication_factor: usize,
     /// Workstream 4: Node-local WireGuard PQ overlay state (X25519 + X-Wing/ML-KEM-1024 PSK rotation).
     pub overlay: Arc<RwLock<mesh_overlay::LocalOverlayState>>,
+    /// Per-node isolated HardwareRegistry (local physical peripherals + live OS consent provider).
+    pub hardware: Arc<crate::hardware::HardwareRegistry>,
+    /// Per-node ZCZS `NexusSharedArena`-backed binary device session manager.
+    pub device_sessions: Arc<crate::hardware::fabric::LocalDeviceSessionManager>,
 }
 
 impl DaemonState {
@@ -3630,6 +3635,43 @@ pub fn build_daemon_router(state: Arc<DaemonState>) -> Router {
             Router::with_path("/mesh/v1/workloads/checkpoint")
                 .post(fabric::mesh_workload_checkpoint),
         )
+        // Universal Distributed Hardware Capability Fabric (API + internal ZCZS binary mesh plane)
+        .push(
+            Router::with_path("/api/v1/devices/advertise")
+                .post(device_fabric::api_devices_advertise),
+        )
+        .push(Router::with_path("/api/v1/devices").get(device_fabric::api_devices_list))
+        .push(
+            Router::with_path("/api/v1/devices/leases")
+                .post(device_fabric::api_devices_acquire_lease)
+                .get(device_fabric::api_devices_list_leases),
+        )
+        .push(
+            Router::with_path("/api/v1/devices/leases/{lease_id}")
+                .delete(device_fabric::api_devices_release_lease),
+        )
+        .push(
+            Router::with_path("/api/v1/devices/sessions/{lease_id}/frames")
+                .post(device_fabric::api_device_session_push_frame)
+                .get(device_fabric::api_device_session_pop_frame),
+        )
+        .push(
+            Router::with_path("/api/v1/devices/clock-sync")
+                .get(device_fabric::api_devices_clock_sync),
+        )
+        .push(
+            Router::with_path("/mesh/v1/devices/{device_id}/preflight")
+                .get(device_fabric::mesh_device_preflight),
+        )
+        .push(
+            Router::with_path("/mesh/v1/devices/sessions/{lease_id}/frames")
+                .post(device_fabric::mesh_device_session_push_frame)
+                .get(device_fabric::mesh_device_session_pop_frame),
+        )
+        .push(
+            Router::with_path("/mesh/v1/devices/sessions/{lease_id}/close")
+                .post(device_fabric::mesh_device_session_close),
+        )
 }
 
 /// Build the initial list of `KeyRegistryEntry` records from `cluster.json` for OpenRaft bootstrap.
@@ -4145,6 +4187,8 @@ pub async fn spawn_node_daemon(cfg: NodeDaemonConfig) -> Result<SpawnedDaemonHan
             cfg.stun_endpoint.clone(),
             cfg.overlay_pq_kem,
         )?)),
+        hardware: Arc::new(crate::hardware::HardwareRegistry::new()),
+        device_sessions: Arc::new(crate::hardware::fabric::LocalDeviceSessionManager::new()),
     });
 
     // Best-effort background publication of local WireGuard PQ overlay metadata into OpenRaft

@@ -590,6 +590,30 @@ pub enum NexusRaftCommand {
         node_id: String,
         draining: bool,
     },
+    /// Distributed Hardware Capability Fabric: Advertise or update a node's physical peripherals.
+    PublishNodePeripherals {
+        node_id: String,
+        peripherals: Vec<crate::hardware::fabric::MeshPeripheralDescriptor>,
+    },
+    /// Distributed Hardware Capability Fabric: Acquire a fenced peripheral lease (strictly distinct from compute slots).
+    AcquirePeripheralLease {
+        lease_id: String,
+        node_id: String,
+        device_id: String,
+        lessee_id: String,
+        requested_mode: crate::hardware::fabric::PeripheralAccessMode,
+        ttl_ms: u64,
+        clock_sync_enabled: bool,
+        timestamp_ms: u64,
+    },
+    /// Distributed Hardware Capability Fabric: Release, host-revoke, or mark a peripheral lease disconnected.
+    ReleasePeripheralLease {
+        lease_id: String,
+        reason: String,
+        host_revoked: bool,
+        disconnected: bool,
+        timestamp_ms: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -708,6 +732,23 @@ pub enum NexusRaftResponse {
     NodeDrainUpdated {
         node_id: String,
         draining: bool,
+        committed_index: u64,
+    },
+    PeripheralsPublished {
+        node_id: String,
+        count: usize,
+        committed_index: u64,
+    },
+    PeripheralLeaseAcquired {
+        lease_id: String,
+        node_id: String,
+        device_id: String,
+        fencing_epoch: u64,
+        committed_index: u64,
+    },
+    PeripheralLeaseReleased {
+        lease_id: String,
+        state: crate::hardware::fabric::PeripheralLeaseState,
         committed_index: u64,
     },
     Rejected {
@@ -899,6 +940,15 @@ pub struct NexusAppliedState {
     /// Workstream 7: Nodes marked draining (excluded from new workload placements).
     #[serde(default)]
     pub drained_nodes: BTreeSet<String>,
+    /// Distributed Hardware Capability Fabric: Mesh-advertised physical peripherals (`"{node_id}/{device_id}"`).
+    #[serde(default)]
+    pub mesh_peripherals: BTreeMap<String, crate::hardware::fabric::MeshPeripheralDescriptor>,
+    /// Distributed Hardware Capability Fabric: Fenced peripheral leases (strictly separate from compute slots).
+    #[serde(default)]
+    pub peripheral_leases: BTreeMap<String, crate::hardware::fabric::PeripheralLeaseRecord>,
+    /// Monotonic per-peripheral fencing epochs (`"{node_id}/{device_id}" -> epoch`).
+    #[serde(default)]
+    pub peripheral_fencing_epochs: BTreeMap<String, u64>,
 }
 
 impl NexusAppliedState {
@@ -1770,6 +1820,191 @@ impl NexusAppliedState {
                 NexusRaftResponse::NodeDrainUpdated {
                     node_id: node_id.clone(),
                     draining: *draining,
+                    committed_index: log_index,
+                }
+            }
+            NexusRaftCommand::PublishNodePeripherals {
+                node_id,
+                peripherals,
+            } => {
+                // Remove stale peripheral entries for `node_id` that disappeared on hardware unplug
+                let mut present_keys = BTreeSet::new();
+                for p in peripherals {
+                    if p.node_id == *node_id {
+                        let key = p.catalog_key();
+                        present_keys.insert(key.clone());
+                        self.mesh_peripherals.insert(key, p.clone());
+                    }
+                }
+                let prefix = format!("{}/", node_id);
+                let stale_keys: Vec<String> = self
+                    .mesh_peripherals
+                    .keys()
+                    .filter(|k| k.starts_with(&prefix) && !present_keys.contains(*k))
+                    .cloned()
+                    .collect();
+                for sk in stale_keys {
+                    self.mesh_peripherals.remove(&sk);
+                }
+                // Automatically transition active leases on disconnected/unavailable peripherals!
+                for lease in self.peripheral_leases.values_mut() {
+                    if lease.node_id == *node_id
+                        && lease.state == crate::hardware::fabric::PeripheralLeaseState::Active
+                    {
+                        let key = format!("{}/{}", lease.node_id, lease.device_id);
+                        let still_avail = self
+                            .mesh_peripherals
+                            .get(&key)
+                            .is_some_and(|p| p.available);
+                        if !still_avail {
+                            lease.state =
+                                crate::hardware::fabric::PeripheralLeaseState::Disconnected;
+                            lease.revoke_reason =
+                                Some("Host peripheral disappeared or became unavailable".into());
+                        }
+                    }
+                }
+                NexusRaftResponse::PeripheralsPublished {
+                    node_id: node_id.clone(),
+                    count: present_keys.len(),
+                    committed_index: log_index,
+                }
+            }
+            NexusRaftCommand::AcquirePeripheralLease {
+                lease_id,
+                node_id,
+                device_id,
+                lessee_id,
+                requested_mode,
+                ttl_ms,
+                clock_sync_enabled,
+                timestamp_ms,
+            } => {
+                use crate::hardware::fabric::{
+                    PeripheralAccessMode, PeripheralLeaseRecord, PeripheralLeaseState,
+                };
+                let key = format!("{}/{}", node_id, device_id);
+                let Some(periph) = self.mesh_peripherals.get(&key) else {
+                    return NexusRaftResponse::Rejected {
+                        reason: format!("Peripheral '{}' not found in mesh catalog", key),
+                    };
+                };
+                if !periph.available {
+                    return NexusRaftResponse::Rejected {
+                        reason: format!("Peripheral '{}' is currently unavailable", key),
+                    };
+                }
+                if self.peripheral_leases.contains_key(lease_id) {
+                    return NexusRaftResponse::Rejected {
+                        reason: format!("Peripheral lease '{}' already exists", lease_id),
+                    };
+                }
+                // Enforce access mode compatibility (`Exclusive` / `ExclusiveRadio` vs `Shared`)
+                if periph.access_mode != PeripheralAccessMode::Shared
+                    && *requested_mode == PeripheralAccessMode::Shared
+                {
+                    return NexusRaftResponse::Rejected {
+                        reason: format!(
+                            "Peripheral '{}' requires {:?} access (Shared not permitted)",
+                            key, periph.access_mode
+                        ),
+                    };
+                }
+                // Count active, unexpired leases on this peripheral
+                let active_leases: Vec<&PeripheralLeaseRecord> = self
+                    .peripheral_leases
+                    .values()
+                    .filter(|l| {
+                        l.node_id == *node_id
+                            && l.device_id == *device_id
+                            && l.state == PeripheralLeaseState::Active
+                            && l.expires_at_ms > *timestamp_ms
+                    })
+                    .collect();
+
+                if !active_leases.is_empty() {
+                    let any_exclusive = active_leases
+                        .iter()
+                        .any(|l| l.access_mode != PeripheralAccessMode::Shared);
+                    if any_exclusive
+                        || *requested_mode != PeripheralAccessMode::Shared
+                        || periph.access_mode != PeripheralAccessMode::Shared
+                    {
+                        return NexusRaftResponse::Rejected {
+                            reason: format!(
+                                "Peripheral '{}' already has an active exclusive/radio lease",
+                                key
+                            ),
+                        };
+                    }
+                    if active_leases.len() >= periph.max_shared_leases.max(1) as usize {
+                        return NexusRaftResponse::Rejected {
+                            reason: format!(
+                                "Peripheral '{}' reached max shared leases ({})",
+                                key, periph.max_shared_leases
+                            ),
+                        };
+                    }
+                }
+
+                let next_epoch = self
+                    .peripheral_fencing_epochs
+                    .get(&key)
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_add(1);
+                self.peripheral_fencing_epochs.insert(key, next_epoch);
+
+                let record = PeripheralLeaseRecord {
+                    lease_id: lease_id.clone(),
+                    node_id: node_id.clone(),
+                    device_id: device_id.clone(),
+                    lessee_id: lessee_id.clone(),
+                    access_mode: *requested_mode,
+                    fencing_epoch: next_epoch,
+                    expires_at_ms: timestamp_ms.saturating_add((*ttl_ms).clamp(1_000, 3_600_000)),
+                    state: PeripheralLeaseState::Active,
+                    revoke_reason: None,
+                    clock_sync_enabled: *clock_sync_enabled,
+                    created_at_ms: *timestamp_ms,
+                    updated_at_ms: *timestamp_ms,
+                    committed_index: log_index,
+                };
+                self.peripheral_leases.insert(lease_id.clone(), record);
+                NexusRaftResponse::PeripheralLeaseAcquired {
+                    lease_id: lease_id.clone(),
+                    node_id: node_id.clone(),
+                    device_id: device_id.clone(),
+                    fencing_epoch: next_epoch,
+                    committed_index: log_index,
+                }
+            }
+            NexusRaftCommand::ReleasePeripheralLease {
+                lease_id,
+                reason,
+                host_revoked,
+                disconnected,
+                timestamp_ms,
+            } => {
+                use crate::hardware::fabric::PeripheralLeaseState;
+                let Some(lease) = self.peripheral_leases.get_mut(lease_id) else {
+                    return NexusRaftResponse::Rejected {
+                        reason: format!("Peripheral lease '{}' not found", lease_id),
+                    };
+                };
+                let new_state = if *disconnected {
+                    PeripheralLeaseState::Disconnected
+                } else if *host_revoked {
+                    PeripheralLeaseState::RevokedByHost
+                } else {
+                    PeripheralLeaseState::Released
+                };
+                lease.state = new_state;
+                lease.revoke_reason = Some(reason.clone());
+                lease.updated_at_ms = *timestamp_ms;
+                NexusRaftResponse::PeripheralLeaseReleased {
+                    lease_id: lease_id.clone(),
+                    state: new_state,
                     committed_index: log_index,
                 }
             }

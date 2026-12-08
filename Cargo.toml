@@ -165,6 +165,16 @@ ops-all = ["ops-shell", "ops-k8s", "ops-gpu"]
 gui-webview = ["dep:wry", "dep:tao"]
 gui-all = ["gui-webview"]
 
+# =============================================================================
+# Domain 8: Feature-Gated Local OS Hardware Driver Probes (0 extra crates in `core`)
+# Note: Capability, authorization, peripheral lease, and ZCZS session contracts are
+# unconditionally compiled in `core` and independent of these driver flags.
+# =============================================================================
+hw-audio = []
+hw-embedded = []
+hw-bluetooth = []
+hw-all = ["hw-audio", "hw-embedded", "hw-bluetooth"]
+
 [dependencies]
 # 1. The Mind (100% MIT-licensed embedded nexus-db — all features controlled strictly via `db-*` flags)
 nexus-db = { path = "crates/nexus-db", default-features = false }

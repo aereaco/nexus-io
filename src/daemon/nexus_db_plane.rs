@@ -832,6 +832,53 @@ pub fn sync_system_tables_to_nexus_db(st: &Arc<DaemonState>) {
             ],
         );
     }
+    for (k, p) in &applied.mesh_peripherals {
+        let _ = db.query_scoped(
+            "nexus",
+            "system",
+            "UPSERT type::record('sys_peripherals', $id) SET
+                node_id = $node,
+                device_id = $dev,
+                class = $class,
+                name = $name,
+                access_mode = $mode,
+                available = $avail;",
+            vec![
+                ("id".into(), DbValue::String(k.clone())),
+                ("node".into(), DbValue::String(p.node_id.clone())),
+                ("dev".into(), DbValue::String(p.device_id.clone())),
+                ("class".into(), DbValue::String(format!("{:?}", p.class))),
+                ("name".into(), DbValue::String(p.name.clone())),
+                ("mode".into(), DbValue::String(format!("{:?}", p.access_mode))),
+                ("avail".into(), DbValue::Bool(p.available)),
+            ],
+        );
+    }
+    for l in applied.peripheral_leases.values() {
+        let _ = db.query_scoped(
+            "nexus",
+            "system",
+            "UPSERT type::record('sys_peripheral_leases', $id) SET
+                lease_id = $id,
+                node_id = $node,
+                device_id = $dev,
+                lessee_id = $lessee,
+                access_mode = $mode,
+                fencing_epoch = $epoch,
+                state = $state,
+                clock_sync_enabled = $csync;",
+            vec![
+                ("id".into(), DbValue::String(l.lease_id.clone())),
+                ("node".into(), DbValue::String(l.node_id.clone())),
+                ("dev".into(), DbValue::String(l.device_id.clone())),
+                ("lessee".into(), DbValue::String(l.lessee_id.clone())),
+                ("mode".into(), DbValue::String(format!("{:?}", l.access_mode))),
+                ("epoch".into(), DbValue::Int(l.fencing_epoch as i64)),
+                ("state".into(), DbValue::String(format!("{:?}", l.state))),
+                ("csync".into(), DbValue::Bool(l.clock_sync_enabled)),
+            ],
+        );
+    }
 }
 
 // =============================================================================
