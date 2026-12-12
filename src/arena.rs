@@ -436,7 +436,9 @@ impl OsSharedMemoryMapping {
                 bytes_to_map: usize,
             ) -> *mut std::ffi::c_void;
             fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+            fn GetLastError() -> u32;
         }
+        const ERROR_ALREADY_EXISTS: u32 = 183;
 
         if len == 0 {
             return Err(ArenaError::InvalidCapacity);
@@ -456,6 +458,12 @@ impl OsSharedMemoryMapping {
         };
         if handle.is_null() {
             return Err(ArenaError::UnsupportedTransport);
+        }
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            unsafe {
+                CloseHandle(handle);
+            }
+            return Err(ArenaError::Busy);
         }
         let view = unsafe { MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, len) };
         if view.is_null() {
@@ -621,37 +629,150 @@ impl ArenaRegion {
     }
 }
 
+/// Versioned, cache-line-isolated cross-process SPSC ring header placed at offset `0..192`
+/// of an OS shared-memory mapping (or boxed heap backing for `PortableCopy`).
+///
+/// Cross-process atomic contract:
+/// - Requires lock-free 32-bit and 64-bit atomics (`target_has_atomic = "32"` and `"64"`).
+/// - Requires cache-coherent shared virtual memory mappings (`MAP_SHARED` / `MapViewOfFile`).
+/// - Creator writes immutable fields and zeroes cursors BEFORE `Release`-storing `init_state = 1`.
+/// - Attacher `Acquire`-loads `init_state == 1` and validates `magic`, `version`, `header_size`,
+///   `data_capacity`, `data_mask`, and non-revoked `lifecycle_gate` before accessing data bytes.
+/// - Producer (`write_pos`, `producer_active`) and consumer (`read_pos`, `consumer_active`) live
+///   on separate 64-byte cache lines to prevent false sharing across CPU cores and OS processes.
+pub const SHM_RING_MAGIC: [u8; 4] = *b"NXSR";
+pub const SHM_RING_VERSION: u32 = 1;
+pub const SHM_RING_HEADER_SIZE: usize = 192;
+const SHM_INIT_UNINIT: u32 = 0;
+const SHM_INIT_READY: u32 = 1;
+const SHM_INIT_REVOKED: u32 = 2;
+
+#[repr(C, align(64))]
+pub struct ShmRingHeader {
+    // Cache line 0 (0..64): Immutable descriptor + initialization & revocation state
+    pub magic: [u8; 4],
+    pub version: u32,
+    pub header_size: u32,
+    pub init_state: AtomicU32,
+    pub data_capacity: u64,
+    pub data_mask: u64,
+    pub creator_pid: u32,
+    pub producer_pid: AtomicU32,
+    pub consumer_pid: AtomicU32,
+    pub reserved_0: u32,
+    pub lifecycle_gate: AtomicU64,
+    pub _pad0: [u8; 8],
+
+    // Cache line 1 (64..128): Producer-hot synchronization state
+    pub write_pos: AtomicU64,
+    pub producer_active: AtomicU32,
+    pub _pad1: [u8; 52],
+
+    // Cache line 2 (128..192): Consumer-hot synchronization state
+    pub read_pos: AtomicU64,
+    pub consumer_active: AtomicU32,
+    pub _pad2: [u8; 52],
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<ShmRingHeader>() == SHM_RING_HEADER_SIZE);
+    assert!(std::mem::align_of::<ShmRingHeader>() == 64);
+    assert!(cfg!(target_has_atomic = "32"));
+    assert!(cfg!(target_has_atomic = "64"));
+};
+
+struct ShmOpGuard<'a> {
+    gate: &'a AtomicU64,
+}
+
+impl Drop for ShmOpGuard<'_> {
+    fn drop(&mut self) {
+        self.gate.fetch_sub(1, Ordering::Release);
+    }
+}
+
+#[inline]
+fn try_enter_shm_gate(gate: &AtomicU64) -> Result<ShmOpGuard<'_>, ArenaError> {
+    let mut cur = gate.load(Ordering::Relaxed);
+    loop {
+        if (cur & REVOKED_BIT) != 0 {
+            return Err(ArenaError::Revoked);
+        }
+        if (cur & ACTIVE_MASK) == ACTIVE_MASK {
+            return Err(ArenaError::Busy);
+        }
+        match gate.compare_exchange_weak(cur, cur + 1, Ordering::Acquire, Ordering::Relaxed) {
+            Ok(_) => return Ok(ShmOpGuard { gate }),
+            Err(next) => cur = next,
+        }
+    }
+}
+
+struct ShmSideGuard<'a> {
+    active: &'a AtomicU32,
+    pid_slot: &'a AtomicU32,
+}
+
+impl<'a> ShmSideGuard<'a> {
+    #[inline]
+    fn try_acquire(active: &'a AtomicU32, pid_slot: &'a AtomicU32) -> Result<Self, ArenaError> {
+        active
+            .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+            .map_err(|_| ArenaError::Busy)?;
+        pid_slot.store(std::process::id(), Ordering::Release);
+        Ok(Self { active, pid_slot })
+    }
+}
+
+impl Drop for ShmSideGuard<'_> {
+    fn drop(&mut self) {
+        self.pid_slot.store(0, Ordering::Release);
+        self.active.store(0, Ordering::Release);
+    }
+}
+
 enum RingBacking {
-    Heap(Box<[std::cell::UnsafeCell<u8>]>),
+    Heap {
+        header: Box<ShmRingHeader>,
+        data: Box<[std::cell::UnsafeCell<u8>]>,
+    },
     OsShared(OsSharedMemoryMapping),
 }
 
 impl RingBacking {
     #[inline]
-    fn as_mut_ptr(&self) -> *mut u8 {
+    fn header(&self) -> &ShmRingHeader {
         match self {
-            Self::Heap(slice) => slice.as_ptr() as *mut u8,
-            Self::OsShared(mapping) => mapping.ptr,
+            Self::Heap { header, .. } => header,
+            Self::OsShared(mapping) => {
+                // SAFETY: `OsSharedMemoryMapping` is page-aligned (>= 4096B, validated % 64 == 0
+                // on create/attach) and starts with a validated `ShmRingHeader`.
+                unsafe { &*(mapping.ptr as *const ShmRingHeader) }
+            }
+        }
+    }
+
+    #[inline]
+    fn data_mut_ptr(&self) -> *mut u8 {
+        match self {
+            Self::Heap { data, .. } => data.as_ptr() as *mut u8,
+            Self::OsShared(mapping) => unsafe { mapping.ptr.add(SHM_RING_HEADER_SIZE) },
         }
     }
 }
 
 /// Lock-free Single-Producer Single-Consumer (SPSC) byte ring buffer with:
-/// - Genuine OS kernel shared-memory backing (`TransportMode::SharedMemory`) OR heap (`PortableCopy`)
-/// - Runtime-enforced single-producer / single-consumer exclusivity (`producer_active`, `consumer_active`)
-/// - Linearized revocation gate (`LifecycleGate`) preventing post-revocation cursor publication
-/// - Explicit `Ordering::Acquire` / `Ordering::Release` cursor synchronization
-/// - Contiguous wrap-around slice copies + zero-allocation `write_framed_atomic` / `read_framed_bytes`
-/// - Power-of-two capacity for fast bitmask indexing (`cursor & mask`).
+/// - True cross-process OS kernel shared-memory backing (`TransportMode::SharedMemory`) where
+///   `ShmRingHeader` (`write_pos`, `read_pos`, `lifecycle_gate`, `producer_active`, `consumer_active`,
+///   and PID ownership slots) lives inside the OS shared-memory mapping at bytes `0..192`.
+/// - Runtime-enforced single-producer / single-consumer exclusivity across threads AND OS processes.
+/// - Linearized cross-process revocation gate (`lifecycle_gate`) preventing post-revocation writes/reads.
+/// - Zero-allocation producer (`write_framed_atomic`) AND zero-allocation borrowed consumer
+///   (`with_next_frame`) whose slices cannot outlive the consumer reservation.
 pub struct SpscRingBuffer {
     pub descriptor: StreamDescriptor,
     mask: usize,
-    gate: LifecycleGate,
-    producer_active: AtomicBool,
-    consumer_active: AtomicBool,
     storage: RingBacking,
-    write_pos: AtomicU64,
-    read_pos: AtomicU64,
 }
 
 // SAFETY:
@@ -699,6 +820,29 @@ impl RingConsumer {
 }
 
 impl SpscRingBuffer {
+    fn init_header_in_place(hdr: &mut ShmRingHeader, cap: usize) {
+        hdr.magic = SHM_RING_MAGIC;
+        hdr.version = SHM_RING_VERSION;
+        hdr.header_size = SHM_RING_HEADER_SIZE as u32;
+        hdr.init_state.store(SHM_INIT_UNINIT, Ordering::Relaxed);
+        hdr.data_capacity = cap as u64;
+        hdr.data_mask = (cap - 1) as u64;
+        hdr.creator_pid = std::process::id();
+        hdr.producer_pid.store(0, Ordering::Relaxed);
+        hdr.consumer_pid.store(0, Ordering::Relaxed);
+        hdr.reserved_0 = 0;
+        hdr.lifecycle_gate.store(0, Ordering::Relaxed);
+        hdr._pad0 = [0u8; 8];
+        hdr.write_pos.store(0, Ordering::Relaxed);
+        hdr.producer_active.store(0, Ordering::Relaxed);
+        hdr._pad1 = [0u8; 52];
+        hdr.read_pos.store(0, Ordering::Relaxed);
+        hdr.consumer_active.store(0, Ordering::Relaxed);
+        hdr._pad2 = [0u8; 52];
+        // Release fence: all immutable metadata & zeroed cursors visible before READY.
+        hdr.init_state.store(SHM_INIT_READY, Ordering::Release);
+    }
+
     pub fn new(descriptor: StreamDescriptor) -> Result<Self, ArenaError> {
         if descriptor.capacity == 0 || descriptor.capacity > (64 * 1024 * 1024) {
             return Err(ArenaError::InvalidCapacity);
@@ -712,17 +856,33 @@ impl SpscRingBuffer {
                 for _ in 0..cap {
                     vec.push(std::cell::UnsafeCell::new(0u8));
                 }
+                let mut header = Box::new(unsafe { std::mem::zeroed::<ShmRingHeader>() });
+                Self::init_header_in_place(&mut header, cap);
                 desc.shm_name = None;
-                RingBacking::Heap(vec.into_boxed_slice())
+                RingBacking::Heap {
+                    header,
+                    data: vec.into_boxed_slice(),
+                }
             }
             TransportMode::SharedMemory => {
+                let total_len = SHM_RING_HEADER_SIZE
+                    .checked_add(cap)
+                    .ok_or(ArenaError::InvalidCapacity)?;
                 let tag = format!(
                     "ring_{}_{}_{}",
                     std::process::id(),
                     desc.handle.id,
                     uuid::Uuid::new_v4().simple()
                 );
-                let mapping = OsSharedMemoryMapping::create(&tag, cap)?;
+                let mapping = OsSharedMemoryMapping::create(&tag, total_len)?;
+                if (mapping.ptr as usize) % std::mem::align_of::<ShmRingHeader>() != 0 {
+                    return Err(ArenaError::UnsupportedTransport);
+                }
+                // SAFETY: Creator holds exclusive ownership until `SHM_INIT_READY` is Release-stored.
+                unsafe {
+                    let hdr = &mut *(mapping.ptr as *mut ShmRingHeader);
+                    Self::init_header_in_place(hdr, cap);
+                }
                 desc.shm_name = Some(mapping.name().to_string());
                 RingBacking::OsShared(mapping)
             }
@@ -730,13 +890,95 @@ impl SpscRingBuffer {
         Ok(Self {
             descriptor: desc,
             mask: cap - 1,
-            gate: LifecycleGate::new(),
-            producer_active: AtomicBool::new(false),
-            consumer_active: AtomicBool::new(false),
             storage,
-            write_pos: AtomicU64::new(0),
-            read_pos: AtomicU64::new(0),
         })
+    }
+
+    /// Attach a second OS process (or independent peer) to an existing OS `SharedMemory` SPSC ring.
+    /// Validates alignment, `SHM_INIT_READY` release state, magic, version, header size, power-of-two
+    /// capacity/mask, and non-revoked lifecycle gate before returning.
+    pub fn attach_shared(shm_name: &str, expected_data_capacity: usize) -> Result<Self, ArenaError> {
+        if expected_data_capacity == 0 || expected_data_capacity > (64 * 1024 * 1024) {
+            return Err(ArenaError::InvalidCapacity);
+        }
+        let cap = expected_data_capacity.next_power_of_two();
+        let total_len = SHM_RING_HEADER_SIZE
+            .checked_add(cap)
+            .ok_or(ArenaError::InvalidCapacity)?;
+        let mapping = OsSharedMemoryMapping::attach(shm_name, total_len)?;
+        if (mapping.ptr as usize) % std::mem::align_of::<ShmRingHeader>() != 0 {
+            return Err(ArenaError::UnsupportedTransport);
+        }
+        // SAFETY: Mapping is at least `SHM_RING_HEADER_SIZE` bytes and 64-byte aligned.
+        let hdr = unsafe { &*(mapping.ptr as *const ShmRingHeader) };
+        let init = hdr.init_state.load(Ordering::Acquire);
+        if init != SHM_INIT_READY {
+            return Err(ArenaError::Revoked);
+        }
+        if hdr.magic != SHM_RING_MAGIC
+            || hdr.version != SHM_RING_VERSION
+            || hdr.header_size != SHM_RING_HEADER_SIZE as u32
+            || hdr.data_capacity != cap as u64
+            || hdr.data_mask != (cap - 1) as u64
+        {
+            return Err(ArenaError::InvalidCapacity);
+        }
+        if (hdr.lifecycle_gate.load(Ordering::Acquire) & REVOKED_BIT) != 0 {
+            return Err(ArenaError::Revoked);
+        }
+        Ok(Self {
+            descriptor: StreamDescriptor {
+                handle: RingBufferHandle {
+                    id: 0,
+                    generation: 1,
+                },
+                owner_id: format!("attached:pid:{}", std::process::id()),
+                label: shm_name.to_string(),
+                capacity: cap,
+                transport: TransportMode::SharedMemory,
+                shm_name: Some(shm_name.to_string()),
+            },
+            mask: cap - 1,
+            storage: RingBacking::OsShared(mapping),
+        })
+    }
+
+    /// Explicit crash-recovery helper for a supervisor that has verified `dead_pid` is no longer alive.
+    /// Clears `producer_active` ONLY if `producer_pid == dead_pid`. Never steals a live side lock.
+    pub fn recover_crashed_producer(&self, dead_pid: u32) -> bool {
+        if dead_pid == 0 {
+            return false;
+        }
+        let hdr = self.storage.header();
+        if hdr
+            .producer_pid
+            .compare_exchange(dead_pid, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            hdr.producer_active.store(0, Ordering::Release);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Explicit crash-recovery helper for a supervisor that has verified `dead_pid` is no longer alive.
+    /// Clears `consumer_active` ONLY if `consumer_pid == dead_pid`. Never steals a live side lock.
+    pub fn recover_crashed_consumer(&self, dead_pid: u32) -> bool {
+        if dead_pid == 0 {
+            return false;
+        }
+        let hdr = self.storage.header();
+        if hdr
+            .consumer_pid
+            .compare_exchange(dead_pid, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            hdr.consumer_active.store(0, Ordering::Release);
+            true
+        } else {
+            false
+        }
     }
 
     #[inline]
@@ -744,7 +986,7 @@ impl SpscRingBuffer {
         if src.is_empty() {
             return;
         }
-        let base = self.storage.as_mut_ptr();
+        let base = self.storage.data_mut_ptr();
         let cap = self.capacity();
         let start = cursor & self.mask;
         let first = src.len().min(cap - start);
@@ -759,7 +1001,7 @@ impl SpscRingBuffer {
         if dst.is_empty() {
             return;
         }
-        let base = self.storage.as_mut_ptr() as *const u8;
+        let base = self.storage.data_mut_ptr() as *const u8;
         let cap = self.capacity();
         let start = cursor & self.mask;
         let first = dst.len().min(cap - start);
@@ -771,11 +1013,18 @@ impl SpscRingBuffer {
 
     #[inline]
     pub fn is_revoked(&self) -> bool {
-        self.gate.is_revoked()
+        let hdr = self.storage.header();
+        (hdr.lifecycle_gate.load(Ordering::Acquire) & REVOKED_BIT) != 0
+            || hdr.init_state.load(Ordering::Acquire) == SHM_INIT_REVOKED
     }
 
     pub(crate) fn revoke_and_drain(&self) {
-        self.gate.revoke_and_drain();
+        let hdr = self.storage.header();
+        hdr.init_state.store(SHM_INIT_REVOKED, Ordering::Release);
+        hdr.lifecycle_gate.fetch_or(REVOKED_BIT, Ordering::AcqRel);
+        while (hdr.lifecycle_gate.load(Ordering::Acquire) & ACTIVE_MASK) != 0 {
+            std::thread::yield_now();
+        }
     }
 
     #[inline]
@@ -788,8 +1037,9 @@ impl SpscRingBuffer {
         if self.is_revoked() {
             return 0;
         }
-        let w = self.write_pos.load(Ordering::Acquire);
-        let r = self.read_pos.load(Ordering::Relaxed);
+        let hdr = self.storage.header();
+        let w = hdr.write_pos.load(Ordering::Acquire);
+        let r = hdr.read_pos.load(Ordering::Relaxed);
         w.saturating_sub(r) as usize
     }
 
@@ -798,30 +1048,34 @@ impl SpscRingBuffer {
         if self.is_revoked() {
             return 0;
         }
-        let w = self.write_pos.load(Ordering::Relaxed);
-        let r = self.read_pos.load(Ordering::Acquire);
+        let hdr = self.storage.header();
+        let w = hdr.write_pos.load(Ordering::Relaxed);
+        let r = hdr.read_pos.load(Ordering::Acquire);
         self.capacity().saturating_sub(w.saturating_sub(r) as usize)
     }
 
-    /// Producer write: acquires both the linearized `LifecycleGate` and the exclusive `producer_active`
-    /// guard, writes up to `src.len()` bytes via contiguous wrap-around copy, and publishes `write_pos` (`Release`).
+    /// Producer write: acquires both the cross-process `lifecycle_gate` and exclusive
+    /// `producer_active` guard, writes up to `src.len()` bytes via contiguous wrap-around copy,
+    /// and publishes `write_pos` (`Release`).
     pub fn write(&self, src: &[u8]) -> Result<usize, ArenaError> {
-        let _op_guard = self.gate.try_enter()?;
-        let _side_guard = SideGuard::try_acquire(&self.producer_active)?;
+        let hdr = self.storage.header();
+        let _op_guard = try_enter_shm_gate(&hdr.lifecycle_gate)?;
+        let _side_guard = ShmSideGuard::try_acquire(&hdr.producer_active, &hdr.producer_pid)?;
 
-        let w = self.write_pos.load(Ordering::Relaxed);
-        let r = self.read_pos.load(Ordering::Acquire);
+        let w = hdr.write_pos.load(Ordering::Relaxed);
+        let r = hdr.read_pos.load(Ordering::Acquire);
         let cap = self.capacity() as u64;
         let free = cap.saturating_sub(w.saturating_sub(r)) as usize;
         let n = src.len().min(free);
         if n == 0 {
             return Ok(0);
         }
-        // SAFETY: Enforced by `SideGuard` (sole producer) and `[w, r + cap)` bounds.
+        // SAFETY: Enforced by `ShmSideGuard` (sole producer across threads/processes) and `[w, r + cap)` bounds.
         unsafe {
             self.write_at_cursor(w as usize, &src[..n]);
         }
-        self.write_pos.store(w.wrapping_add(n as u64), Ordering::Release);
+        hdr.write_pos
+            .store(w.wrapping_add(n as u64), Ordering::Release);
         Ok(n)
     }
 
@@ -829,58 +1083,73 @@ impl SpscRingBuffer {
     /// in one cursor publication without allocating any intermediate `Vec`.
     /// Returns `Err(ArenaError::BufferFull)` if the entire frame does not fit.
     pub fn write_framed_atomic(&self, frame: &[u8]) -> Result<usize, ArenaError> {
-        let _op_guard = self.gate.try_enter()?;
-        let _side_guard = SideGuard::try_acquire(&self.producer_active)?;
+        let hdr = self.storage.header();
+        let _op_guard = try_enter_shm_gate(&hdr.lifecycle_gate)?;
+        let _side_guard = ShmSideGuard::try_acquire(&hdr.producer_active, &hdr.producer_pid)?;
 
         let total = 4usize
             .checked_add(frame.len())
             .ok_or(ArenaError::OutOfBounds)?;
-        let w = self.write_pos.load(Ordering::Relaxed);
-        let r = self.read_pos.load(Ordering::Acquire);
+        let w = hdr.write_pos.load(Ordering::Relaxed);
+        let r = hdr.read_pos.load(Ordering::Acquire);
         let free = (self.capacity() as u64).saturating_sub(w.saturating_sub(r)) as usize;
         if total > free {
             return Err(ArenaError::BufferFull);
         }
         let len_hdr = (frame.len() as u32).to_le_bytes();
-        // SAFETY: Enforced by `SideGuard` (sole producer) and `total <= free`.
+        // SAFETY: Enforced by `ShmSideGuard` (sole producer) and `total <= free`.
         unsafe {
             self.write_at_cursor(w as usize, &len_hdr);
             self.write_at_cursor((w as usize).wrapping_add(4), frame);
         }
-        self.write_pos
+        hdr.write_pos
             .store(w.wrapping_add(total as u64), Ordering::Release);
         Ok(total)
     }
 
-    /// Consumer read: acquires both the linearized `LifecycleGate` and the exclusive `consumer_active`
-    /// guard, reads up to `dst.len()` bytes after `Acquire` on `write_pos`, and publishes `read_pos` (`Release`).
+    /// Consumer read: acquires both the cross-process `lifecycle_gate` and exclusive
+    /// `consumer_active` guard, reads up to `dst.len()` bytes after `Acquire` on `write_pos`,
+    /// and publishes `read_pos` (`Release`).
     pub fn read(&self, dst: &mut [u8]) -> Result<usize, ArenaError> {
-        let _op_guard = self.gate.try_enter()?;
-        let _side_guard = SideGuard::try_acquire(&self.consumer_active)?;
+        let hdr = self.storage.header();
+        let _op_guard = try_enter_shm_gate(&hdr.lifecycle_gate)?;
+        let _side_guard = ShmSideGuard::try_acquire(&hdr.consumer_active, &hdr.consumer_pid)?;
 
-        let r = self.read_pos.load(Ordering::Relaxed);
-        let w = self.write_pos.load(Ordering::Acquire);
+        let r = hdr.read_pos.load(Ordering::Relaxed);
+        let w = hdr.write_pos.load(Ordering::Acquire);
         let avail = w.saturating_sub(r) as usize;
         let n = dst.len().min(avail);
         if n == 0 {
             return Ok(0);
         }
-        // SAFETY: Enforced by `SideGuard` (sole consumer) and `[r, w)` bounds.
+        // SAFETY: Enforced by `ShmSideGuard` (sole consumer) and `[r, w)` bounds.
         unsafe {
             self.read_at_cursor(r as usize, &mut dst[..n]);
         }
-        self.read_pos.store(r.wrapping_add(n as u64), Ordering::Release);
+        hdr.read_pos
+            .store(r.wrapping_add(n as u64), Ordering::Release);
         Ok(n)
     }
 
-    /// Atomic framed consumer read: reads one complete `[len: u32 LE][frame]` written by
-    /// `write_framed_atomic` directly into a single `bytes::Bytes` buffer (no duplicate queue!).
-    pub fn read_framed_bytes(&self) -> Result<Option<bytes::Bytes>, ArenaError> {
-        let _op_guard = self.gate.try_enter()?;
-        let _side_guard = SideGuard::try_acquire(&self.consumer_active)?;
+    /// Zero-copy, zero-allocation borrowed consumer: borrows the next framed message directly
+    /// from the ring's shared memory as `(seg1, seg2)` (`seg2` is empty unless the frame wraps
+    /// around the end of the circular buffer) and invokes `f(seg1, seg2)` synchronously while
+    /// holding BOTH `lifecycle_gate` and `consumer_active` BEFORE advancing `read_pos`.
+    ///
+    /// Soundness:
+    /// - The borrowed slices lie strictly inside `[r + 4, w)`, which the producer CANNOT write
+    ///   until `read_pos` is Release-stored AFTER `f` returns.
+    /// - HRTB closure signature `FnOnce(&[u8], &[u8]) -> R` prevents borrowed slices from escaping.
+    pub fn with_next_frame<F, R>(&self, f: F) -> Result<Option<R>, ArenaError>
+    where
+        F: FnOnce(&[u8], &[u8]) -> R,
+    {
+        let hdr = self.storage.header();
+        let _op_guard = try_enter_shm_gate(&hdr.lifecycle_gate)?;
+        let _side_guard = ShmSideGuard::try_acquire(&hdr.consumer_active, &hdr.consumer_pid)?;
 
-        let r = self.read_pos.load(Ordering::Relaxed);
-        let w = self.write_pos.load(Ordering::Acquire);
+        let r = hdr.read_pos.load(Ordering::Relaxed);
+        let w = hdr.write_pos.load(Ordering::Acquire);
         let avail = w.saturating_sub(r) as usize;
         if avail < 4 {
             return Ok(None);
@@ -893,16 +1162,46 @@ impl SpscRingBuffer {
         let total = 4usize
             .checked_add(frame_len)
             .ok_or(ArenaError::OutOfBounds)?;
+        if total > self.capacity() {
+            return Err(ArenaError::OutOfBounds);
+        }
         if avail < total {
             return Ok(None);
         }
-        let mut buf = bytes::BytesMut::zeroed(frame_len);
-        unsafe {
-            self.read_at_cursor((r as usize).wrapping_add(4), &mut buf);
-        }
-        self.read_pos
+        let cap = self.capacity();
+        let base = self.storage.data_mut_ptr() as *const u8;
+        let start = ((r as usize).wrapping_add(4)) & self.mask;
+        let first = frame_len.min(cap - start);
+        let second = frame_len - first;
+        // SAFETY: `[r, r + total) ⊆ [r, w)` is strictly disjoint from producer's `[w, r + cap)`,
+        // and `read_pos` is NOT advanced until after `f(seg1, seg2)` returns.
+        let (seg1, seg2) = unsafe {
+            let s1 = std::slice::from_raw_parts(base.add(start), first);
+            let s2 = if second > 0 {
+                std::slice::from_raw_parts(base, second)
+            } else {
+                &[]
+            };
+            (s1, s2)
+        };
+        let out = f(seg1, seg2);
+        hdr.read_pos
             .store(r.wrapping_add(total as u64), Ordering::Release);
-        Ok(Some(buf.freeze()))
+        Ok(Some(out))
+    }
+
+    /// Owned framed consumer read: copies one complete `[len: u32 LE][frame]` into an owned
+    /// `bytes::Bytes` buffer (explicit boundary copy for callers that must transfer ownership
+    /// across async/network boundaries; use `with_next_frame` for zero-copy in-place consumption).
+    pub fn read_framed_bytes(&self) -> Result<Option<bytes::Bytes>, ArenaError> {
+        self.with_next_frame(|seg1, seg2| {
+            let mut buf = bytes::BytesMut::with_capacity(seg1.len() + seg2.len());
+            buf.extend_from_slice(seg1);
+            if !seg2.is_empty() {
+                buf.extend_from_slice(seg2);
+            }
+            buf.freeze()
+        })
     }
 }
 
@@ -1236,7 +1535,7 @@ mod tests {
         let owner_b = arena.mint_owner_id("erp", "sensor").as_canonical();
         assert_ne!(owner_a, owner_b);
 
-        // Genuine OS kernel SharedMemory works for BOTH SpscRingBuffer and flat ArenaRegion!
+        // Genuine OS kernel SharedMemory SPSC ring with in-shm atomic header + attach_shared + zero-copy with_next_frame!
         let shm_ring_desc = arena
             .alloc_ring(&owner_a, "ipc.ring", 4096, TransportMode::SharedMemory)
             .expect("OS shared memory SPSC ring allocation must succeed");
@@ -1246,13 +1545,19 @@ mod tests {
             .expect("SharedMemory ring must expose OS shm_name");
         let shm_ring = arena.get_ring(shm_ring_desc.handle, Some(&owner_a)).unwrap();
         shm_ring.write_framed_atomic(b"RING-SHM-ZCZS").unwrap();
-        let attached_ring = OsSharedMemoryMapping::attach(&shm_ring_name, 4096).unwrap();
-        assert_eq!(&attached_ring.as_slice()[4..17], b"RING-SHM-ZCZS");
-        drop(attached_ring);
-        assert_eq!(
-            shm_ring.read_framed_bytes().unwrap().as_deref(),
-            Some(&b"RING-SHM-ZCZS"[..])
-        );
+
+        let peer_ring = SpscRingBuffer::attach_shared(&shm_ring_name, 4096)
+            .expect("attach_shared must validate in-shm ShmRingHeader");
+        let consumed = peer_ring
+            .with_next_frame(|seg1, seg2| {
+                assert!(seg2.is_empty());
+                assert_eq!(seg1, b"RING-SHM-ZCZS");
+                seg1.len()
+            })
+            .unwrap();
+        assert_eq!(consumed, Some(13));
+        assert_eq!(shm_ring.available_read(), 0, "peer read_pos must advance creator view");
+        drop(peer_ring);
         assert_eq!(arena.revoke_owner(&owner_a), 1);
 
         let shm_lease = arena

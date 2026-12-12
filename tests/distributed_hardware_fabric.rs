@@ -429,7 +429,13 @@ async fn distributed_hardware_fabric_leases_consent_zczs_streaming_and_unplug() 
     .await
     .unwrap();
     assert_eq!(st, 200);
-    assert_eq!(audio_list["count"], 2, "Expected 2 audio peripherals: {}", audio_list);
+    let audio_devs = audio_list["devices"].as_array().expect("audio devices array");
+    assert!(
+        audio_devs.iter().any(|d| d["device_id"] == "audio:mic-array")
+            && audio_devs.iter().any(|d| d["device_id"] == "audio:speaker-left"),
+        "Expected simulated mic-array and speaker-left (plus any real host audio endpoints): {}",
+        audio_list
+    );
 
     // 2. Host OS Consent Supremacy: acquiring mic lease while df-node-2 denies OS consent MUST fail closed (403)!
     let (st_denied, _) = daemon_api_json_signed_tls(

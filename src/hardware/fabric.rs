@@ -348,18 +348,34 @@ struct ActiveDeviceSession {
     device_id: String,
     fencing_epoch: u64,
     owner_tag: String,
-    arena_ring: RingBufferHandle,
-    transport_mode: TransportMode,
-    shm_name: Option<String>,
+    /// Outbound (app/mesh -> host/physical driver) SPSC ring.
+    tx_ring: RingBufferHandle,
+    tx_transport: TransportMode,
+    tx_shm_name: Option<String>,
+    /// Inbound (physical driver -> app/mesh consumer) SPSC ring (strictly separate from `tx_ring`).
+    rx_ring: RingBufferHandle,
+    rx_transport: TransportMode,
+    rx_shm_name: Option<String>,
     physical_driver: Option<Arc<dyn PhysicalDeviceSession>>,
     rx_seq: u64,
     frames_in: u64,
     bytes_in: u64,
+    backpressure_rejects: u64,
 }
 
-/// Manages active local peripheral streaming sessions on a host node with genuine OS-backed
-/// `NexusSharedArena` SPSC rings (`TransportMode::SharedMemory`, falling back explicitly to
-/// `PortableCopy` only if OS shm is unavailable) and ZERO duplicate `VecDeque` queues.
+/// Manages active local peripheral streaming sessions on a host node with separate TX and RX
+/// OS-backed `NexusSharedArena` SPSC rings (`TransportMode::SharedMemory`, falling back explicitly
+/// to `PortableCopy` only if OS shm is unavailable).
+///
+/// Strict SPSC & delivery invariants:
+/// - `push_frame` NEVER performs consumer reads on `tx_ring`; full rings return observable
+///   deterministic backpressure errors immediately.
+/// - Capacity is checked BEFORE writing to an attached physical driver so a backpressured frame
+///   never mutates physical hardware.
+/// - Physical driver partial writes (`written < payload.len()`) fail explicitly with exact byte
+///   counts and are NEVER blindly retried (avoiding duplicate physical side-effects).
+/// - When a physical driver is attached, `pop_frame` drains ONLY `rx_ring` (populated via
+///   `poll_driver_rx`); when no physical driver is attached, `pop_frame` drains ONLY `tx_ring`.
 #[derive(Default)]
 pub struct LocalDeviceSessionManager {
     sessions: RwLock<BTreeMap<String, ActiveDeviceSession>>,
@@ -370,11 +386,39 @@ impl LocalDeviceSessionManager {
         Self::default()
     }
 
+    fn alloc_session_ring(
+        owner_tag: &str,
+        label: &str,
+        capacity: usize,
+    ) -> Result<crate::arena::StreamDescriptor, String> {
+        match NexusSharedArena::global().alloc_ring(
+            owner_tag,
+            label,
+            capacity,
+            TransportMode::SharedMemory,
+        ) {
+            Ok(d) => Ok(d),
+            Err(_) => NexusSharedArena::global()
+                .alloc_ring(owner_tag, label, capacity, TransportMode::PortableCopy)
+                .map_err(|e| format!("Failed to allocate device session SPSC ring: {}", e)),
+        }
+    }
+
     pub fn ensure_session(
         &self,
         lease_id: &str,
         device_id: &str,
         fencing_epoch: u64,
+    ) -> Result<(), String> {
+        self.ensure_session_with_capacity(lease_id, device_id, fencing_epoch, 256 * 1024)
+    }
+
+    pub fn ensure_session_with_capacity(
+        &self,
+        lease_id: &str,
+        device_id: &str,
+        fencing_epoch: u64,
+        ring_capacity: usize,
     ) -> Result<(), String> {
         let mut map = self
             .sessions
@@ -385,22 +429,16 @@ impl LocalDeviceSessionManager {
                 return Ok(());
             }
             // Stale epoch -> tear down old session first!
+            if let Some(ref drv) = existing.physical_driver {
+                drv.close();
+            }
             NexusSharedArena::global().revoke_owner(&existing.owner_tag);
         }
         let owner_tag = format!("dev-session:{}:e{}", lease_id, fencing_epoch);
-        // Prefer genuine OS kernel shared-memory ring (`shm_open`/`mmap` or `CreateFileMappingW`);
-        // record actual transport mode truthfully if OS shared memory is unavailable.
-        let desc = match NexusSharedArena::global().alloc_ring(
-            &owner_tag,
-            device_id,
-            256 * 1024,
-            TransportMode::SharedMemory,
-        ) {
-            Ok(d) => d,
-            Err(_) => NexusSharedArena::global()
-                .alloc_ring(&owner_tag, device_id, 256 * 1024, TransportMode::PortableCopy)
-                .map_err(|e| format!("Failed to allocate device session SPSC ring: {}", e))?,
-        };
+        let tx_desc =
+            Self::alloc_session_ring(&owner_tag, &format!("{}:tx", device_id), ring_capacity)?;
+        let rx_desc =
+            Self::alloc_session_ring(&owner_tag, &format!("{}:rx", device_id), ring_capacity)?;
         map.insert(
             lease_id.to_string(),
             ActiveDeviceSession {
@@ -408,13 +446,17 @@ impl LocalDeviceSessionManager {
                 device_id: device_id.to_string(),
                 fencing_epoch,
                 owner_tag,
-                arena_ring: desc.handle,
-                transport_mode: desc.transport,
-                shm_name: desc.shm_name,
+                tx_ring: tx_desc.handle,
+                tx_transport: tx_desc.transport,
+                tx_shm_name: tx_desc.shm_name,
+                rx_ring: rx_desc.handle,
+                rx_transport: rx_desc.transport,
+                rx_shm_name: rx_desc.shm_name,
                 physical_driver: None,
                 rx_seq: 0,
                 frames_in: 0,
                 bytes_in: 0,
+                backpressure_rejects: 0,
             },
         );
         Ok(())
@@ -444,16 +486,36 @@ impl LocalDeviceSessionManager {
         Ok(())
     }
 
-    /// Inspect the active ring transport mode (`SharedMemory` vs `PortableCopy`) and OS `shm_name`.
+    /// Inspect the active TX ring transport mode (`SharedMemory` vs `PortableCopy`) and OS `shm_name`.
     pub fn session_transport_info(&self, lease_id: &str) -> Option<(TransportMode, Option<String>)> {
         let map = self.sessions.read().ok()?;
         let s = map.get(lease_id)?;
-        Some((s.transport_mode, s.shm_name.clone()))
+        Some((s.tx_transport, s.tx_shm_name.clone()))
     }
 
-    /// Push a validated raw `NXDF` binary frame directly into the session's `NexusSharedArena`
-    /// SPSC ring via zero-allocation `write_framed_atomic` (ZERO intermediate `Vec`, ZERO duplicate queue!),
-    /// AND forward directly to any attached real OS `PhysicalDeviceSession`!
+    /// Inspect the active RX ring transport mode and OS `shm_name`.
+    pub fn session_rx_transport_info(
+        &self,
+        lease_id: &str,
+    ) -> Option<(TransportMode, Option<String>)> {
+        let map = self.sessions.read().ok()?;
+        let s = map.get(lease_id)?;
+        Some((s.rx_transport, s.rx_shm_name.clone()))
+    }
+
+    /// Inspect deterministic backpressure rejection counter for observability.
+    pub fn session_backpressure_rejects(&self, lease_id: &str) -> u64 {
+        self.sessions
+            .read()
+            .ok()
+            .and_then(|m| m.get(lease_id).map(|s| s.backpressure_rejects))
+            .unwrap_or(0)
+    }
+
+    /// Push a validated raw `NXDF` binary frame onto the session's outbound `tx_ring`.
+    /// - Enforces strict SPSC ownership (never calls consumer reads from producer path).
+    /// - Checks `tx_ring` capacity BEFORE invoking any attached physical driver.
+    /// - Fails explicitly on partial physical writes without blind retry.
     pub fn push_frame(
         &self,
         lease_id: &str,
@@ -472,62 +534,149 @@ impl LocalDeviceSessionManager {
             .get_mut(lease_id)
             .ok_or_else(|| format!("Device session '{}' not found", lease_id))?;
 
-        let driver = sess.physical_driver.clone();
-        if let Some(drv) = driver {
-            let kind = DeviceFrameKind::from_u16(hdr.kind).unwrap_or(DeviceFrameKind::Data);
-            drv.write_frame(kind, payload)?;
+        let ring = NexusSharedArena::global()
+            .get_ring(sess.tx_ring, Some(&sess.owner_tag))
+            .map_err(|e| format!("Device session TX ring unavailable: {}", e))?;
+
+        // 1. Deterministic backpressure check BEFORE touching any physical hardware!
+        let needed = 4usize
+            .checked_add(raw_frame.len())
+            .ok_or_else(|| "NXDF frame size overflow".to_string())?;
+        if ring.available_write() < needed {
+            sess.backpressure_rejects += 1;
+            return Err(format!(
+                "Device session '{}' TX ring full (backpressure: needed {} bytes, free {} bytes)",
+                lease_id,
+                needed,
+                ring.available_write()
+            ));
         }
 
-        let ring = NexusSharedArena::global()
-            .get_ring(sess.arena_ring, Some(&sess.owner_tag))
-            .map_err(|e| format!("Device session ring unavailable: {}", e))?;
-
-        // Bounded streaming: if ring is full, drop oldest frame(s) to make room for fresh live frames.
-        let mut wrote_arena = false;
-        for _ in 0..8 {
-            match ring.write_framed_atomic(&raw_frame) {
-                Ok(_) => {
-                    wrote_arena = true;
-                    break;
-                }
-                Err(crate::arena::ArenaError::BufferFull) => {
-                    if ring.read_framed_bytes().ok().flatten().is_none() {
-                        break;
-                    }
-                }
-                Err(e) => return Err(format!("Ring write failed: {}", e)),
+        // 2. If a physical driver is attached, invoke it ONCE and enforce complete write semantics
+        // (never blindly retry a partial write that could duplicate a physical device action).
+        if let Some(ref drv) = sess.physical_driver {
+            let kind = DeviceFrameKind::from_u16(hdr.kind).unwrap_or(DeviceFrameKind::Data);
+            let written = drv.write_frame(kind, payload)?;
+            if written != payload.len() {
+                return Err(format!(
+                    "Partial physical write on '{}' ({}/{} bytes written); not retried to avoid duplicate device action",
+                    drv.device_id(),
+                    written,
+                    payload.len()
+                ));
             }
         }
-        if !wrote_arena {
-            return Err("Device session SPSC ring capacity exceeded by single frame".to_string());
+
+        // 3. Commit framed bytes into `tx_ring` via zero-allocation `write_framed_atomic`.
+        match ring.write_framed_atomic(&raw_frame) {
+            Ok(_) => {}
+            Err(crate::arena::ArenaError::BufferFull) => {
+                sess.backpressure_rejects += 1;
+                return Err(format!(
+                    "Device session '{}' TX ring full (backpressure)",
+                    lease_id
+                ));
+            }
+            Err(e) => return Err(format!("TX ring write failed: {}", e)),
         }
+
         sess.frames_in += 1;
         sess.bytes_in += raw_frame.len() as u64;
         Ok((sess.frames_in, sess.bytes_in, true))
     }
 
-    /// Drain the next raw `NXDF` binary frame directly from the `NexusSharedArena` SPSC ring;
-    /// if a live OS physical driver is attached and has live hardware input ready, wraps those
-    /// real hardware bytes into a fresh `NXDF` v1 binary frame!
-    pub fn pop_frame(&self, lease_id: &str) -> Option<Bytes> {
-        let mut map = self.sessions.write().ok()?;
-        let sess = map.get_mut(lease_id)?;
-        if let Some(ref drv) = sess.physical_driver {
-            let mut rx_buf = [0u8; 4096];
-            if let Ok(n) = drv.read_frame(&mut rx_buf) {
-                if n > 0 {
-                    sess.rx_seq += 1;
-                    return Some(encode_device_frame(
-                        DeviceFrameKind::Data,
-                        sess.rx_seq,
-                        Some(now_unix_ns()),
-                        &rx_buf[..n],
-                    ));
-                }
-            }
+    /// Explicit single-producer RX poll: reads live bytes from an attached physical driver and
+    /// enqueues them into `rx_ring` as an `NXDF` v1 binary frame (strictly separate from `tx_ring`).
+    pub fn poll_driver_rx(&self, lease_id: &str) -> Result<usize, String> {
+        let mut map = self
+            .sessions
+            .write()
+            .map_err(|_| "Device session map lock poisoned".to_string())?;
+        let sess = map
+            .get_mut(lease_id)
+            .ok_or_else(|| format!("Device session '{}' not found", lease_id))?;
+        let Some(ref drv) = sess.physical_driver else {
+            return Ok(0);
+        };
+        let mut rx_buf = [0u8; 4096];
+        let n = drv.read_frame(&mut rx_buf)?;
+        if n == 0 {
+            return Ok(0);
         }
         let ring = NexusSharedArena::global()
-            .get_ring(sess.arena_ring, Some(&sess.owner_tag))
+            .get_ring(sess.rx_ring, Some(&sess.owner_tag))
+            .map_err(|e| format!("Device session RX ring unavailable: {}", e))?;
+        sess.rx_seq += 1;
+        let frame = encode_device_frame(
+            DeviceFrameKind::Data,
+            sess.rx_seq,
+            Some(now_unix_ns()),
+            &rx_buf[..n],
+        );
+        match ring.write_framed_atomic(&frame) {
+            Ok(_) => Ok(n),
+            Err(crate::arena::ArenaError::BufferFull) => {
+                sess.backpressure_rejects += 1;
+                Err(format!(
+                    "Device session '{}' RX ring full (backpressure)",
+                    lease_id
+                ))
+            }
+            Err(e) => Err(format!("RX ring write failed: {}", e)),
+        }
+    }
+
+    /// Zero-copy borrowed consumer over the active consumer ring (`rx_ring` when a physical driver
+    /// is attached; `tx_ring` for software/mesh loopback sessions).
+    pub fn with_next_frame<F, R>(&self, lease_id: &str, f: F) -> Option<R>
+    where
+        F: FnOnce(&[u8], &[u8]) -> R,
+    {
+        let has_driver = self
+            .sessions
+            .read()
+            .ok()?
+            .get(lease_id)?
+            .physical_driver
+            .is_some();
+        if has_driver {
+            let _ = self.poll_driver_rx(lease_id);
+        }
+        let map = self.sessions.read().ok()?;
+        let sess = map.get(lease_id)?;
+        let handle = if has_driver {
+            sess.rx_ring
+        } else {
+            sess.tx_ring
+        };
+        let ring = NexusSharedArena::global()
+            .get_ring(handle, Some(&sess.owner_tag))
+            .ok()?;
+        ring.with_next_frame(f).ok().flatten()
+    }
+
+    /// Drain the next raw `NXDF` binary frame from the session's authoritative consumer ring
+    /// (`rx_ring` when a physical driver is attached; `tx_ring` when no physical driver is attached).
+    pub fn pop_frame(&self, lease_id: &str) -> Option<Bytes> {
+        let has_driver = self
+            .sessions
+            .read()
+            .ok()?
+            .get(lease_id)?
+            .physical_driver
+            .is_some();
+        if has_driver {
+            let _ = self.poll_driver_rx(lease_id);
+        }
+        let map = self.sessions.read().ok()?;
+        let sess = map.get(lease_id)?;
+        let handle = if has_driver {
+            sess.rx_ring
+        } else {
+            sess.tx_ring
+        };
+        let ring = NexusSharedArena::global()
+            .get_ring(handle, Some(&sess.owner_tag))
             .ok()?;
         ring.read_framed_bytes().ok().flatten()
     }

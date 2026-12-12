@@ -1,66 +1,259 @@
-//! Empirical E2E Verification of:
-//! 1. Genuine OS-backed `TransportMode::SharedMemory` SPSC ring in `LocalDeviceSessionManager`
-//!    (zero intermediate `Vec`, zero duplicate `VecDeque`, live cross-mapping verification).
-//! 2. Real Linux kernel PTY Serial driver (`LinuxSerialDriver` + `termios` + POSIX I/O) attached
-//!    to `LocalDeviceSessionManager` streaming bidirectional `NXDF` v1 frames on Linux WSL2.
-//! 3. Real Windows WinMM physical audio endpoint discovery under `hw-audio` on Windows.
+//! Stage 1 Empirical E2E Verification:
+//! 1. True TWO-PROCESS OS kernel `SharedMemory` SPSC ring synchronization:
+//!    - Spawns a real independent OS child process (`std::process::Command`) that attaches via
+//!      `SpscRingBuffer::attach_shared` to TWO OS shared-memory rings (parent->child & child->parent),
+//!      consumes frames published by the parent via zero-copy `with_next_frame` (including wrap-around!),
+//!      and publishes echoed frames back via the in-shm `ShmRingHeader` atomic cursors!
+//! 2. Explicit TX/RX SPSC separation, observable deterministic backpressure (no producer-side
+//!    consumer reads), and non-retried partial physical write error semantics.
+//! 3. Real Linux kernel PTY Serial driver (`LinuxSerialDriver` + `termios`) live bidirectional
+//!    `NXDF` v1 I/O on Linux WSL2.
+//! 4. Real Windows WinMM physical audio endpoint discovery under `hw-audio` on Windows.
 
-use nexus_io::arena::{OsSharedMemoryMapping, TransportMode};
+use nexus_io::arena::{NexusSharedArena, SpscRingBuffer, TransportMode};
+use nexus_io::hardware::drivers::PhysicalDeviceSession;
 use nexus_io::hardware::fabric::{
     decode_device_frame_borrowed, encode_device_frame, DeviceFrameKind, LocalDeviceSessionManager,
 };
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+/// Helper child-process test entry point (no-op unless `NEXUS_SHM_CHILD_TX` & `NEXUS_SHM_CHILD_RX` are set).
+#[test]
+fn zczs_cross_process_shm_ring_child_worker() {
+    let Ok(tx_name) = std::env::var("NEXUS_SHM_CHILD_TX") else {
+        return;
+    };
+    let Ok(rx_name) = std::env::var("NEXUS_SHM_CHILD_RX") else {
+        return;
+    };
+    let cap: usize = std::env::var("NEXUS_SHM_CHILD_CAP")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let expected_frames: usize = std::env::var("NEXUS_SHM_CHILD_COUNT")
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    // Independent OS process attaches strictly via `attach_shared` (validates ShmRingHeader!)
+    let parent_to_child =
+        SpscRingBuffer::attach_shared(&tx_name, cap).expect("child attach parent->child shm ring");
+    let child_to_parent =
+        SpscRingBuffer::attach_shared(&rx_name, cap).expect("child attach child->parent shm ring");
+
+    let mut processed = 0usize;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while processed < expected_frames {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "child timed out after {}/{} frames",
+            processed,
+            expected_frames
+        );
+        // Zero-copy borrowed consumption (`with_next_frame`) across wraparound!
+        let maybe_echo = parent_to_child
+            .with_next_frame(|seg1, seg2| {
+                let mut reply = Vec::with_capacity(seg1.len() + seg2.len() + 5);
+                reply.extend_from_slice(b"ECHO:");
+                reply.extend_from_slice(seg1);
+                reply.extend_from_slice(seg2);
+                reply
+            })
+            .expect("child with_next_frame");
+        if let Some(reply) = maybe_echo {
+            loop {
+                match child_to_parent.write_framed_atomic(&reply) {
+                    Ok(_) => break,
+                    Err(nexus_io::arena::ArenaError::BufferFull) => {
+                        std::thread::yield_now();
+                    }
+                    Err(e) => panic!("child write_framed_atomic failed: {:?}", e),
+                }
+            }
+            processed += 1;
+        } else {
+            std::thread::yield_now();
+        }
+    }
+}
 
 #[test]
-fn zczs_shared_memory_device_session_ring_has_no_duplicate_queue() {
+fn zczs_two_independent_os_processes_spsc_shared_memory_ring() {
+    let arena = NexusSharedArena::new();
+    let owner = format!("two-proc-{}", uuid::Uuid::new_v4().simple());
+    // Intentionally small 256-byte ring so 32 frames force multiple circular wraparounds!
+    let cap = 256usize;
+    let frame_count = 32usize;
+
+    let p2c_desc = arena
+        .alloc_ring(&owner, "p2c", cap, TransportMode::SharedMemory)
+        .expect("alloc parent->child OS SharedMemory ring");
+    let c2p_desc = arena
+        .alloc_ring(&owner, "c2p", cap, TransportMode::SharedMemory)
+        .expect("alloc child->parent OS SharedMemory ring");
+
+    let p2c_name = p2c_desc.shm_name.clone().expect("p2c shm_name");
+    let c2p_name = c2p_desc.shm_name.clone().expect("c2p shm_name");
+    let p2c_ring = arena.get_ring(p2c_desc.handle, Some(&owner)).unwrap();
+    let c2p_ring = arena.get_ring(c2p_desc.handle, Some(&owner)).unwrap();
+
+    // Spawn a REAL independent OS child process running this exact test binary!
+    let exe = std::env::current_exe().expect("current test exe");
+    let mut child = std::process::Command::new(exe)
+        .args(["--exact", "zczs_cross_process_shm_ring_child_worker", "--nocapture"])
+        .env("NEXUS_SHM_CHILD_TX", &p2c_name)
+        .env("NEXUS_SHM_CHILD_RX", &c2p_name)
+        .env("NEXUS_SHM_CHILD_CAP", cap.to_string())
+        .env("NEXUS_SHM_CHILD_COUNT", frame_count.to_string())
+        .spawn()
+        .expect("spawn independent OS child process");
+
+    let mut received = 0usize;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    for seq in 0..frame_count {
+        let msg = format!("CROSS-PROC-SHM-FRAME-{:03}-WRAPAROUND", seq);
+        loop {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "parent timed out writing seq {}",
+                seq
+            );
+            match p2c_ring.write_framed_atomic(msg.as_bytes()) {
+                Ok(_) => break,
+                Err(nexus_io::arena::ArenaError::BufferFull) => {
+                    // Drain any echoed replies concurrently so small 256B rings never deadlock
+                    if let Ok(Some(echo_ok)) = c2p_ring.with_next_frame(|s1, s2| {
+                        let mut full = Vec::with_capacity(s1.len() + s2.len());
+                        full.extend_from_slice(s1);
+                        full.extend_from_slice(s2);
+                        let expected =
+                            format!("ECHO:CROSS-PROC-SHM-FRAME-{:03}-WRAPAROUND", received);
+                        assert_eq!(full.as_slice(), expected.as_bytes());
+                        true
+                    }) {
+                        if echo_ok {
+                            received += 1;
+                        }
+                    }
+                    std::thread::yield_now();
+                }
+                Err(e) => panic!("parent write_framed_atomic failed: {:?}", e),
+            }
+        }
+    }
+
+    while received < frame_count {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "parent timed out draining replies ({}/{})",
+            received,
+            frame_count
+        );
+        if let Ok(Some(true)) = c2p_ring.with_next_frame(|s1, s2| {
+            let mut full = Vec::with_capacity(s1.len() + s2.len());
+            full.extend_from_slice(s1);
+            full.extend_from_slice(s2);
+            let expected = format!("ECHO:CROSS-PROC-SHM-FRAME-{:03}-WRAPAROUND", received);
+            assert_eq!(full.as_slice(), expected.as_bytes());
+            true
+        }) {
+            received += 1;
+        } else {
+            std::thread::yield_now();
+        }
+    }
+
+    let status = child.wait().expect("wait on child OS process");
+    assert!(status.success(), "child OS process failed: {:?}", status);
+    assert_eq!(arena.revoke_owner(&owner), 2);
+}
+
+struct PartialWriteTestDriver {
+    writes_attempted: Arc<AtomicUsize>,
+    max_write_bytes: usize,
+}
+
+impl PhysicalDeviceSession for PartialWriteTestDriver {
+    fn device_id(&self) -> &str {
+        "partial-test-dev"
+    }
+    fn driver_name(&self) -> &'static str {
+        "partial-write-test"
+    }
+    fn write_frame(&self, _kind: DeviceFrameKind, payload: &[u8]) -> Result<usize, String> {
+        self.writes_attempted.fetch_add(1, Ordering::AcqRel);
+        Ok(payload.len().min(self.max_write_bytes))
+    }
+    fn read_frame(&self, _dst: &mut [u8]) -> Result<usize, String> {
+        Ok(0)
+    }
+    fn close(&self) {}
+}
+
+#[test]
+fn device_session_explicit_backpressure_and_no_blind_partial_write_retry() {
     let mgr = LocalDeviceSessionManager::new();
-    let lease_id = format!("zczs-shm-lease-{}", uuid::Uuid::new_v4().simple());
-    let payload_1 = b"ZCZS-OS-SHM-AUDIO-PCM-FRAME-001";
-    let payload_2 = b"ZCZS-OS-SHM-AUDIO-PCM-FRAME-002";
+    let lease_id = format!("bp-lease-{}", uuid::Uuid::new_v4().simple());
 
-    let f1 = encode_device_frame(DeviceFrameKind::Data, 1, Some(1000), payload_1);
-    let f2 = encode_device_frame(DeviceFrameKind::Data, 2, Some(2000), payload_2);
+    // Allocate a tiny 128-byte ring to verify observable deterministic backpressure!
+    mgr.ensure_session_with_capacity(&lease_id, "dev:bp", 1, 128)
+        .unwrap();
+    let (tx_mode, tx_shm) = mgr.session_transport_info(&lease_id).unwrap();
+    let (rx_mode, rx_shm) = mgr.session_rx_transport_info(&lease_id).unwrap();
+    assert_eq!(tx_mode, TransportMode::SharedMemory);
+    assert_eq!(rx_mode, TransportMode::SharedMemory);
+    assert!(tx_shm.is_some() && rx_shm.is_some());
+    assert_ne!(tx_shm, rx_shm, "TX and RX rings must be distinct OS shared-memory segments");
 
-    let (cnt1, _, wrote1) = mgr.push_frame(&lease_id, "audio:test", 1, f1.clone()).unwrap();
-    assert_eq!(cnt1, 1);
-    assert!(wrote1);
+    // Frame size = 32B NXDF header + 32B payload = 64B (+ 4B length prefix = 68B) -> 1 fits, 2nd backpressures!
+    let f1 = encode_device_frame(DeviceFrameKind::Data, 1, None, &[0xAA; 32]);
+    let f2 = encode_device_frame(DeviceFrameKind::Data, 2, None, &[0xBB; 32]);
 
-    let (mode, shm_name_opt) = mgr
-        .session_transport_info(&lease_id)
-        .expect("session must exist");
-    assert_eq!(
-        mode,
-        TransportMode::SharedMemory,
-        "LocalDeviceSessionManager MUST allocate genuine OS SharedMemory SPSC ring"
-    );
-    let shm_name = shm_name_opt.expect("SharedMemory ring must expose real OS shm_name");
+    assert!(mgr.push_frame(&lease_id, "dev:bp", 1, f1).is_ok());
+    let bp_err = mgr
+        .push_frame(&lease_id, "dev:bp", 1, f2.clone())
+        .expect_err("2nd frame MUST return deterministic backpressure error, never evicting via producer!");
+    assert!(bp_err.contains("backpressure"), "unexpected error: {}", bp_err);
+    assert_eq!(mgr.session_backpressure_rejects(&lease_id), 1);
 
-    // Empirically attach to the exact same OS kernel shared memory pages and verify frame bytes live in shm!
-    let attached = OsSharedMemoryMapping::attach(&shm_name, 256 * 1024)
-        .expect("must attach to live OS shared-memory ring");
-    let raw_shm = attached.as_slice();
-    let expected_len = (f1.len() as u32).to_le_bytes();
-    assert_eq!(&raw_shm[0..4], &expected_len);
-    assert_eq!(&raw_shm[4..4 + f1.len()], f1.as_ref());
-    drop(attached);
-
-    let (cnt2, _, wrote2) = mgr.push_frame(&lease_id, "audio:test", 1, f2.clone()).unwrap();
-    assert_eq!(cnt2, 2);
-    assert!(wrote2);
-
-    // Drain strictly from the SPSC ring (single authoritative store!)
-    let out1 = mgr.pop_frame(&lease_id).expect("frame 1");
-    let (h1, p1) = decode_device_frame_borrowed(&out1).unwrap();
-    assert_eq!(h1.seq, 1);
-    assert_eq!(p1, payload_1);
-
-    let out2 = mgr.pop_frame(&lease_id).expect("frame 2");
-    let (h2, p2) = decode_device_frame_borrowed(&out2).unwrap();
-    assert_eq!(h2.seq, 2);
-    assert_eq!(p2, payload_2);
-
-    assert!(mgr.pop_frame(&lease_id).is_none(), "ring must be empty after draining");
+    // Zero-copy consumer (`with_next_frame`) drains frame 1 -> now frame 2 fits!
+    let seq1 = mgr
+        .with_next_frame(&lease_id, |s1, s2| {
+            assert!(s2.is_empty());
+            let (h, p) = decode_device_frame_borrowed(s1).unwrap();
+            assert_eq!(p, &[0xAA; 32]);
+            h.seq
+        })
+        .expect("frame 1 must still be intact (not evicted by producer!)");
+    assert_eq!(seq1, 1);
+    assert!(mgr.push_frame(&lease_id, "dev:bp", 1, f2).is_ok());
     assert!(mgr.close_session(&lease_id));
-    assert!(mgr.session_transport_info(&lease_id).is_none());
+
+    // Partial physical write MUST fail explicitly after 1 attempt (never blindly retrying!)
+    let partial_lease = format!("partial-lease-{}", uuid::Uuid::new_v4().simple());
+    let attempts = Arc::new(AtomicUsize::new(0));
+    mgr.attach_physical_driver(
+        &partial_lease,
+        "partial-test-dev",
+        1,
+        Arc::new(PartialWriteTestDriver {
+            writes_attempted: attempts.clone(),
+            max_write_bytes: 4,
+        }),
+    )
+    .unwrap();
+    let f_big = encode_device_frame(DeviceFrameKind::Data, 1, None, &[0x55; 16]);
+    let err = mgr
+        .push_frame(&partial_lease, "partial-test-dev", 1, f_big)
+        .expect_err("partial write must return explicit error");
+    assert!(err.contains("Partial physical write") && err.contains("4/16"));
+    assert_eq!(
+        attempts.load(Ordering::Acquire),
+        1,
+        "partial write MUST NOT be blindly retried"
+    );
+    assert!(mgr.close_session(&partial_lease));
 }
 
 #[cfg(all(target_os = "linux", feature = "hw-embedded"))]
@@ -68,7 +261,6 @@ fn zczs_shared_memory_device_session_ring_has_no_duplicate_queue() {
 fn linux_real_os_pty_serial_driver_bidirectional_nxdf_streaming() {
     use nexus_io::hardware::drivers::linux::LinuxSerialDriver;
     use std::ffi::{c_char, c_int, c_void, CStr};
-    use std::sync::Arc;
 
     const O_RDWR: c_int = 0x0002;
     const O_NOCTTY: c_int = 0x0100;
@@ -94,7 +286,6 @@ fn linux_real_os_pty_serial_driver_bidirectional_nxdf_streaming() {
         .to_string_lossy()
         .to_string();
 
-    // Open the real kernel slave TTY using our zero-crate LinuxSerialDriver (`termios` raw 8N1)!
     let driver = Arc::new(
         LinuxSerialDriver::open("serial:pty-live", &slave_path, 115200)
             .expect("LinuxSerialDriver must open real kernel PTY slave"),
@@ -131,7 +322,7 @@ fn linux_real_os_pty_serial_driver_bidirectional_nxdf_streaming() {
     }
     assert_eq!(&master_rx[..got], tx_bytes, "Real kernel PTY master must receive exact TX bytes");
 
-    // 2. RX direction: write hardware bytes to kernel PTY master_fd -> pop_frame returns live NXDF!
+    // 2. RX direction: write hardware bytes to kernel PTY master_fd -> pop_frame drains strictly RX ring!
     let hw_reply = b"SENSOR-TEMP=23.4C\n";
     let written = unsafe { write(master_fd, hw_reply.as_ptr() as *const c_void, hw_reply.len()) };
     assert_eq!(written as usize, hw_reply.len());
@@ -140,18 +331,13 @@ fn linux_real_os_pty_serial_driver_bidirectional_nxdf_streaming() {
     for _ in 0..20 {
         if let Some(frame) = mgr.pop_frame(&lease_id) {
             let (_, payload) = decode_device_frame_borrowed(&frame).unwrap();
-            if payload == hw_reply {
-                rx_payload = payload.to_vec();
-                break;
-            }
+            assert_eq!(payload, hw_reply, "RX ring must NEVER mix with TX ring!");
+            rx_payload = payload.to_vec();
+            break;
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    assert_eq!(
-        rx_payload.as_slice(),
-        hw_reply,
-        "LocalDeviceSessionManager::pop_frame must yield real kernel PTY RX bytes as NXDF v1"
-    );
+    assert_eq!(rx_payload.as_slice(), hw_reply);
 
     assert!(mgr.close_session(&lease_id));
     unsafe {
