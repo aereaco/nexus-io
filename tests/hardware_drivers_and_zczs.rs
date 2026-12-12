@@ -343,24 +343,64 @@ fn linux_real_os_pty_serial_driver_bidirectional_nxdf_streaming() {
     unsafe {
         close(master_fd);
     }
+
+    // Verify strict termios error propagation: opening a regular file MUST fail `tcgetattr` (ENOTTY)!
+    let tmp_file = std::env::temp_dir().join(format!(
+        "nexus-not-a-tty-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::write(&tmp_file, b"not a tty").unwrap();
+    let err = LinuxSerialDriver::open("serial:bad", tmp_file.to_str().unwrap(), 115200)
+        .err()
+        .expect("opening a regular file MUST fail strict tcgetattr validation");
+    assert!(err.contains("tcgetattr"), "unexpected error: {}", err);
+    let _ = std::fs::remove_file(&tmp_file);
 }
 
 #[cfg(all(target_os = "windows", feature = "hw-audio"))]
 #[test]
-fn windows_real_winmm_audio_discovery_probe_runs_cleanly() {
+fn windows_real_winmm_audio_discovery_and_safe_playback_lifecycle() {
+    use nexus_io::hardware::drivers::windows_audio::WindowsWaveOutDriver;
     use nexus_io::hardware::fabric::probe_local_os_peripherals;
     use nexus_io::hardware::HardwareClass;
 
     let probed = probe_local_os_peripherals();
+    let mut playback_count = 0usize;
     for dev in &probed {
         if dev.class == HardwareClass::Audio {
             assert_eq!(dev.vendor, "windows-winmm");
             assert_eq!(dev.os, "windows");
             assert!(dev.id.starts_with("audio:winmm:"));
+            if dev.id.starts_with("audio:winmm:out:") {
+                playback_count += 1;
+            }
         }
     }
     println!(
-        "WINDOWS_WINMM_AUDIO_PROBED: {} audio endpoint(s) discovered",
-        probed.iter().filter(|d| d.class == HardwareClass::Audio).count()
+        "WINDOWS_WINMM_AUDIO_PROBED: {} audio endpoint(s) ({} playback)",
+        probed.iter().filter(|d| d.class == HardwareClass::Audio).count(),
+        playback_count
     );
+
+    // If a real Windows playback endpoint is present, exercise real owned-buffer WinMM playback & reclamation!
+    if playback_count > 0 {
+        let drv = WindowsWaveOutDriver::open("audio:winmm:out:0", 0, 44100, 2, 16)
+            .expect("open real Windows WinMM playback device 0");
+        // 10ms of 44.1kHz stereo 16-bit PCM silence (441 frames * 4 bytes = 1764 bytes)
+        let silence = vec![0u8; 441 * 4];
+        let written = drv.write_frame(DeviceFrameKind::Data, &silence).unwrap();
+        assert_eq!(written, silence.len());
+        // Wait for async hardware completion and verify safe reclamation via WHDR_DONE!
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while drv.in_flight_count() > 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            drv.in_flight_count(),
+            0,
+            "submitted WinMM buffer must reclaim cleanly after WHDR_DONE"
+        );
+        drv.close();
+        println!("WINDOWS_WINMM_PLAYBACK_OK: submitted 1764B PCM silence & reclaimed cleanly");
+    }
 }

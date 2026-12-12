@@ -4,11 +4,13 @@
 //! - Adds **ZERO** external crates to `core` (`373 <= 450` hard ceiling).
 //! - Separates physical device operation (`PhysicalDeviceSession`) from discovery
 //!   (`probe_local_os_peripherals`) and mesh lease coordination (`LocalDeviceSessionManager`).
-//! - Linux (`target_os = "linux"`): direct POSIX / Linux kernel ABI (`termios`, `GPIO_V2_*`,
-//!   `I2C_SLAVE`, `SPI_IOC_MESSAGE`, `/dev/snd/pcm*`, `AF_BLUETOOTH`/`BTPROTO_HCI`).
+//! - Linux (`target_os = "linux"`): direct POSIX / Linux kernel ABI (`termios` with strict error
+//!   propagation, `GPIO_V2_*`, `I2C_SLAVE`, zero-alloc simplex `SPI_IOC_MESSAGE`, device-negotiated
+//!   ALSA `SNDRV_PCM_IOCTL_HW_REFINE`/`HW_PARAMS`/`SW_PARAMS`/`PREPARE`/`WRITEI_FRAMES`/`READI_FRAMES`,
+//!   and `AF_BLUETOOTH`/`BTPROTO_HCI`).
 //! - Windows (`target_os = "windows"`): direct WinMM (`winmm.dll`) audio endpoint enumeration
-//!   (`waveOutGetNumDevs`/`waveOutGetDevCapsW`, `waveInGetNumDevs`/`waveInGetDevCapsW`) and
-//!   real PCM playback stream (`waveOutOpen`/`waveOutWrite`).
+//!   (`waveOut`/`waveIn`) and completion-reclaimed owned-buffer `WindowsWaveOutDriver` playback
+//!   (never freeing a buffer while WinMM retains ownership).
 
 use crate::hardware::fabric::DeviceFrameKind;
 
@@ -19,6 +21,7 @@ pub trait PhysicalDeviceSession: Send + Sync {
     fn device_id(&self) -> &str;
     fn driver_name(&self) -> &'static str;
     /// Write raw payload bytes from a validated `NXDF` v1 frame to the physical peripheral.
+    /// Returns the exact number of bytes written (partial writes are reported honestly).
     fn write_frame(&self, kind: DeviceFrameKind, payload: &[u8]) -> Result<usize, String>;
     /// Non-blocking read of raw bytes from the physical peripheral into `dst` (`0` if no data ready).
     fn read_frame(&self, dst: &mut [u8]) -> Result<usize, String>;
@@ -58,7 +61,7 @@ pub mod linux {
     }
 
     // -------------------------------------------------------------------------
-    // 1a. Linux Serial / UART / PTY Driver (`hw-embedded`, real `termios` I/O)
+    // 1a. Linux Serial / UART / PTY Driver (`hw-embedded`, strict `termios` I/O)
     // -------------------------------------------------------------------------
     #[cfg(feature = "hw-embedded")]
     #[repr(C)]
@@ -83,19 +86,19 @@ pub mod linux {
     }
 
     #[cfg(feature = "hw-embedded")]
-    fn baud_to_speed_const(baud: u32) -> u32 {
+    fn baud_to_speed_const(baud: u32) -> Result<u32, String> {
         match baud {
-            9600 => 0o000015,
-            19200 => 0o000016,
-            38400 => 0o000017,
-            57600 => 0o010001,
-            115200 => 0o010002,
-            230400 => 0o010003,
-            _ => 0o010002, // default 115200
+            9600 => Ok(0o000015),
+            19200 => Ok(0o000016),
+            38400 => Ok(0o000017),
+            57600 => Ok(0o010001),
+            115200 => Ok(0o010002),
+            230400 => Ok(0o010003),
+            other => Err(format!("Unsupported standard baud rate {}", other)),
         }
     }
 
-    /// Real Linux Serial / UART / PTY driver (`termios` raw 8N1 + non-blocking POSIX I/O).
+    /// Real Linux Serial / UART / PTY driver (`termios` raw 8N1 + strict error propagation).
     #[cfg(feature = "hw-embedded")]
     pub struct LinuxSerialDriver {
         device_id: String,
@@ -105,20 +108,38 @@ pub mod linux {
     #[cfg(feature = "hw-embedded")]
     impl LinuxSerialDriver {
         pub fn open(device_id: impl Into<String>, path: &str, baud: u32) -> Result<Self, String> {
+            let spd = baud_to_speed_const(baud)?;
             let cpath = CString::new(path).map_err(|_| "Invalid serial path".to_string())?;
             let fd = unsafe { open(cpath.as_ptr(), O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC) };
             if fd < 0 {
                 return Err(format!("open('{}') failed (errno={})", path, last_errno()));
             }
             let mut tio: Termios = unsafe { std::mem::zeroed() };
-            if unsafe { tcgetattr(fd, &mut tio) } == 0 {
+            if unsafe { tcgetattr(fd, &mut tio) } != 0 {
+                let e = last_errno();
                 unsafe {
-                    cfmakeraw(&mut tio);
-                    let spd = baud_to_speed_const(baud);
-                    let _ = cfsetispeed(&mut tio, spd);
-                    let _ = cfsetospeed(&mut tio, spd);
-                    let _ = tcsetattr(fd, 0 /* TCSANOW */, &tio);
+                    close(fd);
                 }
+                return Err(format!("tcgetattr('{}') failed (errno={})", path, e));
+            }
+            unsafe {
+                cfmakeraw(&mut tio);
+            }
+            if unsafe { cfsetispeed(&mut tio, spd) } != 0
+                || unsafe { cfsetospeed(&mut tio, spd) } != 0
+            {
+                let e = last_errno();
+                unsafe {
+                    close(fd);
+                }
+                return Err(format!("cfset[io]speed({}, baud={}) failed (errno={})", path, baud, e));
+            }
+            if unsafe { tcsetattr(fd, 0 /* TCSANOW */, &tio) } != 0 {
+                let e = last_errno();
+                unsafe {
+                    close(fd);
+                }
+                return Err(format!("tcsetattr('{}') failed (errno={})", path, e));
             }
             Ok(Self {
                 device_id: device_id.into(),
@@ -303,7 +324,6 @@ pub mod linux {
         fn driver_name(&self) -> &'static str {
             "linux-gpio-v2-ioctl"
         }
-        /// Payload: `[bits: u64 LE]` or `[bits: u64 LE][mask: u64 LE]`.
         fn write_frame(&self, _kind: DeviceFrameKind, payload: &[u8]) -> Result<usize, String> {
             let fd = self.line_fd.load(Ordering::Acquire);
             if fd < 0 {
@@ -325,7 +345,6 @@ pub mod linux {
             }
             Ok(payload.len())
         }
-        /// Writes 16 bytes `[bits: u64 LE][mask: u64 LE]` into `dst`.
         fn read_frame(&self, dst: &mut [u8]) -> Result<usize, String> {
             let fd = self.line_fd.load(Ordering::Acquire);
             if fd < 0 {
@@ -364,7 +383,7 @@ pub mod linux {
     }
 
     // -------------------------------------------------------------------------
-    // 1c. Linux I2C & SPI Bus Drivers (`hw-embedded`, `/dev/i2c-*` & `/dev/spidev*`)
+    // 1c. Linux I2C & Zero-Alloc SPI Bus Drivers (`hw-embedded`)
     // -------------------------------------------------------------------------
     #[cfg(feature = "hw-embedded")]
     const I2C_SLAVE: c_ulong = 0x0703;
@@ -491,8 +510,20 @@ pub mod linux {
             if fd < 0 {
                 return Err(format!("open('{}') failed (errno={})", dev_path, last_errno()));
             }
-            let _ = unsafe { ioctl(fd, SPI_IOC_WR_MODE, &mode as *const u8) };
-            let _ = unsafe { ioctl(fd, SPI_IOC_WR_MAX_SPEED_HZ, &speed_hz as *const u32) };
+            if unsafe { ioctl(fd, SPI_IOC_WR_MODE, &mode as *const u8) } < 0 {
+                let e = last_errno();
+                unsafe {
+                    close(fd);
+                }
+                return Err(format!("SPI_IOC_WR_MODE({}) failed (errno={})", mode, e));
+            }
+            if unsafe { ioctl(fd, SPI_IOC_WR_MAX_SPEED_HZ, &speed_hz as *const u32) } < 0 {
+                let e = last_errno();
+                unsafe {
+                    close(fd);
+                }
+                return Err(format!("SPI_IOC_WR_MAX_SPEED_HZ({}) failed (errno={})", speed_hz, e));
+            }
             Ok(Self {
                 device_id: device_id.into(),
                 fd: AtomicI32::new(fd),
@@ -500,15 +531,17 @@ pub mod linux {
             })
         }
 
-        pub fn transfer_full_duplex(&self, tx: &[u8], rx: &mut [u8]) -> Result<usize, String> {
+        fn submit_transfer(&self, tx_ptr: u64, rx_ptr: u64, len: usize) -> Result<usize, String> {
             let fd = self.fd.load(Ordering::Acquire);
             if fd < 0 {
                 return Err("SPI device closed".into());
             }
-            let len = tx.len().min(rx.len());
+            if len > u32::MAX as usize {
+                return Err("SPI transfer exceeds u32::MAX".into());
+            }
             let mut tr = SpiIocTransfer {
-                tx_buf: tx.as_ptr() as u64,
-                rx_buf: rx.as_mut_ptr() as u64,
+                tx_buf: tx_ptr,
+                rx_buf: rx_ptr,
                 len: len as u32,
                 speed_hz: self.speed_hz,
                 delay_usecs: 0,
@@ -524,6 +557,11 @@ pub mod linux {
             }
             Ok(len)
         }
+
+        pub fn transfer_full_duplex(&self, tx: &[u8], rx: &mut [u8]) -> Result<usize, String> {
+            let len = tx.len().min(rx.len());
+            self.submit_transfer(tx.as_ptr() as u64, rx.as_mut_ptr() as u64, len)
+        }
     }
 
     #[cfg(feature = "hw-embedded")]
@@ -534,13 +572,13 @@ pub mod linux {
         fn driver_name(&self) -> &'static str {
             "linux-spidev-ioctl"
         }
+        /// Zero-allocation simplex TX (`rx_buf = 0` per Linux `spidev` kernel ABI).
         fn write_frame(&self, _kind: DeviceFrameKind, payload: &[u8]) -> Result<usize, String> {
-            let mut rx = vec![0u8; payload.len()];
-            self.transfer_full_duplex(payload, &mut rx)
+            self.submit_transfer(payload.as_ptr() as u64, 0, payload.len())
         }
+        /// Zero-allocation simplex RX (`tx_buf = 0` per Linux `spidev` kernel ABI).
         fn read_frame(&self, dst: &mut [u8]) -> Result<usize, String> {
-            let tx = vec![0u8; dst.len()];
-            self.transfer_full_duplex(&tx, dst)
+            self.submit_transfer(0, dst.as_mut_ptr() as u64, dst.len())
         }
         fn close(&self) {
             let fd = self.fd.swap(-1, Ordering::AcqRel);
@@ -560,26 +598,188 @@ pub mod linux {
     }
 
     // -------------------------------------------------------------------------
-    // 1d. Linux ALSA PCM Character Device Driver (`hw-audio`, `/dev/snd/pcm*`)
+    // 1d. Linux ALSA PCM Driver (`hw-audio`, verified `<sound/asound.h>` UAPI!)
+    //     Negotiates `HW_REFINE` -> `HW_PARAMS` -> `SW_PARAMS` -> `PREPARE` and
+    //     uses `WRITEI_FRAMES` / `READI_FRAMES` (`SndXferi`).
     // -------------------------------------------------------------------------
     #[cfg(feature = "hw-audio")]
-    const SNDRV_PCM_IOCTL_PREPARE: c_ulong = 0x4140;
+    pub const SNDRV_PCM_IOCTL_HW_REFINE: c_ulong = 0xc260_4110;
     #[cfg(feature = "hw-audio")]
-    const SNDRV_PCM_IOCTL_DROP: c_ulong = 0x4143;
+    pub const SNDRV_PCM_IOCTL_HW_PARAMS: c_ulong = 0xc260_4111;
+    #[cfg(feature = "hw-audio")]
+    pub const SNDRV_PCM_IOCTL_SW_PARAMS: c_ulong = 0xc088_4113;
+    #[cfg(feature = "hw-audio")]
+    pub const SNDRV_PCM_IOCTL_PREPARE: c_ulong = 0x4140;
+    #[cfg(feature = "hw-audio")]
+    pub const SNDRV_PCM_IOCTL_DROP: c_ulong = 0x4143;
+    #[cfg(feature = "hw-audio")]
+    pub const SNDRV_PCM_IOCTL_WRITEI_FRAMES: c_ulong = 0x4018_4150;
+    #[cfg(feature = "hw-audio")]
+    pub const SNDRV_PCM_IOCTL_READI_FRAMES: c_ulong = 0x8018_4151;
+
+    #[cfg(feature = "hw-audio")]
+    const ALSA_MASK_ACCESS: usize = 0;
+    #[cfg(feature = "hw-audio")]
+    const ALSA_MASK_FORMAT: usize = 1;
+    #[cfg(feature = "hw-audio")]
+    const ALSA_INT_CHANNELS: usize = 10 - 8; // SNDRV_PCM_HW_PARAM_CHANNELS - FIRST_INTERVAL
+    #[cfg(feature = "hw-audio")]
+    const ALSA_INT_RATE: usize = 11 - 8;
+    #[cfg(feature = "hw-audio")]
+    const ALSA_INT_PERIOD_SIZE: usize = 13 - 8;
+    #[cfg(feature = "hw-audio")]
+    const ALSA_INT_BUFFER_SIZE: usize = 17 - 8;
+
+    #[cfg(feature = "hw-audio")]
+    const ALSA_ACCESS_RW_INTERLEAVED: u32 = 3;
+    #[cfg(feature = "hw-audio")]
+    pub const ALSA_FORMAT_S16_LE: u32 = 2;
+    #[cfg(feature = "hw-audio")]
+    pub const ALSA_FORMAT_S32_LE: u32 = 10;
+    #[cfg(feature = "hw-audio")]
+    pub const ALSA_FORMAT_FLOAT_LE: u32 = 14;
+
+    #[cfg(feature = "hw-audio")]
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct SndMask {
+        pub bits: [u32; 8],
+    }
+
+    #[cfg(feature = "hw-audio")]
+    impl SndMask {
+        fn any() -> Self {
+            Self {
+                bits: [0xFFFF_FFFF; 8],
+            }
+        }
+        fn has_bit(&self, bit: u32) -> bool {
+            let word = (bit / 32) as usize;
+            let shift = bit % 32;
+            word < 8 && (self.bits[word] & (1u32 << shift)) != 0
+        }
+        fn set_only(&mut self, bit: u32) {
+            self.bits = [0; 8];
+            let word = (bit / 32) as usize;
+            let shift = bit % 32;
+            if word < 8 {
+                self.bits[word] = 1u32 << shift;
+            }
+        }
+    }
+
+    #[cfg(feature = "hw-audio")]
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct SndInterval {
+        pub min: u32,
+        pub max: u32,
+        pub flags: u32,
+    }
+
+    #[cfg(feature = "hw-audio")]
+    impl SndInterval {
+        fn any() -> Self {
+            Self {
+                min: 0,
+                max: u32::MAX,
+                flags: 0,
+            }
+        }
+        fn set_exact(&mut self, v: u32) {
+            self.min = v;
+            self.max = v;
+            self.flags = 0x4; // integer
+        }
+    }
+
+    /// Exact 608-byte Linux 64-bit `struct snd_pcm_hw_params` (verified against `<sound/asound.h>`).
+    #[cfg(feature = "hw-audio")]
+    #[repr(C)]
+    pub struct SndPcmHwParams {
+        pub flags: u32,
+        pub masks: [SndMask; 3],
+        pub mres: [SndMask; 5],
+        pub intervals: [SndInterval; 12],
+        pub ires: [SndInterval; 9],
+        pub rmask: u32,
+        pub cmask: u32,
+        pub info: u32,
+        pub msbits: u32,
+        pub rate_num: u32,
+        pub rate_den: u32,
+        pub fifo_size: usize,
+        pub reserved: [u8; 64],
+    }
+
+    /// Exact 136-byte Linux 64-bit `struct snd_pcm_sw_params` (verified against `<sound/asound.h>`).
+    #[cfg(feature = "hw-audio")]
+    #[repr(C)]
+    pub struct SndPcmSwParams {
+        pub tstamp_mode: c_int,
+        pub period_step: c_uint,
+        pub sleep_min: c_uint,
+        pub avail_min: usize,
+        pub xfer_align: usize,
+        pub start_threshold: usize,
+        pub stop_threshold: usize,
+        pub silence_threshold: usize,
+        pub silence_size: usize,
+        pub boundary: usize,
+        pub proto: c_uint,
+        pub tstamp_type: c_uint,
+        pub reserved: [u8; 56],
+    }
+
+    /// Exact 24-byte Linux 64-bit `struct snd_xferi` (verified against `<sound/asound.h>`).
+    #[cfg(feature = "hw-audio")]
+    #[repr(C)]
+    pub struct SndXferi {
+        pub result: isize,
+        pub buf: *mut c_void,
+        pub frames: usize,
+    }
+
+    #[cfg(all(feature = "hw-audio", target_pointer_width = "64"))]
+    const _: () = {
+        assert!(std::mem::size_of::<SndMask>() == 32);
+        assert!(std::mem::size_of::<SndInterval>() == 12);
+        assert!(std::mem::size_of::<SndPcmHwParams>() == 608);
+        assert!(std::mem::size_of::<SndPcmSwParams>() == 136);
+        assert!(std::mem::size_of::<SndXferi>() == 24);
+    };
+
+    #[cfg(feature = "hw-audio")]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct AlsaNegotiatedConfig {
+        pub format: u32,
+        pub bytes_per_sample: usize,
+        pub channels: u32,
+        pub sample_rate: u32,
+        pub period_frames: u32,
+        pub buffer_frames: u32,
+    }
 
     #[cfg(feature = "hw-audio")]
     pub struct LinuxAlsaPcmDriver {
         device_id: String,
         fd: AtomicI32,
+        capture: bool,
+        negotiated: AlsaNegotiatedConfig,
     }
 
     #[cfg(feature = "hw-audio")]
     impl LinuxAlsaPcmDriver {
+        /// Open an ALSA PCM device, refine actual kernel-supported capabilities via `HW_REFINE`,
+        /// negotiate format/channels/rate/periods within device bounds, apply `HW_PARAMS` +
+        /// `SW_PARAMS` + `PREPARE`, and fail cleanly (closing `fd`) if any ioctl fails.
         pub fn open(
             device_id: impl Into<String>,
             card: u32,
             device: u32,
             capture: bool,
+            preferred_rate: u32,
+            preferred_channels: u32,
         ) -> Result<Self, String> {
             let dir = if capture { 'c' } else { 'p' };
             let path = format!("/dev/snd/pcmC{}D{}{}", card, device, dir);
@@ -588,11 +788,120 @@ pub mod linux {
             if fd < 0 {
                 return Err(format!("open('{}') failed (errno={})", path, last_errno()));
             }
-            let _ = unsafe { ioctl(fd, SNDRV_PCM_IOCTL_PREPARE) };
+
+            let mut hw = SndPcmHwParams {
+                flags: 0,
+                masks: [SndMask::any(); 3],
+                mres: [SndMask { bits: [0; 8] }; 5],
+                intervals: [SndInterval::any(); 12],
+                ires: [SndInterval { min: 0, max: 0, flags: 0 }; 9],
+                rmask: 0xFFFF_FFFF,
+                cmask: 0,
+                info: 0,
+                msbits: 0,
+                rate_num: 0,
+                rate_den: 0,
+                fifo_size: 0,
+                reserved: [0u8; 64],
+            };
+
+            // 1. Query actual supported hardware capabilities via SNDRV_PCM_IOCTL_HW_REFINE!
+            if unsafe { ioctl(fd, SNDRV_PCM_IOCTL_HW_REFINE, &mut hw as *mut _) } < 0 {
+                let e = last_errno();
+                unsafe {
+                    close(fd);
+                }
+                return Err(format!("ALSA HW_REFINE('{}') failed (errno={})", path, e));
+            }
+            if !hw.masks[ALSA_MASK_ACCESS].has_bit(ALSA_ACCESS_RW_INTERLEAVED) {
+                unsafe {
+                    close(fd);
+                }
+                return Err(format!("ALSA '{}' does not support RW_INTERLEAVED access", path));
+            }
+            hw.masks[ALSA_MASK_ACCESS].set_only(ALSA_ACCESS_RW_INTERLEAVED);
+
+            // Negotiate sample format dynamically from kernel-supported mask (never hardcode blindly!)
+            let (fmt, bps) = if hw.masks[ALSA_MASK_FORMAT].has_bit(ALSA_FORMAT_S16_LE) {
+                (ALSA_FORMAT_S16_LE, 2usize)
+            } else if hw.masks[ALSA_MASK_FORMAT].has_bit(ALSA_FORMAT_S32_LE) {
+                (ALSA_FORMAT_S32_LE, 4usize)
+            } else if hw.masks[ALSA_MASK_FORMAT].has_bit(ALSA_FORMAT_FLOAT_LE) {
+                (ALSA_FORMAT_FLOAT_LE, 4usize)
+            } else {
+                unsafe {
+                    close(fd);
+                }
+                return Err(format!(
+                    "ALSA '{}' supports none of S16_LE/S32_LE/FLOAT_LE (mask0=0x{:08x})",
+                    path, hw.masks[ALSA_MASK_FORMAT].bits[0]
+                ));
+            };
+            hw.masks[ALSA_MASK_FORMAT].set_only(fmt);
+
+            let ch_range = hw.intervals[ALSA_INT_CHANNELS];
+            let channels = preferred_channels.clamp(ch_range.min.max(1), ch_range.max.max(1));
+            hw.intervals[ALSA_INT_CHANNELS].set_exact(channels);
+
+            let rate_range = hw.intervals[ALSA_INT_RATE];
+            let sample_rate = preferred_rate.clamp(rate_range.min.max(8000), rate_range.max.max(8000));
+            hw.intervals[ALSA_INT_RATE].set_exact(sample_rate);
+
+            hw.rmask = 0xFFFF_FFFF;
+            if unsafe { ioctl(fd, SNDRV_PCM_IOCTL_HW_PARAMS, &mut hw as *mut _) } < 0 {
+                let e = last_errno();
+                unsafe {
+                    close(fd);
+                }
+                return Err(format!("ALSA HW_PARAMS('{}') failed (errno={})", path, e));
+            }
+
+            let period_frames = hw.intervals[ALSA_INT_PERIOD_SIZE].min.max(256);
+            let buffer_frames = hw.intervals[ALSA_INT_BUFFER_SIZE]
+                .min
+                .max(period_frames.saturating_mul(2));
+
+            // 2. Apply SNDRV_PCM_IOCTL_SW_PARAMS
+            let mut sw: SndPcmSwParams = unsafe { std::mem::zeroed() };
+            sw.period_step = 1;
+            sw.avail_min = period_frames as usize;
+            sw.xfer_align = 1;
+            sw.start_threshold = if capture { 1 } else { period_frames as usize };
+            sw.stop_threshold = buffer_frames as usize;
+            if unsafe { ioctl(fd, SNDRV_PCM_IOCTL_SW_PARAMS, &mut sw as *mut _) } < 0 {
+                let e = last_errno();
+                unsafe {
+                    close(fd);
+                }
+                return Err(format!("ALSA SW_PARAMS('{}') failed (errno={})", path, e));
+            }
+
+            // 3. Prepare stream (strictly checked!)
+            if unsafe { ioctl(fd, SNDRV_PCM_IOCTL_PREPARE) } < 0 {
+                let e = last_errno();
+                unsafe {
+                    close(fd);
+                }
+                return Err(format!("ALSA PREPARE('{}') failed (errno={})", path, e));
+            }
+
             Ok(Self {
                 device_id: device_id.into(),
                 fd: AtomicI32::new(fd),
+                capture,
+                negotiated: AlsaNegotiatedConfig {
+                    format: fmt,
+                    bytes_per_sample: bps,
+                    channels,
+                    sample_rate,
+                    period_frames,
+                    buffer_frames,
+                },
             })
+        }
+
+        pub fn negotiated_config(&self) -> AlsaNegotiatedConfig {
+            self.negotiated
         }
     }
 
@@ -609,30 +918,57 @@ pub mod linux {
             if fd < 0 {
                 return Err("ALSA PCM closed".into());
             }
-            let n = unsafe { write(fd, payload.as_ptr() as *const c_void, payload.len()) };
-            if n < 0 {
+            if self.capture {
+                return Err("Cannot write_frame to capture-only ALSA PCM stream".into());
+            }
+            let frame_bytes = (self.negotiated.channels as usize) * self.negotiated.bytes_per_sample;
+            if frame_bytes == 0 || payload.len() % frame_bytes != 0 {
+                return Err(format!(
+                    "ALSA PCM payload ({} bytes) must be a multiple of frame size ({} bytes)",
+                    payload.len(),
+                    frame_bytes
+                ));
+            }
+            let mut xfer = SndXferi {
+                result: 0,
+                buf: payload.as_ptr() as *mut c_void,
+                frames: payload.len() / frame_bytes,
+            };
+            if unsafe { ioctl(fd, SNDRV_PCM_IOCTL_WRITEI_FRAMES, &mut xfer as *mut _) } < 0 {
                 let e = last_errno();
                 if e == EAGAIN {
                     return Ok(0);
                 }
-                return Err(format!("ALSA PCM write failed (errno={})", e));
+                return Err(format!("ALSA WRITEI_FRAMES failed (errno={})", e));
             }
-            Ok(n as usize)
+            Ok((xfer.result.max(0) as usize) * frame_bytes)
         }
         fn read_frame(&self, dst: &mut [u8]) -> Result<usize, String> {
             let fd = self.fd.load(Ordering::Acquire);
             if fd < 0 {
                 return Err("ALSA PCM closed".into());
             }
-            let n = unsafe { read(fd, dst.as_mut_ptr() as *mut c_void, dst.len()) };
-            if n < 0 {
+            if !self.capture {
+                return Ok(0);
+            }
+            let frame_bytes = (self.negotiated.channels as usize) * self.negotiated.bytes_per_sample;
+            let frames = dst.len() / frame_bytes.max(1);
+            if frames == 0 {
+                return Ok(0);
+            }
+            let mut xfer = SndXferi {
+                result: 0,
+                buf: dst.as_mut_ptr() as *mut c_void,
+                frames,
+            };
+            if unsafe { ioctl(fd, SNDRV_PCM_IOCTL_READI_FRAMES, &mut xfer as *mut _) } < 0 {
                 let e = last_errno();
                 if e == EAGAIN {
                     return Ok(0);
                 }
-                return Err(format!("ALSA PCM read failed (errno={})", e));
+                return Err(format!("ALSA READI_FRAMES failed (errno={})", e));
             }
-            Ok(n as usize)
+            Ok((xfer.result.max(0) as usize) * frame_bytes)
         }
         fn close(&self) {
             let fd = self.fd.swap(-1, Ordering::AcqRel);
@@ -772,7 +1108,7 @@ pub mod linux {
 }
 
 // =============================================================================
-// 2. Windows WinMM Audio Discovery & Real PCM Playback Driver (Zero Extra Crates!)
+// 2. Windows WinMM Audio Discovery & Safe Owned-Buffer PCM Playback Driver
 // =============================================================================
 
 #[cfg(all(target_os = "windows", feature = "hw-audio"))]
@@ -780,9 +1116,13 @@ pub mod windows_audio {
     use super::PhysicalDeviceSession;
     use crate::hardware::fabric::DeviceFrameKind;
     use crate::hardware::{HardwareClass, HardwareDevice};
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, VecDeque};
     use std::ffi::c_void;
     use std::sync::Mutex;
+
+    const MMSYSERR_NOERROR: u32 = 0;
+    const WHDR_DONE: u32 = 0x0000_0001;
+    const MAX_INFLIGHT_BUFFERS: usize = 32;
 
     #[repr(C)]
     struct WaveOutCapsW {
@@ -871,7 +1211,7 @@ pub mod windows_audio {
                     std::mem::size_of::<WaveOutCapsW>() as u32,
                 )
             };
-            if rc == 0 {
+            if rc == MMSYSERR_NOERROR {
                 let name = utf16_nul_to_string(&caps.sz_pname);
                 out.push(HardwareDevice {
                     id: format!("audio:winmm:out:{}", i),
@@ -901,7 +1241,7 @@ pub mod windows_audio {
                     std::mem::size_of::<WaveInCapsW>() as u32,
                 )
             };
-            if rc == 0 {
+            if rc == MMSYSERR_NOERROR {
                 let name = utf16_nul_to_string(&caps.sz_pname);
                 out.push(HardwareDevice {
                     id: format!("audio:winmm:in:{}", i),
@@ -924,10 +1264,26 @@ pub mod windows_audio {
         out
     }
 
-    /// Real Windows WinMM PCM audio playback driver (`waveOutOpen` / `waveOutWrite`).
+    /// Heap-pinned PCM buffer + `WaveHdr` kept alive until WinMM sets `WHDR_DONE` AND
+    /// `waveOutUnprepareHeader` returns `MMSYSERR_NOERROR`. Never freed while in use by WinMM.
+    struct InFlightWaveBuffer {
+        _pcm: Box<[u8]>,
+        hdr: Box<WaveHdr>,
+    }
+
+    // SAFETY: Protected by `WindowsWaveOutDriver`'s internal `Mutex<WaveOutInner>`.
+    unsafe impl Send for InFlightWaveBuffer {}
+
+    struct WaveOutInner {
+        hwo: usize,
+        in_flight: VecDeque<InFlightWaveBuffer>,
+    }
+
+    /// Real Windows WinMM PCM audio playback driver (`waveOutOpen` / `waveOutWrite`) with
+    /// completion-driven buffer reclamation and zero use-after-free hazard on async playback or close.
     pub struct WindowsWaveOutDriver {
         device_id: String,
-        handle: Mutex<usize>, // raw HWAVEOUT stored as usize for Send+Sync
+        inner: Mutex<WaveOutInner>,
     }
 
     impl WindowsWaveOutDriver {
@@ -950,13 +1306,52 @@ pub mod windows_audio {
             };
             let mut hwo: *mut c_void = std::ptr::null_mut();
             let rc = unsafe { waveOutOpen(&mut hwo, winmm_dev_id, &fmt, 0, 0, 0) };
-            if rc != 0 || hwo.is_null() {
+            if rc != MMSYSERR_NOERROR || hwo.is_null() {
                 return Err(format!("waveOutOpen(dev={}) failed (mmresult={})", winmm_dev_id, rc));
             }
             Ok(Self {
                 device_id: device_id.into(),
-                handle: Mutex::new(hwo as usize),
+                inner: Mutex::new(WaveOutInner {
+                    hwo: hwo as usize,
+                    in_flight: VecDeque::new(),
+                }),
             })
+        }
+
+        fn reclaim_completed_locked(inner: &mut WaveOutInner) -> usize {
+            let hwo = inner.hwo as *mut c_void;
+            if hwo.is_null() {
+                return 0;
+            }
+            let hdr_sz = std::mem::size_of::<WaveHdr>() as u32;
+            let mut reclaimed = 0usize;
+            let mut remaining = VecDeque::with_capacity(inner.in_flight.len());
+            while let Some(mut buf) = inner.in_flight.pop_front() {
+                let flags = unsafe { std::ptr::read_volatile(&buf.hdr.dw_flags) };
+                if (flags & WHDR_DONE) != 0 {
+                    let rc = unsafe {
+                        waveOutUnprepareHeader(hwo, &mut *buf.hdr as *mut WaveHdr, hdr_sz)
+                    };
+                    if rc == MMSYSERR_NOERROR {
+                        reclaimed += 1;
+                        drop(buf); // Safe: WinMM confirmed WHDR_DONE AND unprepared cleanly!
+                        continue;
+                    }
+                }
+                remaining.push_back(buf);
+            }
+            inner.in_flight = remaining;
+            reclaimed
+        }
+
+        pub fn in_flight_count(&self) -> usize {
+            self.inner
+                .lock()
+                .map(|mut g| {
+                    Self::reclaim_completed_locked(&mut g);
+                    g.in_flight.len()
+                })
+                .unwrap_or(0)
         }
     }
 
@@ -968,13 +1363,27 @@ pub mod windows_audio {
             "windows-winmm-waveout"
         }
         fn write_frame(&self, _kind: DeviceFrameKind, payload: &[u8]) -> Result<usize, String> {
-            let guard = self.handle.lock().map_err(|_| "WinMM handle lock poisoned".to_string())?;
-            let hwo = (*guard) as *mut c_void;
+            if payload.is_empty() {
+                return Ok(0);
+            }
+            let mut inner = self
+                .inner
+                .lock()
+                .map_err(|_| "WinMM handle lock poisoned".to_string())?;
+            let hwo = inner.hwo as *mut c_void;
             if hwo.is_null() {
                 return Err("WinMM waveOut handle closed".into());
             }
-            let mut pcm = payload.to_vec();
-            let mut hdr = WaveHdr {
+            Self::reclaim_completed_locked(&mut inner);
+            if inner.in_flight.len() >= MAX_INFLIGHT_BUFFERS {
+                return Err(format!(
+                    "WinMM waveOut in-flight buffer limit ({}) reached (backpressure)",
+                    MAX_INFLIGHT_BUFFERS
+                ));
+            }
+
+            let mut pcm = payload.to_vec().into_boxed_slice();
+            let mut hdr = Box::new(WaveHdr {
                 lp_data: pcm.as_mut_ptr(),
                 dw_buffer_length: pcm.len() as u32,
                 dw_bytes_recorded: 0,
@@ -983,39 +1392,59 @@ pub mod windows_audio {
                 dw_loops: 0,
                 lp_next: std::ptr::null_mut(),
                 reserved: 0,
-            };
+            });
             let hdr_sz = std::mem::size_of::<WaveHdr>() as u32;
-            let rc_prep = unsafe { waveOutPrepareHeader(hwo, &mut hdr, hdr_sz) };
-            if rc_prep != 0 {
+            let rc_prep = unsafe { waveOutPrepareHeader(hwo, &mut *hdr as *mut WaveHdr, hdr_sz) };
+            if rc_prep != MMSYSERR_NOERROR {
                 return Err(format!("waveOutPrepareHeader failed (mmresult={})", rc_prep));
             }
-            let rc_wr = unsafe { waveOutWrite(hwo, &mut hdr, hdr_sz) };
-            // Wait briefly for WHDR_DONE (0x1) so stack buffer remains valid before unpreparing.
-            let mut spins = 0u32;
-            while (unsafe { std::ptr::read_volatile(&hdr.dw_flags) } & 0x1) == 0 && spins < 500 {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-                spins += 1;
-            }
-            unsafe {
-                let _ = waveOutUnprepareHeader(hwo, &mut hdr, hdr_sz);
-            }
-            if rc_wr != 0 {
+            let rc_wr = unsafe { waveOutWrite(hwo, &mut *hdr as *mut WaveHdr, hdr_sz) };
+            if rc_wr != MMSYSERR_NOERROR {
+                // Only unprepare if submission failed immediately; keep pinned if still playing.
+                let rc_un =
+                    unsafe { waveOutUnprepareHeader(hwo, &mut *hdr as *mut WaveHdr, hdr_sz) };
+                if rc_un != MMSYSERR_NOERROR {
+                    inner.in_flight.push_back(InFlightWaveBuffer { _pcm: pcm, hdr });
+                }
                 return Err(format!("waveOutWrite failed (mmresult={})", rc_wr));
             }
-            Ok(pcm.len())
+            let written = pcm.len();
+            inner
+                .in_flight
+                .push_back(InFlightWaveBuffer { _pcm: pcm, hdr });
+            Ok(written)
         }
         fn read_frame(&self, _dst: &mut [u8]) -> Result<usize, String> {
             Ok(0)
         }
         fn close(&self) {
-            if let Ok(mut guard) = self.handle.lock() {
-                let hwo = (*guard) as *mut c_void;
-                if !hwo.is_null() {
-                    *guard = 0;
-                    unsafe {
-                        let _ = waveOutReset(hwo);
-                        let _ = waveOutClose(hwo);
+            if let Ok(mut inner) = self.inner.lock() {
+                let hwo = inner.hwo as *mut c_void;
+                if hwo.is_null() {
+                    return;
+                }
+                // 1. Halt active DMA playback so WinMM transitions all pending buffers to WHDR_DONE.
+                let _ = unsafe { waveOutReset(hwo) };
+                // 2. Poll until EVERY submitted header is WHDR_DONE and cleanly unprepared.
+                for _ in 0..200 {
+                    Self::reclaim_completed_locked(&mut inner);
+                    if inner.in_flight.is_empty() {
+                        break;
                     }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                // 3. Only close and free if all buffers were safely unprepared; never UAF on a wedged driver!
+                if inner.in_flight.is_empty() {
+                    let rc = unsafe { waveOutClose(hwo) };
+                    if rc == MMSYSERR_NOERROR {
+                        inner.hwo = 0;
+                    }
+                } else {
+                    // Soundness invariant: leak unreleased driver-owned buffers rather than UAF.
+                    while let Some(leaked) = inner.in_flight.pop_front() {
+                        std::mem::forget(leaked);
+                    }
+                    inner.hwo = 0;
                 }
             }
         }
