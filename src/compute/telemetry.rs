@@ -35,7 +35,7 @@ impl NodeResources {
         sys.refresh_all();
 
         // 1. Core CPU & Memory Telemetry
-        let cpu_cores = sys.physical_core_count().unwrap_or(1).max(1) as u32;
+        let cpu_cores = System::physical_core_count().unwrap_or(1).max(1) as u32;
         let cpu_load_pct = (sys.global_cpu_usage().clamp(0.0, 100.0) as u32).min(100);
         let memory_total = sys.total_memory();
         let memory_free = sys.available_memory().max(sys.free_memory());
@@ -150,8 +150,15 @@ impl NodeResources {
         }
         if ram_mb > 0 {
             let bytes = ram_mb.saturating_mul(1024 * 1024);
+            let prev_total = self.memory_total;
             self.memory_total = bytes;
-            self.memory_free = self.memory_free.min(bytes).max(bytes);
+            if prev_total == 0 && self.memory_free == 0 {
+                // Synthetic / unscanned resource struct initialized strictly from daemon config
+                self.memory_free = bytes;
+            } else {
+                // Cap observed host free memory at the configured daemon ceiling; never inflate!
+                self.memory_free = self.memory_free.min(bytes);
+            }
         }
         if let Some(gpus) = advertised_gpus {
             self.gpus = gpus.to_vec();
@@ -218,5 +225,58 @@ impl NodeResources {
         ];
         engine.query_scoped("nexus", "system", surql, bindings).await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_resources(total_mb: u64, free_mb: u64) -> NodeResources {
+        NodeResources {
+            cpu_cores: 8,
+            cpu_load_pct: 25,
+            memory_total: total_mb * 1024 * 1024,
+            memory_free: free_mb * 1024 * 1024,
+            storage_total: 100 * 1024 * 1024 * 1024,
+            storage_free: 50 * 1024 * 1024 * 1024,
+            gpus: vec![],
+            is_green: false,
+            labels: BTreeMap::new(),
+            timestamp: 0,
+        }
+    }
+
+    #[test]
+    fn daemon_ram_override_caps_free_memory_and_never_inflates() {
+        let empty = BTreeMap::new();
+
+        // Ceiling below total AND above free: free MUST stay at observed 2048 MiB (never inflated to 8192 MiB!)
+        let capped_high = sample_resources(16384, 2048).with_daemon_overrides(0, 8192, None, None, &empty);
+        assert_eq!(capped_high.memory_total, 8192 * 1024 * 1024);
+        assert_eq!(capped_high.memory_free_mb(), 2048);
+
+        // Ceiling below both total AND free: free MUST clamp down to ceiling (4096 MiB)
+        let capped_low = sample_resources(16384, 10240).with_daemon_overrides(0, 4096, None, None, &empty);
+        assert_eq!(capped_low.memory_total, 4096 * 1024 * 1024);
+        assert_eq!(capped_low.memory_free_mb(), 4096);
+
+        // Ceiling above host total: free MUST stay at observed 3072 MiB (never inflated to 32768 MiB!)
+        let above_host = sample_resources(8192, 3072).with_daemon_overrides(0, 32768, None, None, &empty);
+        assert_eq!(above_host.memory_total, 32768 * 1024 * 1024);
+        assert_eq!(above_host.memory_free_mb(), 3072);
+
+        // Zero RAM override leaves observed memory untouched
+        let unchanged = sample_resources(16384, 6144).with_daemon_overrides(4, 0, None, Some(true), &empty);
+        assert_eq!(unchanged.cpu_cores, 4);
+        assert_eq!(unchanged.memory_total, 16384 * 1024 * 1024);
+        assert_eq!(unchanged.memory_free_mb(), 6144);
+        assert!(unchanged.is_green);
+        assert_eq!(unchanged.labels.get("green").map(String::as_str), Some("true"));
+
+        // Synthetic zero-initialized struct adopts override as initial free capacity
+        let synthetic = sample_resources(0, 0).with_daemon_overrides(2, 2048, None, None, &empty);
+        assert_eq!(synthetic.memory_total, 2048 * 1024 * 1024);
+        assert_eq!(synthetic.memory_free_mb(), 2048);
     }
 }

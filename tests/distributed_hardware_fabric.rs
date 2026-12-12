@@ -45,11 +45,21 @@ fn make_temp_dir(label: &str) -> PathBuf {
 }
 
 fn pick_free_port() -> u16 {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static USED: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
+    let used = USED.get_or_init(|| Mutex::new(HashSet::new()));
     loop {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
         if let Some(rp) = port.checked_add(1000) {
+            let mut guard = used.lock().unwrap();
+            if guard.contains(&port) || guard.contains(&rp) {
+                continue;
+            }
             if std::net::TcpListener::bind(("127.0.0.1", rp)).is_ok() {
+                guard.insert(port);
+                guard.insert(rp);
                 return port;
             }
         }

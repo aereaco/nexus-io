@@ -224,7 +224,7 @@ chrono = { version = "0.4", features = ["serde"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serde_norway = { version = "0.9", optional = true }
-sysinfo = { version = "0.31", features = ["system", "user"] }
+sysinfo = { version = "0.39", features = ["system", "user"] }
 futures = "0.3"
 anyhow = "1.0"
 hex = "0.4"

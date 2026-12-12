@@ -19,8 +19,10 @@ fi
 mkdir -p "$JNI_OUT/arm64-v8a" "$JNI_OUT/x86_64"
 cd "$IO_ROOT"
 
+ANDROID_MIN_SDK="${ANDROID_MIN_SDK:-26}"
+
 if command -v cargo-ndk >/dev/null 2>&1; then
-  cargo ndk -t arm64-v8a -t x86_64 -o "$JNI_OUT" \
+  cargo ndk -p "$ANDROID_MIN_SDK" -t arm64-v8a -t x86_64 -o "$JNI_OUT" \
     build --release --no-default-features --features "core" --lib
 else
   cargo build --release --no-default-features --features "core" --target aarch64-linux-android --lib

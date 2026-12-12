@@ -284,19 +284,58 @@ impl OsSharedMemoryMapping {
 
     #[cfg(unix)]
     pub fn create(unique_tag: &str, len: usize) -> Result<Self, ArenaError> {
-        use std::ffi::CString;
+        use std::ffi::{c_char, CString};
 
+        // Platform-accurate POSIX `fcntl.h` flags (Linux vs macOS/BSD differ on O_CREAT/O_EXCL!).
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        const O_CREAT: i32 = 0x0200;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        const O_EXCL: i32 = 0x0800;
+
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        )))]
         const O_CREAT: i32 = 0x0040;
-        const O_RDWR: i32 = 0x0002;
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        )))]
         const O_EXCL: i32 = 0x0080;
+
+        const O_RDWR: i32 = 0x0002;
         const PROT_READ: i32 = 0x1;
         const PROT_WRITE: i32 = 0x2;
         const MAP_SHARED: i32 = 0x01;
 
         #[cfg_attr(target_os = "linux", link(name = "rt"))]
         extern "C" {
-            fn shm_open(name: *const i8, oflag: i32, mode: u32) -> i32;
-            fn shm_unlink(name: *const i8) -> i32;
+            // Variadic signature is mandatory on macOS Apple Silicon (aarch64-apple-darwin) ABI
+            // where `shm_open(const char*, int, ...)` passes `mode` on the stack!
+            fn shm_open(name: *const c_char, oflag: i32, ...) -> i32;
+            fn shm_unlink(name: *const c_char) -> i32;
             fn ftruncate(fd: i32, length: i64) -> i32;
             fn close(fd: i32) -> i32;
             fn mmap(
@@ -312,9 +351,16 @@ impl OsSharedMemoryMapping {
         if len == 0 {
             return Err(ArenaError::InvalidCapacity);
         }
-        let name = format!("/nxshm_{}", unique_tag);
+        // macOS enforces `PSHMNAMLEN == 31` bytes (including leading '/' and NUL).
+        // Keep object names strictly <= 27 bytes across all Unix platforms via BLAKE3 compaction.
+        let name = if unique_tag.len() <= 22 && !unique_tag.contains('/') {
+            format!("/nx_{}", unique_tag)
+        } else {
+            let h = blake3::hash(unique_tag.as_bytes());
+            format!("/nx_{}", &h.to_hex()[..22])
+        };
         let c_name = CString::new(name.as_str()).map_err(|_| ArenaError::InvalidCapacity)?;
-        let fd = unsafe { shm_open(c_name.as_ptr(), O_CREAT | O_RDWR | O_EXCL, 0o600) };
+        let fd = unsafe { shm_open(c_name.as_ptr(), O_CREAT | O_RDWR | O_EXCL, 0o600u32) };
         if fd < 0 {
             return Err(ArenaError::UnsupportedTransport);
         }
@@ -353,7 +399,7 @@ impl OsSharedMemoryMapping {
 
     #[cfg(unix)]
     pub fn attach(name: &str, len: usize) -> Result<Self, ArenaError> {
-        use std::ffi::CString;
+        use std::ffi::{c_char, CString};
 
         const O_RDWR: i32 = 0x0002;
         const PROT_READ: i32 = 0x1;
@@ -362,7 +408,7 @@ impl OsSharedMemoryMapping {
 
         #[cfg_attr(target_os = "linux", link(name = "rt"))]
         extern "C" {
-            fn shm_open(name: *const i8, oflag: i32, mode: u32) -> i32;
+            fn shm_open(name: *const c_char, oflag: i32, ...) -> i32;
             fn close(fd: i32) -> i32;
             fn mmap(
                 addr: *mut std::ffi::c_void,
@@ -378,7 +424,7 @@ impl OsSharedMemoryMapping {
             return Err(ArenaError::InvalidCapacity);
         }
         let c_name = CString::new(name).map_err(|_| ArenaError::NotFound)?;
-        let fd = unsafe { shm_open(c_name.as_ptr(), O_RDWR, 0o600) };
+        let fd = unsafe { shm_open(c_name.as_ptr(), O_RDWR, 0o600u32) };
         if fd < 0 {
             return Err(ArenaError::NotFound);
         }
@@ -528,7 +574,7 @@ impl Drop for OsSharedMemoryMapping {
             extern "C" {
                 fn munmap(addr: *mut std::ffi::c_void, length: usize) -> i32;
                 fn close(fd: i32) -> i32;
-                fn shm_unlink(name: *const i8) -> i32;
+                fn shm_unlink(name: *const std::ffi::c_char) -> i32;
             }
             munmap(self.ptr as *mut std::ffi::c_void, self.len);
             close(self.fd);

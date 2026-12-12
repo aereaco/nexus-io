@@ -49,6 +49,10 @@ impl Command for ComputeRouteCommand {
             min_cpu: min_cpu as u32,
             min_ram_mb: min_ram as u64,
             min_vram_mb: min_vram as u64,
+            min_storage_mb: 0,
+            requires: vec![],
+            required_labels: Default::default(),
+            affinity_key: None,
         };
 
         // Fetch Grid State (Fluid Object Projection)
