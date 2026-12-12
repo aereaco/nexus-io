@@ -256,6 +256,115 @@ fn device_session_explicit_backpressure_and_no_blind_partial_write_retry() {
     assert!(mgr.close_session(&partial_lease));
 }
 
+struct FullFlowTestDriver {
+    writes_completed: Arc<AtomicUsize>,
+    bytes_written: Arc<AtomicUsize>,
+    reads_attempted: Arc<AtomicUsize>,
+    rx_chunk: Vec<u8>,
+}
+
+impl PhysicalDeviceSession for FullFlowTestDriver {
+    fn device_id(&self) -> &str {
+        "flow-test-dev"
+    }
+    fn driver_name(&self) -> &'static str {
+        "flow-test"
+    }
+    fn write_frame(&self, _kind: DeviceFrameKind, payload: &[u8]) -> Result<usize, String> {
+        self.writes_completed.fetch_add(1, Ordering::AcqRel);
+        self.bytes_written.fetch_add(payload.len(), Ordering::AcqRel);
+        Ok(payload.len())
+    }
+    fn read_frame(&self, dst: &mut [u8]) -> Result<usize, String> {
+        self.reads_attempted.fetch_add(1, Ordering::AcqRel);
+        let n = self.rx_chunk.len().min(dst.len());
+        dst[..n].copy_from_slice(&self.rx_chunk[..n]);
+        Ok(n)
+    }
+    fn close(&self) {}
+}
+
+#[test]
+fn atomic_shm_crash_recovery_zero_drop_rx_backpressure_and_sustained_tx_flush() {
+    // 1. Single-atomic crash recovery: simulated crashed PID 999999 blocks writes until recovered ONLY with matching PID!
+    let arena = NexusSharedArena::new();
+    let owner = format!("crash-rec-{}", uuid::Uuid::new_v4().simple());
+    let desc = arena
+        .alloc_ring(&owner, "crash-ring", 256, TransportMode::SharedMemory)
+        .unwrap();
+    let ring = arena.get_ring(desc.handle, Some(&owner)).unwrap();
+    assert!(ring.try_lock_producer_as_pid(999_999));
+    assert_eq!(ring.side_owner_pids(), (999_999, 0));
+    assert_eq!(
+        ring.write_framed_atomic(b"blocked").err(),
+        Some(nexus_io::arena::ArenaError::Busy)
+    );
+    // Wrong PID MUST NOT steal the lock
+    assert!(!ring.recover_crashed_producer(123_456));
+    assert_eq!(ring.side_owner_pids(), (999_999, 0));
+    // Exact dead PID recovers atomically in one CAS
+    assert!(ring.recover_crashed_producer(999_999));
+    assert_eq!(ring.side_owner_pids(), (0, 0));
+    assert!(ring.write_framed_atomic(b"recovered-ok").is_ok());
+    assert_eq!(arena.revoke_owner(&owner), 1);
+
+    // 2. Sustained TX streaming (> 2x tx_ring capacity) through attached driver NEVER fills tx_ring,
+    //    AND RX backpressure NEVER calls `drv.read_frame()` when rx_ring has no room (0 dropped bytes)!
+    let mgr = LocalDeviceSessionManager::new();
+    let lease_id = format!("flow-lease-{}", uuid::Uuid::new_v4().simple());
+    mgr.ensure_session_with_capacity(&lease_id, "flow-test-dev", 1, 128)
+        .unwrap();
+    let writes_done = Arc::new(AtomicUsize::new(0));
+    let bytes_done = Arc::new(AtomicUsize::new(0));
+    let reads_done = Arc::new(AtomicUsize::new(0));
+    mgr.attach_physical_driver(
+        &lease_id,
+        "flow-test-dev",
+        1,
+        Arc::new(FullFlowTestDriver {
+            writes_completed: writes_done.clone(),
+            bytes_written: bytes_done.clone(),
+            reads_attempted: reads_done.clone(),
+            rx_chunk: vec![0x7E; 64],
+        }),
+    )
+    .unwrap();
+
+    // Push 10 x 64B frames (640B > 5x 128B tx_ring capacity) -> explicit physical driver consumer drains every frame!
+    for seq in 1..=10u64 {
+        let f = encode_device_frame(DeviceFrameKind::Data, seq, None, &[seq as u8; 32]);
+        mgr.push_frame(&lease_id, "flow-test-dev", 1, f)
+            .expect("sustained TX through attached driver must drain tx_ring continuously");
+    }
+    assert_eq!(writes_done.load(Ordering::Acquire), 10);
+    assert_eq!(bytes_done.load(Ordering::Acquire), 320);
+
+    // Fill 128B rx_ring with 1 read (36B overhead + 64B payload = 100B -> only 28B free <= 36B overhead!)
+    let n1 = mgr.poll_driver_rx(&lease_id).unwrap();
+    assert_eq!(n1, 64);
+    assert_eq!(reads_done.load(Ordering::Acquire), 1);
+
+    // Second poll_driver_rx MUST return backpressure WITHOUT invoking drv.read_frame() (reads_done stays 1!)
+    let rx_bp = mgr
+        .poll_driver_rx(&lease_id)
+        .expect_err("full rx_ring must return backpressure");
+    assert!(rx_bp.contains("RX ring full") && rx_bp.contains("not read"));
+    assert_eq!(
+        reads_done.load(Ordering::Acquire),
+        1,
+        "drv.read_frame MUST NOT be called when rx_ring cannot hold a frame (zero dropped device bytes)"
+    );
+
+    // Draining rx_ring via pop_frame frees capacity so next poll succeeds cleanly
+    let rx_frame = mgr.pop_frame(&lease_id).expect("rx frame 1 intact");
+    let (_, rx_payload) = decode_device_frame_borrowed(&rx_frame).unwrap();
+    assert_eq!(rx_payload, &[0x7E; 64]);
+    let n2 = mgr.poll_driver_rx(&lease_id).unwrap();
+    assert_eq!(n2, 64);
+    assert_eq!(reads_done.load(Ordering::Acquire), 2);
+    assert!(mgr.close_session(&lease_id));
+}
+
 #[cfg(all(target_os = "linux", feature = "hw-embedded"))]
 #[test]
 fn linux_real_os_pty_serial_driver_bidirectional_nxdf_streaming() {

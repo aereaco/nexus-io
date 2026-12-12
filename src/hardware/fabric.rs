@@ -512,10 +512,64 @@ impl LocalDeviceSessionManager {
             .unwrap_or(0)
     }
 
+    /// Explicit TX-ring consumer for an attached physical driver: drains one queued `NXDF` frame
+    /// from `tx_ring` via zero-copy `with_next_frame` and delivers its payload directly to
+    /// `drv.write_frame()` without extra copies or blind retries on partial writes.
+    fn flush_driver_tx_locked(sess: &ActiveDeviceSession) -> Result<usize, String> {
+        let Some(ref drv) = sess.physical_driver else {
+            return Ok(0);
+        };
+        let ring = NexusSharedArena::global()
+            .get_ring(sess.tx_ring, Some(&sess.owner_tag))
+            .map_err(|e| format!("Device session TX ring unavailable: {}", e))?;
+
+        let outcome = ring
+            .with_next_frame(|seg1, seg2| -> Result<usize, String> {
+                if seg2.is_empty() {
+                    let (hdr, payload) = decode_device_frame_borrowed(seg1)?;
+                    let kind = DeviceFrameKind::from_u16(hdr.kind).unwrap_or(DeviceFrameKind::Data);
+                    let written = drv.write_frame(kind, payload)?;
+                    if written != payload.len() {
+                        return Err(format!(
+                            "Partial physical write on '{}' ({}/{} bytes written); not retried to avoid duplicate device action",
+                            drv.device_id(),
+                            written,
+                            payload.len()
+                        ));
+                    }
+                    Ok(written)
+                } else {
+                    let mut wrapped = Vec::with_capacity(seg1.len() + seg2.len());
+                    wrapped.extend_from_slice(seg1);
+                    wrapped.extend_from_slice(seg2);
+                    let (hdr, payload) = decode_device_frame_borrowed(&wrapped)?;
+                    let kind = DeviceFrameKind::from_u16(hdr.kind).unwrap_or(DeviceFrameKind::Data);
+                    let written = drv.write_frame(kind, payload)?;
+                    if written != payload.len() {
+                        return Err(format!(
+                            "Partial physical write on '{}' ({}/{} bytes written); not retried to avoid duplicate device action",
+                            drv.device_id(),
+                            written,
+                            payload.len()
+                        ));
+                    }
+                    Ok(written)
+                }
+            })
+            .map_err(|e| format!("TX ring consumer read failed: {}", e))?;
+
+        match outcome {
+            Some(res) => res,
+            None => Ok(0),
+        }
+    }
+
     /// Push a validated raw `NXDF` binary frame onto the session's outbound `tx_ring`.
-    /// - Enforces strict SPSC ownership (never calls consumer reads from producer path).
-    /// - Checks `tx_ring` capacity BEFORE invoking any attached physical driver.
-    /// - Fails explicitly on partial physical writes without blind retry.
+    /// - Enforces strict SPSC ownership (never calls consumer reads from producer path on overflow).
+    /// - Checks `tx_ring` capacity BEFORE enqueuing or touching any physical hardware.
+    /// - When a physical driver is attached, the physical driver is the explicit consumer of
+    ///   `tx_ring` (`flush_driver_tx_locked` via zero-copy `with_next_frame`), ensuring `tx_ring`
+    ///   drains cleanly on every delivered frame and fails explicitly on partial writes without retry.
     pub fn push_frame(
         &self,
         lease_id: &str,
@@ -523,7 +577,7 @@ impl LocalDeviceSessionManager {
         fencing_epoch: u64,
         raw_frame: Bytes,
     ) -> Result<(u64, u64, bool), String> {
-        let (hdr, payload) = decode_device_frame_borrowed(&raw_frame)?;
+        let (_hdr, _payload) = decode_device_frame_borrowed(&raw_frame)?;
         self.ensure_session(lease_id, device_id, fencing_epoch)?;
 
         let mut map = self
@@ -538,7 +592,7 @@ impl LocalDeviceSessionManager {
             .get_ring(sess.tx_ring, Some(&sess.owner_tag))
             .map_err(|e| format!("Device session TX ring unavailable: {}", e))?;
 
-        // 1. Deterministic backpressure check BEFORE touching any physical hardware!
+        // 1. Deterministic backpressure check BEFORE touching `tx_ring` or physical hardware!
         let needed = 4usize
             .checked_add(raw_frame.len())
             .ok_or_else(|| "NXDF frame size overflow".to_string())?;
@@ -552,22 +606,7 @@ impl LocalDeviceSessionManager {
             ));
         }
 
-        // 2. If a physical driver is attached, invoke it ONCE and enforce complete write semantics
-        // (never blindly retry a partial write that could duplicate a physical device action).
-        if let Some(ref drv) = sess.physical_driver {
-            let kind = DeviceFrameKind::from_u16(hdr.kind).unwrap_or(DeviceFrameKind::Data);
-            let written = drv.write_frame(kind, payload)?;
-            if written != payload.len() {
-                return Err(format!(
-                    "Partial physical write on '{}' ({}/{} bytes written); not retried to avoid duplicate device action",
-                    drv.device_id(),
-                    written,
-                    payload.len()
-                ));
-            }
-        }
-
-        // 3. Commit framed bytes into `tx_ring` via zero-allocation `write_framed_atomic`.
+        // 2. Enqueue framed bytes into `tx_ring` via zero-allocation `write_framed_atomic`.
         match ring.write_framed_atomic(&raw_frame) {
             Ok(_) => {}
             Err(crate::arena::ArenaError::BufferFull) => {
@@ -580,13 +619,19 @@ impl LocalDeviceSessionManager {
             Err(e) => return Err(format!("TX ring write failed: {}", e)),
         }
 
+        // 3. Explicit physical-driver consumer drains `tx_ring` zero-copy and acknowledges delivery.
+        if sess.physical_driver.is_some() {
+            Self::flush_driver_tx_locked(sess)?;
+        }
+
         sess.frames_in += 1;
         sess.bytes_in += raw_frame.len() as u64;
         Ok((sess.frames_in, sess.bytes_in, true))
     }
 
-    /// Explicit single-producer RX poll: reads live bytes from an attached physical driver and
-    /// enqueues them into `rx_ring` as an `NXDF` v1 binary frame (strictly separate from `tx_ring`).
+    /// Explicit single-producer RX poll: checks `rx_ring` available write space BEFORE reading
+    /// from the physical driver so bytes are NEVER consumed from hardware and then dropped on
+    /// backpressure! Caps the read slice to `(avail - 36).min(4096)` so enqueue is guaranteed.
     pub fn poll_driver_rx(&self, lease_id: &str) -> Result<usize, String> {
         let mut map = self
             .sessions
@@ -598,14 +643,26 @@ impl LocalDeviceSessionManager {
         let Some(ref drv) = sess.physical_driver else {
             return Ok(0);
         };
-        let mut rx_buf = [0u8; 4096];
-        let n = drv.read_frame(&mut rx_buf)?;
-        if n == 0 {
-            return Ok(0);
-        }
         let ring = NexusSharedArena::global()
             .get_ring(sess.rx_ring, Some(&sess.owner_tag))
             .map_err(|e| format!("Device session RX ring unavailable: {}", e))?;
+
+        // Overhead per framed NXDF message in ring: 4B length prefix + 32B DeviceFrameHeader = 36B.
+        const RX_FRAME_OVERHEAD: usize = 4 + DeviceFrameHeader::SIZE;
+        let avail = ring.available_write();
+        if avail <= RX_FRAME_OVERHEAD {
+            sess.backpressure_rejects += 1;
+            return Err(format!(
+                "Device session '{}' RX ring full (backpressure: free {} bytes); physical device not read",
+                lease_id, avail
+            ));
+        }
+        let max_payload = (avail - RX_FRAME_OVERHEAD).min(4096);
+        let mut rx_buf = [0u8; 4096];
+        let n = drv.read_frame(&mut rx_buf[..max_payload])?;
+        if n == 0 {
+            return Ok(0);
+        }
         sess.rx_seq += 1;
         let frame = encode_device_frame(
             DeviceFrameKind::Data,

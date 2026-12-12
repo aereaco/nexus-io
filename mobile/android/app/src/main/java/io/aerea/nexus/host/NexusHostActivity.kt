@@ -21,10 +21,12 @@ import android.app.DatePickerDialog
 import android.app.TimePickerDialog
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
+import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.core.app.ActivityCompat
@@ -64,12 +66,34 @@ class NexusHostActivity : Activity() {
         private const val NXHB_ABI_VERSION: Short = 1
         private const val NXHB_OP_PRESENT_NATIVE_UI: Short = 3
         private const val NXHB_FLAG_JSON = 1 shl 1
+        private const val DEFAULT_TRUSTED_URL = "https://127.0.0.1:8443/"
+
+        /**
+         * Explicit trusted-origin allowlist for the native Rust capability bridge.
+         * NEVER use wildcard `"*"` — only HTTPS origins explicitly trusted by the app may reach
+         * `nexusHostChannel` (with Rust `CapabilitySet` remaining the authoritative enforcer).
+         */
+        private val DEFAULT_TRUSTED_ORIGINS: Set<String> = setOf(
+            "https://127.0.0.1:8443",
+            "https://localhost:8443"
+        )
+
+        fun canonicalOrigin(rawUrl: String?): String? {
+            if (rawUrl.isNullOrBlank()) return null
+            val uri = try { Uri.parse(rawUrl) } catch (_: Exception) { return null }
+            val scheme = uri.scheme?.lowercase() ?: return null
+            if (scheme != "https") return null
+            val host = uri.host?.lowercase() ?: return null
+            val port = uri.port
+            return if (port > 0 && port != 443) "$scheme://$host:$port" else "$scheme://$host"
+        }
     }
 
     private var hostHandle: Long = 0L
     private lateinit var webView: WebView
     private lateinit var workerThread: HandlerThread
     private lateinit var workerHandler: Handler
+    private var trustedOrigins: Set<String> = DEFAULT_TRUSTED_ORIGINS
 
     // Reusable off-heap direct buffers accessed exclusively on `workerThread`.
     private val directReqBuf: ByteBuffer = ByteBuffer.allocateDirect(64 * 1024)
@@ -106,7 +130,24 @@ class NexusHostActivity : Activity() {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(
+                    view: WebView,
+                    request: WebResourceRequest
+                ): Boolean {
+                    val targetOrigin = canonicalOrigin(request.url.toString())
+                    if (targetOrigin != null && targetOrigin in trustedOrigins) {
+                        return false // Allow navigation within explicitly trusted origins
+                    }
+                    // Route untrusted/external URLs to the system browser — never load in privileged WebView!
+                    try {
+                        startActivity(Intent(Intent.ACTION_VIEW, request.url))
+                    } catch (_: Exception) {}
+                    return true
+                }
+
                 override fun onPageFinished(view: WebView, url: String) {
+                    val pageOrigin = canonicalOrigin(url) ?: return
+                    if (pageOrigin !in trustedOrigins) return
                     val bootstrap = """
                         (function() {
                           if (!window.nexusHostChannel || window.nexusNative) return;
@@ -140,15 +181,19 @@ class NexusHostActivity : Activity() {
             }
         }
 
-        // Attach genuine raw ArrayBuffer WebMessageListener (AndroidX WebKit 1.12+, minSdk 26).
+        // Attach genuine raw ArrayBuffer WebMessageListener restricted strictly to `trustedOrigins`
+        // (NEVER wildcard `"*"`), with defense-in-depth `isMainFrame` + `sourceOrigin` validation!
         if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)
             && WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_ARRAY_BUFFER)
         ) {
             WebViewCompat.addWebMessageListener(
                 webView,
                 "nexusHostChannel",
-                setOf("*")
-            ) { _, message, _, _, replyProxy ->
+                trustedOrigins
+            ) { _, message, sourceOrigin, isMainFrame, replyProxy ->
+                if (!isMainFrame) return@addWebMessageListener
+                val originStr = canonicalOrigin(sourceOrigin.toString())
+                if (originStr == null || originStr !in trustedOrigins) return@addWebMessageListener
                 if (message.type != WebMessageCompat.TYPE_ARRAY_BUFFER) return@addWebMessageListener
                 val reqBytes = message.arrayBuffer
                 // Immediately hop off the Main thread onto `workerHandler`!
@@ -159,7 +204,14 @@ class NexusHostActivity : Activity() {
         }
 
         setContentView(webView)
-        webView.loadUrl(intent.getStringExtra("nexus_url") ?: "https://127.0.0.1:8443/")
+        // Validate `nexus_url` intent extra against `trustedOrigins` before loading!
+        val requestedUrl = intent.getStringExtra("nexus_url")
+        val safeUrl = if (canonicalOrigin(requestedUrl) in trustedOrigins) {
+            requestedUrl!!
+        } else {
+            DEFAULT_TRUSTED_URL
+        }
+        webView.loadUrl(safeUrl)
     }
 
     private fun handleIncomingNxhbOnWorker(reqBytes: ByteArray, replyProxy: JavaScriptReplyProxy) {

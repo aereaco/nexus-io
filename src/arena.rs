@@ -29,7 +29,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 const REVOKED_BIT: u64 = 1u64 << 63;
@@ -92,26 +92,6 @@ impl LifecycleGate {
         while (self.state.load(Ordering::Acquire) & ACTIVE_MASK) != 0 {
             std::thread::yield_now();
         }
-    }
-}
-
-/// Lock-free RAII guard enforcing single-producer or single-consumer exclusivity on `SpscRingBuffer`.
-struct SideGuard<'a> {
-    flag: &'a AtomicBool,
-}
-
-impl<'a> SideGuard<'a> {
-    #[inline]
-    fn try_acquire(flag: &'a AtomicBool) -> Result<Self, ArenaError> {
-        flag.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .map(|_| Self { flag })
-            .map_err(|_| ArenaError::Busy)
-    }
-}
-
-impl Drop for SideGuard<'_> {
-    fn drop(&mut self) {
-        self.flag.store(false, Ordering::Release);
     }
 }
 
@@ -657,20 +637,21 @@ pub struct ShmRingHeader {
     pub data_capacity: u64,
     pub data_mask: u64,
     pub creator_pid: u32,
-    pub producer_pid: AtomicU32,
-    pub consumer_pid: AtomicU32,
     pub reserved_0: u32,
     pub lifecycle_gate: AtomicU64,
-    pub _pad0: [u8; 8],
+    pub _pad0: [u8; 16],
 
     // Cache line 1 (64..128): Producer-hot synchronization state
+    // `producer_owner_pid`: `0` = unlocked, non-zero OS PID = exclusively held by that PID
+    // (single atomic CAS acquires, single atomic store releases, single atomic CAS recovers!).
     pub write_pos: AtomicU64,
-    pub producer_active: AtomicU32,
+    pub producer_owner_pid: AtomicU32,
     pub _pad1: [u8; 52],
 
     // Cache line 2 (128..192): Consumer-hot synchronization state
+    // `consumer_owner_pid`: `0` = unlocked, non-zero OS PID = exclusively held by that PID.
     pub read_pos: AtomicU64,
-    pub consumer_active: AtomicU32,
+    pub consumer_owner_pid: AtomicU32,
     pub _pad2: [u8; 52],
 }
 
@@ -708,26 +689,27 @@ fn try_enter_shm_gate(gate: &AtomicU64) -> Result<ShmOpGuard<'_>, ArenaError> {
     }
 }
 
+/// Crash-safe single-atomic SPSC side lock (`0` = unlocked, non-zero OS PID = owned by that PID).
+/// Because lock acquisition and owner-PID publication occur in ONE atomic `CAS(0 -> pid)`, a
+/// process crash at ANY instruction can never leave an active lock without an identifiable owner.
 struct ShmSideGuard<'a> {
-    active: &'a AtomicU32,
-    pid_slot: &'a AtomicU32,
+    owner_pid: &'a AtomicU32,
 }
 
 impl<'a> ShmSideGuard<'a> {
     #[inline]
-    fn try_acquire(active: &'a AtomicU32, pid_slot: &'a AtomicU32) -> Result<Self, ArenaError> {
-        active
-            .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
-            .map_err(|_| ArenaError::Busy)?;
-        pid_slot.store(std::process::id(), Ordering::Release);
-        Ok(Self { active, pid_slot })
+    fn try_acquire(owner_pid: &'a AtomicU32) -> Result<Self, ArenaError> {
+        let my_pid = std::process::id().max(1);
+        owner_pid
+            .compare_exchange(0, my_pid, Ordering::Acquire, Ordering::Relaxed)
+            .map(|_| Self { owner_pid })
+            .map_err(|_| ArenaError::Busy)
     }
 }
 
 impl Drop for ShmSideGuard<'_> {
     fn drop(&mut self) {
-        self.pid_slot.store(0, Ordering::Release);
-        self.active.store(0, Ordering::Release);
+        self.owner_pid.store(0, Ordering::Release);
     }
 }
 
@@ -827,17 +809,15 @@ impl SpscRingBuffer {
         hdr.init_state.store(SHM_INIT_UNINIT, Ordering::Relaxed);
         hdr.data_capacity = cap as u64;
         hdr.data_mask = (cap - 1) as u64;
-        hdr.creator_pid = std::process::id();
-        hdr.producer_pid.store(0, Ordering::Relaxed);
-        hdr.consumer_pid.store(0, Ordering::Relaxed);
+        hdr.creator_pid = std::process::id().max(1);
         hdr.reserved_0 = 0;
         hdr.lifecycle_gate.store(0, Ordering::Relaxed);
-        hdr._pad0 = [0u8; 8];
+        hdr._pad0 = [0u8; 16];
         hdr.write_pos.store(0, Ordering::Relaxed);
-        hdr.producer_active.store(0, Ordering::Relaxed);
+        hdr.producer_owner_pid.store(0, Ordering::Relaxed);
         hdr._pad1 = [0u8; 52];
         hdr.read_pos.store(0, Ordering::Relaxed);
-        hdr.consumer_active.store(0, Ordering::Relaxed);
+        hdr.consumer_owner_pid.store(0, Ordering::Relaxed);
         hdr._pad2 = [0u8; 52];
         // Release fence: all immutable metadata & zeroed cursors visible before READY.
         hdr.init_state.store(SHM_INIT_READY, Ordering::Release);
@@ -944,41 +924,50 @@ impl SpscRingBuffer {
     }
 
     /// Explicit crash-recovery helper for a supervisor that has verified `dead_pid` is no longer alive.
-    /// Clears `producer_active` ONLY if `producer_pid == dead_pid`. Never steals a live side lock.
+    /// Single atomic `CAS(dead_pid -> 0)` clears producer ownership ONLY if held by `dead_pid`.
     pub fn recover_crashed_producer(&self, dead_pid: u32) -> bool {
         if dead_pid == 0 {
             return false;
         }
-        let hdr = self.storage.header();
-        if hdr
-            .producer_pid
+        self.storage
+            .header()
+            .producer_owner_pid
             .compare_exchange(dead_pid, 0, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
-        {
-            hdr.producer_active.store(0, Ordering::Release);
-            true
-        } else {
-            false
-        }
     }
 
     /// Explicit crash-recovery helper for a supervisor that has verified `dead_pid` is no longer alive.
-    /// Clears `consumer_active` ONLY if `consumer_pid == dead_pid`. Never steals a live side lock.
+    /// Single atomic `CAS(dead_pid -> 0)` clears consumer ownership ONLY if held by `dead_pid`.
     pub fn recover_crashed_consumer(&self, dead_pid: u32) -> bool {
         if dead_pid == 0 {
             return false;
         }
-        let hdr = self.storage.header();
-        if hdr
-            .consumer_pid
+        self.storage
+            .header()
+            .consumer_owner_pid
             .compare_exchange(dead_pid, 0, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
-        {
-            hdr.consumer_active.store(0, Ordering::Release);
-            true
-        } else {
-            false
+    }
+
+    /// Inspect current producer/consumer lock owner PIDs (`0` = unlocked) for diagnostics/recovery.
+    pub fn side_owner_pids(&self) -> (u32, u32) {
+        let hdr = self.storage.header();
+        (
+            hdr.producer_owner_pid.load(Ordering::Acquire),
+            hdr.consumer_owner_pid.load(Ordering::Acquire),
+        )
+    }
+
+    /// Test-only / supervisor helper to simulate a crashed owner PID holding a side lock.
+    pub fn try_lock_producer_as_pid(&self, pid: u32) -> bool {
+        if pid == 0 {
+            return false;
         }
+        self.storage
+            .header()
+            .producer_owner_pid
+            .compare_exchange(0, pid, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
     }
 
     #[inline]
@@ -1060,7 +1049,7 @@ impl SpscRingBuffer {
     pub fn write(&self, src: &[u8]) -> Result<usize, ArenaError> {
         let hdr = self.storage.header();
         let _op_guard = try_enter_shm_gate(&hdr.lifecycle_gate)?;
-        let _side_guard = ShmSideGuard::try_acquire(&hdr.producer_active, &hdr.producer_pid)?;
+        let _side_guard = ShmSideGuard::try_acquire(&hdr.producer_owner_pid)?;
 
         let w = hdr.write_pos.load(Ordering::Relaxed);
         let r = hdr.read_pos.load(Ordering::Acquire);
@@ -1085,7 +1074,7 @@ impl SpscRingBuffer {
     pub fn write_framed_atomic(&self, frame: &[u8]) -> Result<usize, ArenaError> {
         let hdr = self.storage.header();
         let _op_guard = try_enter_shm_gate(&hdr.lifecycle_gate)?;
-        let _side_guard = ShmSideGuard::try_acquire(&hdr.producer_active, &hdr.producer_pid)?;
+        let _side_guard = ShmSideGuard::try_acquire(&hdr.producer_owner_pid)?;
 
         let total = 4usize
             .checked_add(frame.len())
@@ -1113,7 +1102,7 @@ impl SpscRingBuffer {
     pub fn read(&self, dst: &mut [u8]) -> Result<usize, ArenaError> {
         let hdr = self.storage.header();
         let _op_guard = try_enter_shm_gate(&hdr.lifecycle_gate)?;
-        let _side_guard = ShmSideGuard::try_acquire(&hdr.consumer_active, &hdr.consumer_pid)?;
+        let _side_guard = ShmSideGuard::try_acquire(&hdr.consumer_owner_pid)?;
 
         let r = hdr.read_pos.load(Ordering::Relaxed);
         let w = hdr.write_pos.load(Ordering::Acquire);
@@ -1146,7 +1135,7 @@ impl SpscRingBuffer {
     {
         let hdr = self.storage.header();
         let _op_guard = try_enter_shm_gate(&hdr.lifecycle_gate)?;
-        let _side_guard = ShmSideGuard::try_acquire(&hdr.consumer_active, &hdr.consumer_pid)?;
+        let _side_guard = ShmSideGuard::try_acquire(&hdr.consumer_owner_pid)?;
 
         let r = hdr.read_pos.load(Ordering::Relaxed);
         let w = hdr.write_pos.load(Ordering::Acquire);
