@@ -14,15 +14,96 @@
 
 use crate::hardware::fabric::DeviceFrameKind;
 
+/// Explicit failure-mode contract for physical peripheral writes (`PhysicalDeviceSession`).
+///
+/// Callers (`LocalDeviceSessionManager`) use this distinction to preserve non-idempotent
+/// physical device safety:
+/// - `WouldBlock`: Non-blocking OS device/socket/PCM/queue was not ready (`EAGAIN`/`EWOULDBLOCK`
+///   or bounded in-flight buffer limit). **Guarantees 0 bytes written and 0 device-side effects.**
+///   Caller safely retains the frame in `tx_ring` without fencing TX.
+/// - `PreWrite`: Validation, closed handle, unsupported contiguous-only boundary, or pre-flight
+///   check failed strictly BEFORE issuing any OS hardware write/ioctl. **Guarantees 0 bytes
+///   written and 0 device-side effects.** Caller safely retains the frame without fencing TX.
+/// - `Ambiguous`: An OS syscall/ioctl/DMA submission failed where the driver CANNOT guarantee
+///   zero bytes or zero device-side effects occurred. Caller MUST retain the frame AND fence
+///   subsequent TX until explicitly inspected/resolved or discarded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DriverWriteError {
+    WouldBlock(String),
+    PreWrite(String),
+    Ambiguous(String),
+}
+
+impl std::fmt::Display for DriverWriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::WouldBlock(msg) => write!(f, "WouldBlock: {}", msg),
+            Self::PreWrite(msg) => write!(f, "PreWrite: {}", msg),
+            Self::Ambiguous(msg) => write!(f, "Ambiguous: {}", msg),
+        }
+    }
+}
+
+impl std::error::Error for DriverWriteError {}
+
 /// Live physical hardware device I/O session attached to an authorized `LocalDeviceSessionManager`
 /// lease. Implementations own real OS file descriptors or handles and deterministically release
 /// them on `close()` / `Drop`.
 pub trait PhysicalDeviceSession: Send + Sync {
     fn device_id(&self) -> &str;
     fn driver_name(&self) -> &'static str;
-    /// Write raw payload bytes from a validated `NXDF` v1 frame to the physical peripheral.
-    /// Returns the exact number of bytes written (partial writes are reported honestly).
-    fn write_frame(&self, kind: DeviceFrameKind, payload: &[u8]) -> Result<usize, String>;
+
+    /// Whether this driver natively accepts two disjoint payload segments (`write_frame_vectored`)
+    /// across circular ring wraparound without requiring a contiguous slice.
+    /// Drivers returning `false` explicitly require contiguous input (no hidden allocation fallback).
+    fn supports_vectored_write(&self) -> bool {
+        false
+    }
+
+    /// Write raw contiguous payload bytes from a validated `NXDF` v1 frame to the physical peripheral.
+    ///
+    /// Delivery contract:
+    /// - `Ok(n)` where `n == payload.len()`: full delivery succeeded (caller commits consumer cursor).
+    /// - `Ok(0)`: zero progress (not assumed to be `EAGAIN`); caller retains frame without fencing.
+    /// - `Ok(n)` where `0 < n < payload.len()`: partial write; hardware already received `n` bytes.
+    ///   Caller MUST retain the frame, record the structured failure, and fence TX.
+    /// - `Err(DriverWriteError::WouldBlock(_))` / `Err(DriverWriteError::PreWrite(_))`:
+    ///   guaranteed 0 bytes written and 0 device side-effects; caller retains without fencing.
+    /// - `Err(DriverWriteError::Ambiguous(_))`:
+    ///   zero side-effects CANNOT be guaranteed; caller MUST retain AND fence TX.
+    fn write_frame(&self, kind: DeviceFrameKind, payload: &[u8]) -> Result<usize, DriverWriteError>;
+
+    /// Zero-allocation vectored write of two disjoint payload segments (`seg1`, `seg2`) borrowed
+    /// directly from a circular SPSC ring across wraparound.
+    ///
+    /// Contract:
+    /// - Single-segment payloads delegate directly to `write_frame`.
+    /// - Split payloads (`!seg1.is_empty() && !seg2.is_empty()`):
+    ///   - Scatter-gather drivers override this method (e.g. POSIX `writev`) and preserve exact
+    ///     partial-write counts across BOTH segments (`0..=seg1.len() + seg2.len()`).
+    ///   - Contiguous-only drivers (default) NEVER silently allocate or concatenate; they return
+    ///     `Err(DriverWriteError::PreWrite(...))` making the contiguous boundary explicit.
+    fn write_frame_vectored(
+        &self,
+        kind: DeviceFrameKind,
+        seg1: &[u8],
+        seg2: &[u8],
+    ) -> Result<usize, DriverWriteError> {
+        if seg2.is_empty() {
+            return self.write_frame(kind, seg1);
+        }
+        if seg1.is_empty() {
+            return self.write_frame(kind, seg2);
+        }
+        Err(DriverWriteError::PreWrite(format!(
+            "Driver '{}' ({}) requires contiguous payload ({} + {} bytes span ring wraparound; no hidden allocation fallback)",
+            self.driver_name(),
+            self.device_id(),
+            seg1.len(),
+            seg2.len()
+        )))
+    }
+
     /// Non-blocking read of raw bytes from the physical peripheral into `dst` (`0` if no data ready).
     fn read_frame(&self, dst: &mut [u8]) -> Result<usize, String>;
     /// Deterministic release of the underlying OS file descriptor / handle.
@@ -35,7 +116,7 @@ pub trait PhysicalDeviceSession: Send + Sync {
 
 #[cfg(target_os = "linux")]
 pub mod linux {
-    use super::PhysicalDeviceSession;
+    use super::{DriverWriteError, PhysicalDeviceSession};
     use crate::hardware::fabric::DeviceFrameKind;
     use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void, CString};
     use std::sync::atomic::{AtomicI32, Ordering};
@@ -46,11 +127,18 @@ pub mod linux {
     const O_CLOEXEC: c_int = 0x80000;
     const EAGAIN: c_int = 11;
 
+    #[repr(C)]
+    struct IoVec {
+        iov_base: *const c_void,
+        iov_len: usize,
+    }
+
     extern "C" {
         fn open(pathname: *const c_char, flags: c_int, ...) -> c_int;
         fn close(fd: c_int) -> c_int;
         fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
         fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
+        fn writev(fd: c_int, iov: *const IoVec, iovcnt: c_int) -> isize;
         fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
         fn __errno_location() -> *mut c_int;
     }
@@ -156,18 +244,72 @@ pub mod linux {
         fn driver_name(&self) -> &'static str {
             "linux-serial-termios"
         }
-        fn write_frame(&self, _kind: DeviceFrameKind, payload: &[u8]) -> Result<usize, String> {
+        fn supports_vectored_write(&self) -> bool {
+            true
+        }
+        fn write_frame(
+            &self,
+            _kind: DeviceFrameKind,
+            payload: &[u8],
+        ) -> Result<usize, DriverWriteError> {
             let fd = self.fd.load(Ordering::Acquire);
             if fd < 0 {
-                return Err("Serial device closed".into());
+                return Err(DriverWriteError::PreWrite("Serial device closed".into()));
             }
             let n = unsafe { write(fd, payload.as_ptr() as *const c_void, payload.len()) };
             if n < 0 {
                 let e = last_errno();
                 if e == EAGAIN {
-                    return Ok(0);
+                    return Err(DriverWriteError::WouldBlock(
+                        "Serial device non-blocking write would block (EAGAIN)".into(),
+                    ));
                 }
-                return Err(format!("Serial write failed (errno={})", e));
+                return Err(DriverWriteError::Ambiguous(format!(
+                    "Serial write failed (errno={})",
+                    e
+                )));
+            }
+            Ok(n as usize)
+        }
+        /// Zero-copy POSIX `writev` scatter-gather directly from both circular-ring segments.
+        fn write_frame_vectored(
+            &self,
+            kind: DeviceFrameKind,
+            seg1: &[u8],
+            seg2: &[u8],
+        ) -> Result<usize, DriverWriteError> {
+            if seg2.is_empty() {
+                return self.write_frame(kind, seg1);
+            }
+            if seg1.is_empty() {
+                return self.write_frame(kind, seg2);
+            }
+            let fd = self.fd.load(Ordering::Acquire);
+            if fd < 0 {
+                return Err(DriverWriteError::PreWrite("Serial device closed".into()));
+            }
+            let iov = [
+                IoVec {
+                    iov_base: seg1.as_ptr() as *const c_void,
+                    iov_len: seg1.len(),
+                },
+                IoVec {
+                    iov_base: seg2.as_ptr() as *const c_void,
+                    iov_len: seg2.len(),
+                },
+            ];
+            let n = unsafe { writev(fd, iov.as_ptr(), 2) };
+            if n < 0 {
+                let e = last_errno();
+                if e == EAGAIN {
+                    return Err(DriverWriteError::WouldBlock(
+                        "Serial device non-blocking writev would block (EAGAIN)".into(),
+                    ));
+                }
+                return Err(DriverWriteError::Ambiguous(format!(
+                    "Serial writev failed (errno={})",
+                    e
+                )));
             }
             Ok(n as usize)
         }
@@ -324,26 +466,56 @@ pub mod linux {
         fn driver_name(&self) -> &'static str {
             "linux-gpio-v2-ioctl"
         }
-        fn write_frame(&self, _kind: DeviceFrameKind, payload: &[u8]) -> Result<usize, String> {
+        fn supports_vectored_write(&self) -> bool {
+            true
+        }
+        fn write_frame(
+            &self,
+            kind: DeviceFrameKind,
+            payload: &[u8],
+        ) -> Result<usize, DriverWriteError> {
+            self.write_frame_vectored(kind, payload, &[])
+        }
+        /// Zero-heap-allocation stack extraction of `[bits: u64 LE][opt mask: u64 LE]` across segments.
+        fn write_frame_vectored(
+            &self,
+            _kind: DeviceFrameKind,
+            seg1: &[u8],
+            seg2: &[u8],
+        ) -> Result<usize, DriverWriteError> {
             let fd = self.line_fd.load(Ordering::Acquire);
             if fd < 0 {
-                return Err("GPIO line handle closed".into());
+                return Err(DriverWriteError::PreWrite("GPIO line handle closed".into()));
             }
-            if payload.len() < 8 {
-                return Err("GPIO write requires at least 8 bytes ([bits: u64 LE])".into());
+            let total = seg1.len() + seg2.len();
+            if total < 8 {
+                return Err(DriverWriteError::PreWrite(
+                    "GPIO write requires at least 8 bytes ([bits: u64 LE])".into(),
+                ));
             }
-            let bits = u64::from_le_bytes(payload[0..8].try_into().unwrap());
-            let mask = if payload.len() >= 16 {
-                u64::from_le_bytes(payload[8..16].try_into().unwrap()) & self.line_mask
+            let mut stack_buf = [0u8; 16];
+            let copy_len = total.min(16);
+            let n1 = seg1.len().min(copy_len);
+            stack_buf[..n1].copy_from_slice(&seg1[..n1]);
+            if n1 < copy_len {
+                let n2 = copy_len - n1;
+                stack_buf[n1..copy_len].copy_from_slice(&seg2[..n2]);
+            }
+            let bits = u64::from_le_bytes(stack_buf[0..8].try_into().unwrap());
+            let mask = if total >= 16 {
+                u64::from_le_bytes(stack_buf[8..16].try_into().unwrap()) & self.line_mask
             } else {
                 self.line_mask
             };
             let mut vals = GpioV2LineValues { bits, mask };
             let rc = unsafe { ioctl(fd, GPIO_V2_LINE_SET_VALUES_IOCTL, &mut vals as *mut _) };
             if rc < 0 {
-                return Err(format!("GPIO_V2_LINE_SET_VALUES failed (errno={})", last_errno()));
+                return Err(DriverWriteError::Ambiguous(format!(
+                    "GPIO_V2_LINE_SET_VALUES failed (errno={})",
+                    last_errno()
+                )));
             }
-            Ok(payload.len())
+            Ok(total)
         }
         fn read_frame(&self, dst: &mut [u8]) -> Result<usize, String> {
             let fd = self.line_fd.load(Ordering::Acquire);
@@ -428,14 +600,22 @@ pub mod linux {
         fn driver_name(&self) -> &'static str {
             "linux-i2c-dev"
         }
-        fn write_frame(&self, _kind: DeviceFrameKind, payload: &[u8]) -> Result<usize, String> {
+        /// Linux `i2c-dev` requires one contiguous `write()` per atomic I2C bus transaction.
+        fn write_frame(
+            &self,
+            _kind: DeviceFrameKind,
+            payload: &[u8],
+        ) -> Result<usize, DriverWriteError> {
             let fd = self.fd.load(Ordering::Acquire);
             if fd < 0 {
-                return Err("I2C device closed".into());
+                return Err(DriverWriteError::PreWrite("I2C device closed".into()));
             }
             let n = unsafe { write(fd, payload.as_ptr() as *const c_void, payload.len()) };
             if n < 0 {
-                return Err(format!("I2C write failed (errno={})", last_errno()));
+                return Err(DriverWriteError::Ambiguous(format!(
+                    "I2C write failed (errno={})",
+                    last_errno()
+                )));
             }
             Ok(n as usize)
         }
@@ -531,13 +711,20 @@ pub mod linux {
             })
         }
 
-        fn submit_transfer(&self, tx_ptr: u64, rx_ptr: u64, len: usize) -> Result<usize, String> {
+        fn submit_transfer(
+            &self,
+            tx_ptr: u64,
+            rx_ptr: u64,
+            len: usize,
+        ) -> Result<usize, DriverWriteError> {
             let fd = self.fd.load(Ordering::Acquire);
             if fd < 0 {
-                return Err("SPI device closed".into());
+                return Err(DriverWriteError::PreWrite("SPI device closed".into()));
             }
             if len > u32::MAX as usize {
-                return Err("SPI transfer exceeds u32::MAX".into());
+                return Err(DriverWriteError::PreWrite(
+                    "SPI transfer exceeds u32::MAX".into(),
+                ));
             }
             let mut tr = SpiIocTransfer {
                 tx_buf: tx_ptr,
@@ -553,7 +740,10 @@ pub mod linux {
                 pad: 0,
             };
             if unsafe { ioctl(fd, SPI_IOC_MESSAGE_1, &mut tr as *mut _) } < 0 {
-                return Err(format!("SPI_IOC_MESSAGE(1) failed (errno={})", last_errno()));
+                return Err(DriverWriteError::Ambiguous(format!(
+                    "SPI_IOC_MESSAGE(1) failed (errno={})",
+                    last_errno()
+                )));
             }
             Ok(len)
         }
@@ -561,6 +751,7 @@ pub mod linux {
         pub fn transfer_full_duplex(&self, tx: &[u8], rx: &mut [u8]) -> Result<usize, String> {
             let len = tx.len().min(rx.len());
             self.submit_transfer(tx.as_ptr() as u64, rx.as_mut_ptr() as u64, len)
+                .map_err(|e| e.to_string())
         }
     }
 
@@ -572,13 +763,18 @@ pub mod linux {
         fn driver_name(&self) -> &'static str {
             "linux-spidev-ioctl"
         }
-        /// Zero-allocation simplex TX (`rx_buf = 0` per Linux `spidev` kernel ABI).
-        fn write_frame(&self, _kind: DeviceFrameKind, payload: &[u8]) -> Result<usize, String> {
+        /// Zero-allocation simplex TX (`rx_buf = 0` per Linux `spidev` kernel ABI; contiguous-only).
+        fn write_frame(
+            &self,
+            _kind: DeviceFrameKind,
+            payload: &[u8],
+        ) -> Result<usize, DriverWriteError> {
             self.submit_transfer(payload.as_ptr() as u64, 0, payload.len())
         }
         /// Zero-allocation simplex RX (`tx_buf = 0` per Linux `spidev` kernel ABI).
         fn read_frame(&self, dst: &mut [u8]) -> Result<usize, String> {
             self.submit_transfer(0, dst.as_mut_ptr() as u64, dst.len())
+                .map_err(|e| e.to_string())
         }
         fn close(&self) {
             let fd = self.fd.swap(-1, Ordering::AcqRel);
@@ -913,21 +1109,28 @@ pub mod linux {
         fn driver_name(&self) -> &'static str {
             "linux-alsa-pcm"
         }
-        fn write_frame(&self, _kind: DeviceFrameKind, payload: &[u8]) -> Result<usize, String> {
+        /// ALSA `WRITEI_FRAMES` requires a contiguous frame-aligned interleaved PCM slice.
+        fn write_frame(
+            &self,
+            _kind: DeviceFrameKind,
+            payload: &[u8],
+        ) -> Result<usize, DriverWriteError> {
             let fd = self.fd.load(Ordering::Acquire);
             if fd < 0 {
-                return Err("ALSA PCM closed".into());
+                return Err(DriverWriteError::PreWrite("ALSA PCM closed".into()));
             }
             if self.capture {
-                return Err("Cannot write_frame to capture-only ALSA PCM stream".into());
+                return Err(DriverWriteError::PreWrite(
+                    "Cannot write_frame to capture-only ALSA PCM stream".into(),
+                ));
             }
             let frame_bytes = (self.negotiated.channels as usize) * self.negotiated.bytes_per_sample;
             if frame_bytes == 0 || payload.len() % frame_bytes != 0 {
-                return Err(format!(
+                return Err(DriverWriteError::PreWrite(format!(
                     "ALSA PCM payload ({} bytes) must be a multiple of frame size ({} bytes)",
                     payload.len(),
                     frame_bytes
-                ));
+                )));
             }
             let mut xfer = SndXferi {
                 result: 0,
@@ -937,9 +1140,14 @@ pub mod linux {
             if unsafe { ioctl(fd, SNDRV_PCM_IOCTL_WRITEI_FRAMES, &mut xfer as *mut _) } < 0 {
                 let e = last_errno();
                 if e == EAGAIN {
-                    return Ok(0);
+                    return Err(DriverWriteError::WouldBlock(
+                        "ALSA WRITEI_FRAMES would block (EAGAIN)".into(),
+                    ));
                 }
-                return Err(format!("ALSA WRITEI_FRAMES failed (errno={})", e));
+                return Err(DriverWriteError::Ambiguous(format!(
+                    "ALSA WRITEI_FRAMES failed (errno={})",
+                    e
+                )));
             }
             Ok((xfer.result.max(0) as usize) * frame_bytes)
         }
@@ -1059,18 +1267,76 @@ pub mod linux {
         fn driver_name(&self) -> &'static str {
             "linux-bluez-hci"
         }
-        fn write_frame(&self, _kind: DeviceFrameKind, payload: &[u8]) -> Result<usize, String> {
+        fn supports_vectored_write(&self) -> bool {
+            true
+        }
+        fn write_frame(
+            &self,
+            _kind: DeviceFrameKind,
+            payload: &[u8],
+        ) -> Result<usize, DriverWriteError> {
             let fd = self.fd.load(Ordering::Acquire);
             if fd < 0 {
-                return Err("BlueZ HCI socket closed".into());
+                return Err(DriverWriteError::PreWrite(
+                    "BlueZ HCI socket closed".into(),
+                ));
             }
             let n = unsafe { write(fd, payload.as_ptr() as *const c_void, payload.len()) };
             if n < 0 {
                 let e = last_errno();
                 if e == EAGAIN {
-                    return Ok(0);
+                    return Err(DriverWriteError::WouldBlock(
+                        "BlueZ HCI socket write would block (EAGAIN)".into(),
+                    ));
                 }
-                return Err(format!("HCI write failed (errno={})", e));
+                return Err(DriverWriteError::Ambiguous(format!(
+                    "HCI write failed (errno={})",
+                    e
+                )));
+            }
+            Ok(n as usize)
+        }
+        /// Zero-copy kernel `writev` scatter-gather into one atomic `AF_BLUETOOTH` raw HCI packet.
+        fn write_frame_vectored(
+            &self,
+            kind: DeviceFrameKind,
+            seg1: &[u8],
+            seg2: &[u8],
+        ) -> Result<usize, DriverWriteError> {
+            if seg2.is_empty() {
+                return self.write_frame(kind, seg1);
+            }
+            if seg1.is_empty() {
+                return self.write_frame(kind, seg2);
+            }
+            let fd = self.fd.load(Ordering::Acquire);
+            if fd < 0 {
+                return Err(DriverWriteError::PreWrite(
+                    "BlueZ HCI socket closed".into(),
+                ));
+            }
+            let iov = [
+                IoVec {
+                    iov_base: seg1.as_ptr() as *const c_void,
+                    iov_len: seg1.len(),
+                },
+                IoVec {
+                    iov_base: seg2.as_ptr() as *const c_void,
+                    iov_len: seg2.len(),
+                },
+            ];
+            let n = unsafe { writev(fd, iov.as_ptr(), 2) };
+            if n < 0 {
+                let e = last_errno();
+                if e == EAGAIN {
+                    return Err(DriverWriteError::WouldBlock(
+                        "BlueZ HCI socket writev would block (EAGAIN)".into(),
+                    ));
+                }
+                return Err(DriverWriteError::Ambiguous(format!(
+                    "HCI writev failed (errno={})",
+                    e
+                )));
             }
             Ok(n as usize)
         }
@@ -1113,7 +1379,7 @@ pub mod linux {
 
 #[cfg(all(target_os = "windows", feature = "hw-audio"))]
 pub mod windows_audio {
-    use super::PhysicalDeviceSession;
+    use super::{DriverWriteError, PhysicalDeviceSession};
     use crate::hardware::fabric::DeviceFrameKind;
     use crate::hardware::{HardwareClass, HardwareDevice};
     use std::collections::{BTreeMap, VecDeque};
@@ -1362,27 +1628,55 @@ pub mod windows_audio {
         fn driver_name(&self) -> &'static str {
             "windows-winmm-waveout"
         }
-        fn write_frame(&self, _kind: DeviceFrameKind, payload: &[u8]) -> Result<usize, String> {
-            if payload.is_empty() {
+        fn supports_vectored_write(&self) -> bool {
+            // WinMM async DMA requires an owned heap-pinned buffer surviving until WHDR_DONE;
+            // `write_frame_vectored` copies `(seg1, seg2)` directly into that single DMA buffer
+            // with zero extra intermediate concatenation.
+            true
+        }
+        fn write_frame(
+            &self,
+            kind: DeviceFrameKind,
+            payload: &[u8],
+        ) -> Result<usize, DriverWriteError> {
+            self.write_frame_vectored(kind, payload, &[])
+        }
+        fn write_frame_vectored(
+            &self,
+            _kind: DeviceFrameKind,
+            seg1: &[u8],
+            seg2: &[u8],
+        ) -> Result<usize, DriverWriteError> {
+            let total = seg1.len() + seg2.len();
+            if total == 0 {
                 return Ok(0);
             }
             let mut inner = self
                 .inner
                 .lock()
-                .map_err(|_| "WinMM handle lock poisoned".to_string())?;
+                .map_err(|_| DriverWriteError::PreWrite("WinMM handle lock poisoned".to_string()))?;
             let hwo = inner.hwo as *mut c_void;
             if hwo.is_null() {
-                return Err("WinMM waveOut handle closed".into());
+                return Err(DriverWriteError::PreWrite(
+                    "WinMM waveOut handle closed".into(),
+                ));
             }
             Self::reclaim_completed_locked(&mut inner);
             if inner.in_flight.len() >= MAX_INFLIGHT_BUFFERS {
-                return Err(format!(
+                return Err(DriverWriteError::WouldBlock(format!(
                     "WinMM waveOut in-flight buffer limit ({}) reached (backpressure)",
                     MAX_INFLIGHT_BUFFERS
-                ));
+                )));
             }
 
-            let mut pcm = payload.to_vec().into_boxed_slice();
+            // Explicit WinMM async DMA ownership boundary: single owned buffer directly filled
+            // from `(seg1, seg2)` so WinMM DMA never borrows ring memory after return.
+            let mut vec = Vec::with_capacity(total);
+            vec.extend_from_slice(seg1);
+            if !seg2.is_empty() {
+                vec.extend_from_slice(seg2);
+            }
+            let mut pcm = vec.into_boxed_slice();
             let mut hdr = Box::new(WaveHdr {
                 lp_data: pcm.as_mut_ptr(),
                 dw_buffer_length: pcm.len() as u32,
@@ -1396,7 +1690,10 @@ pub mod windows_audio {
             let hdr_sz = std::mem::size_of::<WaveHdr>() as u32;
             let rc_prep = unsafe { waveOutPrepareHeader(hwo, &mut *hdr as *mut WaveHdr, hdr_sz) };
             if rc_prep != MMSYSERR_NOERROR {
-                return Err(format!("waveOutPrepareHeader failed (mmresult={})", rc_prep));
+                return Err(DriverWriteError::PreWrite(format!(
+                    "waveOutPrepareHeader failed (mmresult={})",
+                    rc_prep
+                )));
             }
             let rc_wr = unsafe { waveOutWrite(hwo, &mut *hdr as *mut WaveHdr, hdr_sz) };
             if rc_wr != MMSYSERR_NOERROR {
@@ -1406,7 +1703,10 @@ pub mod windows_audio {
                 if rc_un != MMSYSERR_NOERROR {
                     inner.in_flight.push_back(InFlightWaveBuffer { _pcm: pcm, hdr });
                 }
-                return Err(format!("waveOutWrite failed (mmresult={})", rc_wr));
+                return Err(DriverWriteError::Ambiguous(format!(
+                    "waveOutWrite failed (mmresult={})",
+                    rc_wr
+                )));
             }
             let written = pcm.len();
             inner

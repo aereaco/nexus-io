@@ -199,6 +199,7 @@ pub enum ArenaError {
     PermissionDenied,
     OutOfBounds,
     InvalidCapacity,
+    IncompatibleVersion { expected: u32, found: u32 },
     BufferFull,
     Busy,
     UnsupportedTransport,
@@ -213,6 +214,11 @@ impl std::fmt::Display for ArenaError {
             Self::PermissionDenied => write!(f, "Caller does not own this arena handle"),
             Self::OutOfBounds => write!(f, "Offset/length out of arena region bounds"),
             Self::InvalidCapacity => write!(f, "Invalid arena capacity"),
+            Self::IncompatibleVersion { expected, found } => write!(
+                f,
+                "Incompatible shared-memory ring ABI version (expected v{}, found v{})",
+                expected, found
+            ),
             Self::BufferFull => write!(f, "Ring buffer full"),
             Self::Busy => write!(f, "Concurrent same-side SPSC access rejected"),
             Self::UnsupportedTransport => {
@@ -221,6 +227,15 @@ impl std::fmt::Display for ArenaError {
             Self::HandleExhausted => write!(f, "Arena u32 handle space exhausted"),
         }
     }
+}
+
+/// Explicit consumer commit/retain decision for `SpscRingBuffer::try_with_next_frame`.
+/// - `Commit(R)`: advances `read_pos` (`Release`) past the inspected frame.
+/// - `Retain(R)`: leaves `read_pos` completely untouched so the exact frame stays at the head.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameConsumeDecision<R> {
+    Commit(R),
+    Retain(R),
 }
 
 impl std::error::Error for ArenaError {}
@@ -618,10 +633,12 @@ impl ArenaRegion {
 /// - Creator writes immutable fields and zeroes cursors BEFORE `Release`-storing `init_state = 1`.
 /// - Attacher `Acquire`-loads `init_state == 1` and validates `magic`, `version`, `header_size`,
 ///   `data_capacity`, `data_mask`, and non-revoked `lifecycle_gate` before accessing data bytes.
-/// - Producer (`write_pos`, `producer_active`) and consumer (`read_pos`, `consumer_active`) live
-///   on separate 64-byte cache lines to prevent false sharing across CPU cores and OS processes.
+/// - Producer (`write_pos`, `producer_owner_pid`) and consumer (`read_pos`, `consumer_owner_pid`)
+///   live on separate 64-byte cache lines to prevent false sharing across CPU cores and OS processes.
+/// - ABI v2 (`SHM_RING_VERSION = 2`): single-atomic `producer_owner_pid` / `consumer_owner_pid`
+///   crash-safe side locks (replacing v1's separate active-flag + PID fields).
 pub const SHM_RING_MAGIC: [u8; 4] = *b"NXSR";
-pub const SHM_RING_VERSION: u32 = 1;
+pub const SHM_RING_VERSION: u32 = 2;
 pub const SHM_RING_HEADER_SIZE: usize = 192;
 const SHM_INIT_UNINIT: u32 = 0;
 const SHM_INIT_READY: u32 = 1;
@@ -895,9 +912,16 @@ impl SpscRingBuffer {
         if init != SHM_INIT_READY {
             return Err(ArenaError::Revoked);
         }
-        if hdr.magic != SHM_RING_MAGIC
-            || hdr.version != SHM_RING_VERSION
-            || hdr.header_size != SHM_RING_HEADER_SIZE as u32
+        if hdr.magic != SHM_RING_MAGIC {
+            return Err(ArenaError::InvalidCapacity);
+        }
+        if hdr.version != SHM_RING_VERSION {
+            return Err(ArenaError::IncompatibleVersion {
+                expected: SHM_RING_VERSION,
+                found: hdr.version,
+            });
+        }
+        if hdr.header_size != SHM_RING_HEADER_SIZE as u32
             || hdr.data_capacity != cap as u64
             || hdr.data_mask != (cap - 1) as u64
         {
@@ -1120,18 +1144,23 @@ impl SpscRingBuffer {
         Ok(n)
     }
 
-    /// Zero-copy, zero-allocation borrowed consumer: borrows the next framed message directly
-    /// from the ring's shared memory as `(seg1, seg2)` (`seg2` is empty unless the frame wraps
-    /// around the end of the circular buffer) and invokes `f(seg1, seg2)` synchronously while
-    /// holding BOTH `lifecycle_gate` and `consumer_active` BEFORE advancing `read_pos`.
+    /// Zero-copy, zero-allocation transactional borrowed consumer: borrows the next framed message
+    /// directly from the ring's shared memory as `(seg1, seg2)` (`seg2` is empty unless the frame
+    /// wraps around the end of the circular buffer) and invokes `f(seg1, seg2)` synchronously while
+    /// holding BOTH `lifecycle_gate` and `consumer_owner_pid`.
+    ///
+    /// Commit semantics:
+    /// - `FrameConsumeDecision::Commit(out)` advances `read_pos` (`Release`) past the frame.
+    /// - `FrameConsumeDecision::Retain(out)` leaves `read_pos` untouched so the exact frame and
+    ///   sequence remain intact at the head of the ring.
     ///
     /// Soundness:
     /// - The borrowed slices lie strictly inside `[r + 4, w)`, which the producer CANNOT write
-    ///   until `read_pos` is Release-stored AFTER `f` returns.
-    /// - HRTB closure signature `FnOnce(&[u8], &[u8]) -> R` prevents borrowed slices from escaping.
-    pub fn with_next_frame<F, R>(&self, f: F) -> Result<Option<R>, ArenaError>
+    ///   until `read_pos` is Release-stored AFTER `f` returns `Commit`.
+    /// - HRTB closure signature prevents borrowed slices from escaping the consumer reservation.
+    pub fn try_with_next_frame<F, R>(&self, f: F) -> Result<Option<R>, ArenaError>
     where
-        F: FnOnce(&[u8], &[u8]) -> R,
+        F: FnOnce(&[u8], &[u8]) -> FrameConsumeDecision<R>,
     {
         let hdr = self.storage.header();
         let _op_guard = try_enter_shm_gate(&hdr.lifecycle_gate)?;
@@ -1163,7 +1192,7 @@ impl SpscRingBuffer {
         let first = frame_len.min(cap - start);
         let second = frame_len - first;
         // SAFETY: `[r, r + total) ⊆ [r, w)` is strictly disjoint from producer's `[w, r + cap)`,
-        // and `read_pos` is NOT advanced until after `f(seg1, seg2)` returns.
+        // and `read_pos` is NOT advanced unless `f(seg1, seg2)` returns `FrameConsumeDecision::Commit`.
         let (seg1, seg2) = unsafe {
             let s1 = std::slice::from_raw_parts(base.add(start), first);
             let s2 = if second > 0 {
@@ -1173,10 +1202,24 @@ impl SpscRingBuffer {
             };
             (s1, s2)
         };
-        let out = f(seg1, seg2);
-        hdr.read_pos
-            .store(r.wrapping_add(total as u64), Ordering::Release);
-        Ok(Some(out))
+        match f(seg1, seg2) {
+            FrameConsumeDecision::Commit(out) => {
+                hdr.read_pos
+                    .store(r.wrapping_add(total as u64), Ordering::Release);
+                Ok(Some(out))
+            }
+            FrameConsumeDecision::Retain(out) => Ok(Some(out)),
+        }
+    }
+
+    /// Zero-copy, zero-allocation borrowed consumer that unconditionally commits `read_pos`
+    /// after `f(seg1, seg2)` returns. For fallible delivery where a frame must remain intact
+    /// on failure, use `try_with_next_frame`.
+    pub fn with_next_frame<F, R>(&self, f: F) -> Result<Option<R>, ArenaError>
+    where
+        F: FnOnce(&[u8], &[u8]) -> R,
+    {
+        self.try_with_next_frame(|seg1, seg2| FrameConsumeDecision::Commit(f(seg1, seg2)))
     }
 
     /// Owned framed consumer read: copies one complete `[len: u32 LE][frame]` into an owned
