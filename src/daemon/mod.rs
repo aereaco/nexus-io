@@ -31,6 +31,7 @@ pub mod host_guard;
 pub mod idp_plane;
 pub mod mesh_overlay;
 pub mod nexus_db_plane;
+pub mod nexus_db_shards;
 pub mod nexus_db_wire;
 pub mod vault_plane;
 
@@ -653,6 +654,8 @@ pub struct DaemonState {
     pub hardware: Arc<crate::hardware::HardwareRegistry>,
     /// Per-node ZCZS `NexusSharedArena`-backed binary device session manager.
     pub device_sessions: Arc<crate::hardware::fabric::LocalDeviceSessionManager>,
+    /// Per-node multi-shard `NexusDb` manager (`<data_dir>/shards/<shard_id>/nexus.db`).
+    pub shard_dbs: Arc<nexus_db_shards::ShardDbManager>,
 }
 
 impl DaemonState {
@@ -3672,6 +3675,35 @@ pub fn build_daemon_router(state: Arc<DaemonState>) -> Router {
             Router::with_path("/mesh/v1/devices/sessions/{lease_id}/close")
                 .post(device_fabric::mesh_device_session_close),
         )
+        // NexusDb Multi-Shard Namespace Sharding (Operator API + ZCZS Peer Plane)
+        .push(
+            Router::with_path("/api/v1/db/shards")
+                .post(nexus_db_shards::api_db_shards_assign)
+                .get(nexus_db_shards::api_db_shards_list),
+        )
+        .push(
+            Router::with_path("/api/v1/db/shards/{shard_id}/migrate")
+                .post(nexus_db_shards::api_db_shards_migrate),
+        )
+        .push(
+            Router::with_path("/mesh/v1/db/shards/{shard_id}/exec")
+                .post(nexus_db_shards::mesh_shard_exec),
+        )
+        .push(
+            Router::with_path("/mesh/v1/db/shards/{shard_id}/wal")
+                .post(nexus_db_shards::mesh_shard_wal_apply)
+                .get(nexus_db_shards::mesh_shard_wal_pull),
+        )
+        .push(
+            Router::with_path("/mesh/v1/db/shards/{shard_id}/snapshot")
+                .get(nexus_db_shards::mesh_shard_snapshot_export)
+                .post(nexus_db_shards::mesh_shard_snapshot_install),
+        )
+        .push(
+            Router::with_path("/mesh/v1/db/shards/{shard_id}/kv/{ns}/{db}/{**key}")
+                .put(nexus_db_shards::mesh_shard_kv_put)
+                .get(nexus_db_shards::mesh_shard_kv_get),
+        )
 }
 
 /// Build the initial list of `KeyRegistryEntry` records from `cluster.json` for OpenRaft bootstrap.
@@ -4189,6 +4221,9 @@ pub async fn spawn_node_daemon(cfg: NodeDaemonConfig) -> Result<SpawnedDaemonHan
         )?)),
         hardware: Arc::new(crate::hardware::HardwareRegistry::new()),
         device_sessions: Arc::new(crate::hardware::fabric::LocalDeviceSessionManager::new()),
+        shard_dbs: Arc::new(nexus_db_shards::ShardDbManager::new(
+            cfg.data_dir.join("shards"),
+        )),
     });
 
     // Best-effort background publication of local WireGuard PQ overlay metadata into OpenRaft

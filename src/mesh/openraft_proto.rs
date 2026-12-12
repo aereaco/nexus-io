@@ -614,6 +614,28 @@ pub enum NexusRaftCommand {
         disconnected: bool,
         timestamp_ms: u64,
     },
+    /// NexusDb Multi-Shard Namespace Sharding: Assign `namespace` to `shard_id` with primary + replicas.
+    AssignNamespaceShard {
+        shard_id: String,
+        namespace: String,
+        primary_node_id: String,
+        replica_node_ids: Vec<String>,
+        timestamp_ms: u64,
+    },
+    /// NexusDb Multi-Shard Namespace Sharding: Begin live migration (bumps fencing_epoch, freezes old primary).
+    BeginShardMigration {
+        shard_id: String,
+        new_primary_node_id: String,
+        new_replica_node_ids: Vec<String>,
+        timestamp_ms: u64,
+    },
+    /// NexusDb Multi-Shard Namespace Sharding: Atomically commit shard cutover to new primary + replicas.
+    CommitShardMigration {
+        shard_id: String,
+        new_primary_node_id: String,
+        new_replica_node_ids: Vec<String>,
+        timestamp_ms: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -751,6 +773,18 @@ pub enum NexusRaftResponse {
         state: crate::hardware::fabric::PeripheralLeaseState,
         committed_index: u64,
     },
+    ShardAssigned {
+        shard_id: String,
+        namespace: String,
+        fencing_epoch: u64,
+        committed_index: u64,
+    },
+    ShardMigrationUpdated {
+        shard_id: String,
+        state: DbShardState,
+        fencing_epoch: u64,
+        committed_index: u64,
+    },
     Rejected {
         reason: String,
     },
@@ -871,6 +905,28 @@ pub struct OverlayPeerMetadata {
     pub updated_at_ms: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DbShardState {
+    Active,
+    Migrating,
+}
+
+/// Authoritative OpenRaft placement record for a `NexusDb` namespace shard replication group.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbShardDescriptor {
+    pub shard_id: String,
+    pub namespaces: BTreeSet<String>,
+    pub primary_node_id: String,
+    pub replica_node_ids: Vec<String>,
+    pub fencing_epoch: u64,
+    pub state: DbShardState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migrating_to_primary: Option<String>,
+    pub updated_at_ms: u64,
+    pub committed_index: u64,
+}
+
 /// Complete Nexus application state replicated by OpenRaft and stored atomically with `last_applied`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NexusAppliedState {
@@ -949,6 +1005,12 @@ pub struct NexusAppliedState {
     /// Monotonic per-peripheral fencing epochs (`"{node_id}/{device_id}" -> epoch`).
     #[serde(default)]
     pub peripheral_fencing_epochs: BTreeMap<String, u64>,
+    /// NexusDb Multi-Shard Namespace Sharding: `shard_id -> DbShardDescriptor`.
+    #[serde(default)]
+    pub db_shards: BTreeMap<String, DbShardDescriptor>,
+    /// NexusDb Multi-Shard Namespace Sharding: `namespace -> shard_id` lookup map.
+    #[serde(default)]
+    pub namespace_shards: BTreeMap<String, String>,
 }
 
 impl NexusAppliedState {
@@ -2005,6 +2067,128 @@ impl NexusAppliedState {
                 NexusRaftResponse::PeripheralLeaseReleased {
                     lease_id: lease_id.clone(),
                     state: new_state,
+                    committed_index: log_index,
+                }
+            }
+            NexusRaftCommand::AssignNamespaceShard {
+                shard_id,
+                namespace,
+                primary_node_id,
+                replica_node_ids,
+                timestamp_ms,
+            } => {
+                if namespace.eq_ignore_ascii_case("nexus") {
+                    return NexusRaftResponse::Rejected {
+                        reason: "Reserved system namespace 'nexus' stays on the cluster default replication group".into(),
+                    };
+                }
+                if shard_id.trim().is_empty() || primary_node_id.trim().is_empty() {
+                    return NexusRaftResponse::Rejected {
+                        reason: "shard_id and primary_node_id are required".into(),
+                    };
+                }
+                // Remove namespace from any previous shard before reassigning
+                if let Some(prev_sid) = self.namespace_shards.get(namespace).cloned() {
+                    if prev_sid != *shard_id {
+                        if let Some(prev) = self.db_shards.get_mut(&prev_sid) {
+                            prev.namespaces.remove(namespace);
+                        }
+                    }
+                }
+                let mut dedup_replicas = Vec::new();
+                for r in replica_node_ids {
+                    if r != primary_node_id && !dedup_replicas.contains(r) {
+                        dedup_replicas.push(r.clone());
+                    }
+                }
+                let entry = self
+                    .db_shards
+                    .entry(shard_id.clone())
+                    .or_insert_with(|| DbShardDescriptor {
+                        shard_id: shard_id.clone(),
+                        namespaces: BTreeSet::new(),
+                        primary_node_id: primary_node_id.clone(),
+                        replica_node_ids: dedup_replicas.clone(),
+                        fencing_epoch: 0,
+                        state: DbShardState::Active,
+                        migrating_to_primary: None,
+                        updated_at_ms: *timestamp_ms,
+                        committed_index: log_index,
+                    });
+                entry.namespaces.insert(namespace.clone());
+                entry.primary_node_id = primary_node_id.clone();
+                entry.replica_node_ids = dedup_replicas;
+                entry.fencing_epoch = entry.fencing_epoch.saturating_add(1);
+                entry.state = DbShardState::Active;
+                entry.migrating_to_primary = None;
+                entry.updated_at_ms = *timestamp_ms;
+                entry.committed_index = log_index;
+                let epoch = entry.fencing_epoch;
+                self.namespace_shards
+                    .insert(namespace.clone(), shard_id.clone());
+                NexusRaftResponse::ShardAssigned {
+                    shard_id: shard_id.clone(),
+                    namespace: namespace.clone(),
+                    fencing_epoch: epoch,
+                    committed_index: log_index,
+                }
+            }
+            NexusRaftCommand::BeginShardMigration {
+                shard_id,
+                new_primary_node_id,
+                new_replica_node_ids: _,
+                timestamp_ms,
+            } => {
+                let Some(entry) = self.db_shards.get_mut(shard_id) else {
+                    return NexusRaftResponse::Rejected {
+                        reason: format!("Shard '{}' not found", shard_id),
+                    };
+                };
+                if entry.state == DbShardState::Migrating {
+                    return NexusRaftResponse::Rejected {
+                        reason: format!("Shard '{}' is already migrating", shard_id),
+                    };
+                }
+                entry.state = DbShardState::Migrating;
+                entry.migrating_to_primary = Some(new_primary_node_id.clone());
+                entry.fencing_epoch = entry.fencing_epoch.saturating_add(1);
+                entry.updated_at_ms = *timestamp_ms;
+                entry.committed_index = log_index;
+                NexusRaftResponse::ShardMigrationUpdated {
+                    shard_id: shard_id.clone(),
+                    state: DbShardState::Migrating,
+                    fencing_epoch: entry.fencing_epoch,
+                    committed_index: log_index,
+                }
+            }
+            NexusRaftCommand::CommitShardMigration {
+                shard_id,
+                new_primary_node_id,
+                new_replica_node_ids,
+                timestamp_ms,
+            } => {
+                let Some(entry) = self.db_shards.get_mut(shard_id) else {
+                    return NexusRaftResponse::Rejected {
+                        reason: format!("Shard '{}' not found", shard_id),
+                    };
+                };
+                let mut dedup_replicas = Vec::new();
+                for r in new_replica_node_ids {
+                    if r != new_primary_node_id && !dedup_replicas.contains(r) {
+                        dedup_replicas.push(r.clone());
+                    }
+                }
+                entry.primary_node_id = new_primary_node_id.clone();
+                entry.replica_node_ids = dedup_replicas;
+                entry.state = DbShardState::Active;
+                entry.migrating_to_primary = None;
+                entry.fencing_epoch = entry.fencing_epoch.saturating_add(1);
+                entry.updated_at_ms = *timestamp_ms;
+                entry.committed_index = log_index;
+                NexusRaftResponse::ShardMigrationUpdated {
+                    shard_id: shard_id.clone(),
+                    state: DbShardState::Active,
+                    fencing_epoch: entry.fencing_epoch,
                     committed_index: log_index,
                 }
             }

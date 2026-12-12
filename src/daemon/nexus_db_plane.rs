@@ -220,6 +220,13 @@ pub async fn execute_cluster_surql_with_auth(
     bindings: Vec<(String, DbValue)>,
     auth: Option<nexus_db::auth::AuthContext>,
 ) -> Result<(Vec<nexus_db::StatementOutcome>, CommitPosition)> {
+    // Route directly to assigned namespace shard when present in OpenRaft `ShardPlacementMap`!
+    if let Some(shard) = crate::daemon::nexus_db_shards::resolve_shard_for_namespace(st, ns) {
+        return crate::daemon::nexus_db_shards::execute_sharded_surql_with_auth(
+            st, &shard, ns, db, surql, bindings, auth, None,
+        )
+        .await;
+    }
     let is_mutating = NexusDb::is_mutating_surql(surql)?;
     if !is_mutating {
         if ns == "nexus" && db == "system" {
@@ -879,6 +886,39 @@ pub fn sync_system_tables_to_nexus_db(st: &Arc<DaemonState>) {
             ],
         );
     }
+    for s in applied.db_shards.values() {
+        let _ = db.query_scoped(
+            "nexus",
+            "system",
+            "UPSERT type::record('sys_db_shards', $id) SET
+                shard_id = $id,
+                primary_node_id = $primary,
+                replica_node_ids = $replicas,
+                namespaces = $namespaces,
+                fencing_epoch = $epoch,
+                state = $state;",
+            vec![
+                ("id".into(), DbValue::String(s.shard_id.clone())),
+                ("primary".into(), DbValue::String(s.primary_node_id.clone())),
+                (
+                    "replicas".into(),
+                    DbValue::Array(
+                        s.replica_node_ids
+                            .iter()
+                            .cloned()
+                            .map(DbValue::String)
+                            .collect(),
+                    ),
+                ),
+                (
+                    "namespaces".into(),
+                    DbValue::Array(s.namespaces.iter().cloned().map(DbValue::String).collect()),
+                ),
+                ("epoch".into(), DbValue::Int(s.fencing_epoch as i64)),
+                ("state".into(), DbValue::String(format!("{:?}", s.state))),
+            ],
+        );
+    }
 }
 
 // =============================================================================
@@ -973,6 +1013,75 @@ pub async fn api_db_query(req: &mut Request, depot: &mut Depot, res: &mut Respon
             return;
         }
     };
+
+    // Multi-Shard Namespace Routing: if `parsed.ns` is assigned to a custom shard in OpenRaft,
+    // route directly to that shard's primary/replicas with per-shard RYW barriers!
+    if let Some(shard) = crate::daemon::nexus_db_shards::resolve_shard_for_namespace(&st, &parsed.ns) {
+        let min_pos = match parse_requested_min_commit_pos(req, &shard.shard_id) {
+            Ok(p) => p,
+            Err(msg) => {
+                res.status_code(StatusCode::BAD_REQUEST);
+                res.render(Json(serde_json::json!({ "error": msg })));
+                return;
+            }
+        };
+        let bindings: Vec<(String, DbValue)> = parsed
+            .params
+            .into_iter()
+            .map(|(k, v)| (k, DbValue::from_json(&v)))
+            .collect();
+        match crate::daemon::nexus_db_shards::execute_sharded_surql_with_auth(
+            &st,
+            &shard,
+            &parsed.ns,
+            &parsed.db,
+            &parsed.surql,
+            bindings,
+            Some(principal.auth_ctx.clone()),
+            min_pos,
+        )
+        .await
+        {
+            Ok((outcomes, pos)) => {
+                set_commit_pos_header(res, &pos);
+                let json_outcomes: Vec<serde_json::Value> = outcomes
+                    .into_iter()
+                    .map(|o| {
+                        serde_json::json!({
+                            "status": o.status,
+                            "time_us": o.time_us,
+                            "result": o.result.into_iter().map(|v| v.to_json()).collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                res.render(Json(serde_json::json!({
+                    "ok": true,
+                    "node_id": st.node_id,
+                    "shard_id": shard.shard_id,
+                    "ns": parsed.ns,
+                    "db": parsed.db,
+                    "mutated": is_mutating,
+                    "wal_term": pos.term,
+                    "wal_lsn": pos.lsn,
+                    "commit_pos": pos,
+                    "outcomes": json_outcomes
+                })));
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                let code = if msg.contains("IAM Violation") {
+                    StatusCode::FORBIDDEN
+                } else if msg.contains("migrating") {
+                    StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    StatusCode::BAD_REQUEST
+                };
+                res.status_code(code);
+                res.render(Json(serde_json::json!({ "error": msg })));
+            }
+        }
+        return;
+    }
 
     // Pure READ path: enforce optional per-group RYW commit barrier before reading locally!
     if !is_mutating {
@@ -1319,8 +1428,10 @@ pub async fn api_db_query(req: &mut Request, depot: &mut Depot, res: &mut Respon
 #[handler]
 pub async fn api_db_kv_put(req: &mut Request, depot: &mut Depot, res: &mut Response) {
     let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    let ns_peek = req.param::<String>("ns").unwrap_or_else(default_ns);
+    let custom_shard = crate::daemon::nexus_db_shards::resolve_shard_for_namespace(&st, &ns_peek);
     let has_bearer = req.headers().get("authorization").is_some();
-    if !has_bearer {
+    if !has_bearer && custom_shard.is_none() {
         match maybe_forward_raw_mutation_to_leader(req, &st, res).await {
             Ok(Some(())) => return,
             Ok(None) => {}
@@ -1349,12 +1460,56 @@ pub async fn api_db_kv_put(req: &mut Request, depot: &mut Depot, res: &mut Respo
         res.render(Json(serde_json::json!({ "error": "KV key is required" })));
         return;
     }
-    // Fail-closed execution-layer tenant check before leader forwarding as well as on leader!
+    // Fail-closed execution-layer tenant check before leader/shard forwarding as well as on primary!
     if !principal.auth_ctx.can_write_data(&ns, &db) {
         res.status_code(StatusCode::FORBIDDEN);
         res.render(Json(serde_json::json!({
             "error": format!("IAM Violation: insufficient permissions to write KV in {}/{}", ns, db)
         })));
+        return;
+    }
+
+    if let Some(shard) = custom_shard {
+        let size_bytes = raw_body.len();
+        match crate::daemon::nexus_db_shards::sharded_kv_put(
+            &st,
+            &shard,
+            &ns,
+            &db,
+            &key,
+            raw_body,
+            &principal.auth_ctx,
+        )
+        .await
+        {
+            Ok((lsn, acks, pos)) => {
+                set_commit_pos_header(res, &pos);
+                res.render(Json(serde_json::json!({
+                    "ok": true,
+                    "shard_id": shard.shard_id,
+                    "ns": ns,
+                    "db": db,
+                    "key": key,
+                    "size_bytes": size_bytes,
+                    "wal_term": pos.term,
+                    "wal_lsn": lsn,
+                    "commit_pos": pos,
+                    "replicated_acks": acks
+                })));
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                let code = if msg.contains("IAM Violation") {
+                    StatusCode::FORBIDDEN
+                } else if msg.contains("migrating") {
+                    StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    StatusCode::BAD_REQUEST
+                };
+                res.status_code(code);
+                res.render(Json(serde_json::json!({ "error": msg })));
+            }
+        }
         return;
     }
 
@@ -1476,6 +1631,54 @@ pub async fn api_db_kv_get(req: &mut Request, depot: &mut Depot, res: &mut Respo
     else {
         return;
     };
+    let ns_peek = req.param::<String>("ns").unwrap_or_else(default_ns);
+    if let Some(shard) = crate::daemon::nexus_db_shards::resolve_shard_for_namespace(&st, &ns_peek) {
+        let db = req.param::<String>("db").unwrap_or_else(default_db);
+        let key = req.param::<String>("key").unwrap_or_default();
+        let min_pos = match parse_requested_min_commit_pos(req, &shard.shard_id) {
+            Ok(p) => p,
+            Err(msg) => {
+                res.status_code(StatusCode::BAD_REQUEST);
+                res.render(Json(serde_json::json!({ "error": msg })));
+                return;
+            }
+        };
+        match crate::daemon::nexus_db_shards::sharded_kv_get(
+            &st,
+            &shard,
+            &ns_peek,
+            &db,
+            &key,
+            &principal.auth_ctx,
+            min_pos,
+        )
+        .await
+        {
+            Ok((Some(bytes), pos)) => {
+                set_commit_pos_header(res, &pos);
+                res.headers_mut().insert(
+                    HeaderName::from_static("content-type"),
+                    HeaderValue::from_static("application/octet-stream"),
+                );
+                res.write_body(bytes).ok();
+            }
+            Ok((None, pos)) => {
+                set_commit_pos_header(res, &pos);
+                res.status_code(StatusCode::NOT_FOUND);
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                let code = if msg.contains("IAM Violation") {
+                    StatusCode::FORBIDDEN
+                } else {
+                    StatusCode::BAD_REQUEST
+                };
+                res.status_code(code);
+                res.render(Json(serde_json::json!({ "error": msg })));
+            }
+        }
+        return;
+    }
     match enforce_read_commit_barrier(&st, req).await {
         Ok(ReadBarrierOutcome::ServeLocal) => {}
         Ok(ReadBarrierOutcome::ForwardToLeader(leader_entry)) => {
