@@ -3,9 +3,11 @@
 // Architectural boundary:
 // - ZERO Nexus application logic, ZERO database/mesh/IAM/vault logic lives in Swift.
 // - Rust (`NexusIO.xcframework` exposing `io/include/nexus_host_abi.h`) owns the entire runtime.
-// - This host ONLY bridges UIKit lifecycle, OS permissions, WKWebView hosting, and
-//   selective native UI delegation (`UIDatePicker`, `UIActivityViewController`, `LAContext`)
-//   registered via `nexus_host_register_adapter`.
+// - Registers `NexusPlatformAdapterVTable` (`invoke_native`, `check_consent`, `request_consent`,
+//   `free_result`) back into Rust's `HardwareRegistry`.
+// - Exposes a ZERO-BASE64 raw binary `NXHB` v1 `WKURLSchemeHandler` (`nexus-host://nxhb`)
+//   to `Nexus-UX` (`nativeScope`) so `ArrayBuffer`/`Uint8Array` frames cross JS <-> Rust
+//   directly as `application/octet-stream` without Base64 encoding!
 
 import UIKit
 import WebKit
@@ -70,6 +72,38 @@ private func nexusIosCheckConsent(
     }
 }
 
+private func nexusIosRequestConsent(
+    userData: UnsafeMutableRawPointer?,
+    capPtr: UnsafePointer<UInt8>?,
+    capLen: Int,
+    reasonPtr: UnsafePointer<UInt8>?,
+    reasonLen: Int
+) -> UInt32 {
+    guard let capPtr = capPtr else { return 0 }
+    let cap = String(decoding: UnsafeBufferPointer(start: capPtr, count: capLen), as: UTF8.self)
+    switch cap {
+    case "hw.camera":
+        AVCaptureDevice.requestAccess(for: .video) { _ in }
+        return 3 // Pending
+    case "hw.audio":
+        AVAudioSession.sharedInstance().requestRecordPermission { _ in }
+        return 3 // Pending
+    case "hw.biometrics":
+        let reason = (reasonPtr != nil && reasonLen > 0)
+            ? String(decoding: UnsafeBufferPointer(start: reasonPtr!, count: reasonLen), as: UTF8.self)
+            : "Authenticate with Face ID / Touch ID"
+        let ctx = LAContext()
+        var err: NSError?
+        guard ctx.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &err) else {
+            return 0 // Unsupported
+        }
+        ctx.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: reason) { _, _ in }
+        return 3 // Pending
+    default:
+        return 1 // Granted
+    }
+}
+
 private func nexusIosFreeResult(
     userData: UnsafeMutableRawPointer?,
     ptr: UnsafeMutablePointer<UInt8>?,
@@ -78,7 +112,7 @@ private func nexusIosFreeResult(
     ptr?.deallocate()
 }
 
-public final class NexusHostViewController: UIViewController, WKScriptMessageHandler {
+public final class NexusHostViewController: UIViewController, WKURLSchemeHandler {
     private var hostHandle: UInt64 = 0
     private var webView: WKWebView!
     private let initialURL: URL
@@ -123,9 +157,9 @@ public final class NexusHostViewController: UIViewController, WKScriptMessageHan
         }
 
         let contentController = WKUserContentController()
-        contentController.add(self, name: "nexusNative")
+        // Zero-Base64 binary bridge descriptor matching Nexus-UX `nativeScope`
         let bridgeScript = WKUserScript(
-            source: "window.nexusNative = { platform: 'ios', abiVersion: \(nexus_host_abi_version()), postFrame: (b64) => window.webkit.messageHandlers.nexusNative.postMessage(b64) };",
+            source: "window.nexusNative = { platform: 'ios', abiVersion: \(nexus_host_abi_version()), binaryEndpoint: 'nexus-host://nxhb' };",
             injectionTime: .atDocumentStart,
             forMainFrameOnly: true
         )
@@ -133,6 +167,7 @@ public final class NexusHostViewController: UIViewController, WKScriptMessageHan
 
         let config = WKWebViewConfiguration()
         config.userContentController = contentController
+        config.setURLSchemeHandler(self, forURLScheme: "nexus-host")
         webView = WKWebView(frame: view.bounds, configuration: config)
         webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         view.addSubview(webView)
@@ -163,18 +198,81 @@ public final class NexusHostViewController: UIViewController, WKScriptMessageHan
                 user_data: Unmanaged.passUnretained(self).toOpaque(),
                 invoke_native: nexusIosInvokeNative,
                 check_consent: nexusIosCheckConsent,
-                request_consent: nil,
+                request_consent: nexusIosRequestConsent,
                 free_result: nexusIosFreeResult
             )
             _ = nexus_host_register_adapter(hostHandle, vtable)
         }
     }
 
+    // Zero-Base64 `WKURLSchemeHandler`: raw `application/octet-stream` `NXHB` v1 frames!
+    public func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
+        guard hostHandle > 0, let url = urlSchemeTask.request.url else {
+            urlSchemeTask.didFailWithError(NSError(domain: "NexusHost", code: 400))
+            return
+        }
+        let reqData = urlSchemeTask.request.httpBody ?? Data()
+        var outPtr: UnsafeMutablePointer<UInt8>? = nil
+        var outLen: Int = 0
+        reqData.withUnsafeBytes { raw in
+            _ = nexus_host_dispatch_binary(
+                hostHandle,
+                raw.bindMemory(to: UInt8.self).baseAddress,
+                reqData.count,
+                &outPtr,
+                &outLen
+            )
+        }
+        let respData: Data
+        if let ptr = outPtr, outLen > 0 {
+            respData = Data(bytes: ptr, count: outLen)
+            nexus_host_free_buffer(ptr, outLen)
+        } else {
+            respData = Data()
+        }
+        let response = HTTPURLResponse(
+            url: url,
+            statusCode: 200,
+            httpVersion: "HTTP/1.1",
+            headerFields: [
+                "Content-Type": "application/octet-stream",
+                "Access-Control-Allow-Origin": "*",
+                "Cache-Control": "no-store"
+            ]
+        )!
+        urlSchemeTask.didReceive(response)
+        urlSchemeTask.didReceive(respData)
+        urlSchemeTask.didFinish()
+    }
+
+    public func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {}
+
     internal func handleNativeCallback(op: String, payloadData: Data) -> String {
         let obj = (try? JSONSerialization.jsonObject(with: payloadData) as? [String: Any]) ?? [:]
         if op == "ui.present" {
             let cap = obj["capability"] as? String ?? ""
             let params = obj["params"] as? [String: Any] ?? [:]
+            if cap == "date-picker" {
+                let sem = DispatchSemaphore(value: 0)
+                var result = "{\"cancelled\":true}"
+                DispatchQueue.main.async {
+                    let picker = UIDatePicker()
+                    picker.datePickerMode = .date
+                    if #available(iOS 14.0, *) { picker.preferredDatePickerStyle = .inline }
+                    let alert = UIAlertController(title: "Select Date", message: nil, preferredStyle: .alert)
+                    alert.view.addSubview(picker)
+                    alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in sem.signal() })
+                    alert.addAction(UIAlertAction(title: "Done", style: .default) { _ in
+                        let fmt = ISO8601DateFormatter()
+                        fmt.formatOptions = [.withFullDate]
+                        result = "{\"value\":\"\(fmt.string(from: picker.date))\",\"cancelled\":false}"
+                        sem.signal()
+                    })
+                    self.present(alert, animated: true)
+                }
+                _ = sem.wait(timeout: .now() + 120)
+                return result
+            }
             if cap == "share-sheet", let text = params["text"] as? String {
                 DispatchQueue.main.async { self.presentNativeShareSheet(text: text) }
                 return "{\"shared\":true,\"cancelled\":false}"
@@ -202,28 +300,6 @@ public final class NexusHostViewController: UIViewController, WKScriptMessageHan
 
     @objc private func handleForeground() {
         if hostHandle > 0 { _ = nexus_host_notify_lifecycle(hostHandle, UInt32(NEXUS_LIFECYCLE_FOREGROUND)) }
-    }
-
-    public func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard hostHandle > 0, let b64 = message.body as? String, let reqData = Data(base64Encoded: b64) else {
-            return
-        }
-        var outPtr: UnsafeMutablePointer<UInt8>? = nil
-        var outLen: Int = 0
-        reqData.withUnsafeBytes { raw in
-            _ = nexus_host_dispatch_binary(
-                hostHandle,
-                raw.bindMemory(to: UInt8.self).baseAddress,
-                reqData.count,
-                &outPtr,
-                &outLen
-            )
-        }
-        if let ptr = outPtr, outLen > 0 {
-            let respB64 = Data(bytes: ptr, count: outLen).base64EncodedString()
-            nexus_host_free_buffer(ptr, outLen)
-            webView.evaluateJavaScript("window.dispatchEvent(new CustomEvent('nexus-native-frame', { detail: '\(respB64)' }))")
-        }
     }
 
     public func presentNativeShareSheet(text: String) {

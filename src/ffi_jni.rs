@@ -2,41 +2,108 @@
 //!
 //! Architectural invariant:
 //! - Adds **ZERO** external crates to `core` (`373 <= 450` hard ceiling).
-//! - Uses the immutable Java 1.1+ / NDK `JNINativeInterface` vtable offsets verified against
-//!   official `jni.h` (`GetArrayLength=171`, `NewByteArray=176`, `GetByteArrayRegion=200`,
-//!   `SetByteArrayRegion=208`, `GetDirectBufferAddress=230`, `GetDirectBufferCapacity=231`).
-//! - Exposes BOTH standard `byte[]` dispatch (`hostDispatchBinary`) AND zero-copy off-heap
-//!   `java.nio.ByteBuffer.allocateDirect(...)` dispatch (`hostDispatchDirectBuffer`) for ZCZS
-//!   streaming of `NXHB` / `NXDF` / `NXE2EE01` binary payloads across the JVM/Android boundary.
-//! - Contains ZERO Nexus application, DB, vault, or mesh logic—every symbol is an ultra-thin
-//!   forwarder into the authoritative Rust runtime (`crate::ffi`).
+//! - Uses the immutable Java 1.1+ / NDK `JNINativeInterface` & `JNIInvokeInterface` vtable offsets
+//!   verified directly against official JDK `jni.h`:
+//!   - `JNIEnv`: `ExceptionClear=17`, `NewGlobalRef=21`, `DeleteGlobalRef=22`, `DeleteLocalRef=23`,
+//!     `GetObjectClass=31`, `GetMethodID=33`, `CallObjectMethodA=36`, `CallIntMethodA=51`,
+//!     `NewStringUTF=167`, `GetArrayLength=171`, `NewByteArray=176`, `GetByteArrayRegion=200`,
+//!     `SetByteArrayRegion=208`, `GetJavaVM=219`, `ExceptionCheck=228`,
+//!     `GetDirectBufferAddress=230`, `GetDirectBufferCapacity=231`.
+//!   - `JavaVM`: `AttachCurrentThread=4`, `DetachCurrentThread=5`, `GetEnv=6`,
+//!     `AttachCurrentThreadAsDaemon=7`.
+//! - Exposes BOTH `byte[]` dispatch (`hostDispatchBinary`), zero-copy off-heap `ByteBuffer.allocateDirect`
+//!   dispatch (`hostDispatchDirectBuffer`), AND live Kotlin/Java `PlatformAdapter` callback registration
+//!   (`hostRegisterAdapter`) bridging `nativeInvoke`, `checkOsPermission`, and `requestOsPermission`
+//!   back into Rust's `HardwareRegistry`.
 
-use std::ffi::c_void;
+use once_cell::sync::OnceCell;
+use std::collections::BTreeMap;
+use std::ffi::{c_void, CString};
+use std::os::raw::c_char;
+use std::sync::Mutex;
 
 use crate::ffi::{
     dispatch_host_binary_frame, nexus_host_abi_version, nexus_host_init,
-    nexus_host_notify_lifecycle, nexus_host_shutdown, HostAbiStatus,
+    nexus_host_notify_lifecycle, nexus_host_register_adapter, nexus_host_shutdown, HostAbiStatus,
+    NexusPlatformAdapterVTable, NEXUS_HOST_ABI_VERSION,
 };
 
+pub type JBoolean = u8;
 pub type JInt = i32;
 pub type JLong = i64;
 pub type JSize = i32;
 pub type JByte = i8;
 pub type JObject = *mut c_void;
 pub type JClass = JObject;
+pub type JString = JObject;
 pub type JByteArray = JObject;
+pub type JMethodId = *mut c_void;
 
 /// Verified immutable `JNINativeInterface` slot indices (Java 1.1+ / Android NDK `jni.h`).
+pub const JNI_SLOT_EXCEPTION_CLEAR: usize = 17;
+pub const JNI_SLOT_NEW_GLOBAL_REF: usize = 21;
+pub const JNI_SLOT_DELETE_GLOBAL_REF: usize = 22;
+pub const JNI_SLOT_DELETE_LOCAL_REF: usize = 23;
+pub const JNI_SLOT_GET_OBJECT_CLASS: usize = 31;
+pub const JNI_SLOT_GET_METHOD_ID: usize = 33;
+pub const JNI_SLOT_CALL_OBJECT_METHOD_A: usize = 36;
+pub const JNI_SLOT_CALL_INT_METHOD_A: usize = 51;
+pub const JNI_SLOT_NEW_STRING_UTF: usize = 167;
 pub const JNI_SLOT_GET_ARRAY_LENGTH: usize = 171;
 pub const JNI_SLOT_NEW_BYTE_ARRAY: usize = 176;
 pub const JNI_SLOT_GET_BYTE_ARRAY_REGION: usize = 200;
 pub const JNI_SLOT_SET_BYTE_ARRAY_REGION: usize = 208;
+pub const JNI_SLOT_GET_JAVA_VM: usize = 219;
+pub const JNI_SLOT_EXCEPTION_CHECK: usize = 228;
 pub const JNI_SLOT_GET_DIRECT_BUFFER_ADDRESS: usize = 230;
 pub const JNI_SLOT_GET_DIRECT_BUFFER_CAPACITY: usize = 231;
 
-/// Raw pointer to the `JNINativeInterface` function table (`JNIEnv*` = pointer to pointer to slots).
-pub type JniEnvPtr = *mut *const *const c_void;
+/// Verified immutable `JNIInvokeInterface` (`JavaVM`) slot indices (`jni.h`).
+pub const JAVAVM_SLOT_GET_ENV: usize = 6;
+pub const JAVAVM_SLOT_ATTACH_CURRENT_THREAD_AS_DAEMON: usize = 7;
 
+const JNI_OK: JInt = 0;
+const JNI_EDETACHED: JInt = -2;
+const JNI_VERSION_1_6: JInt = 0x0001_0006;
+
+/// Raw pointer to the `JNINativeInterface` function table (`JNIEnv*`).
+pub type JniEnvPtr = *mut *const *const c_void;
+/// Raw pointer to the `JNIInvokeInterface` function table (`JavaVM*`).
+pub type JavaVmPtr = *mut *const *const c_void;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union JValue {
+    pub l: JObject,
+    pub i: JInt,
+    pub j: JLong,
+}
+
+type ExceptionClearFn = unsafe extern "system" fn(env: JniEnvPtr);
+type ExceptionCheckFn = unsafe extern "system" fn(env: JniEnvPtr) -> JBoolean;
+type NewGlobalRefFn = unsafe extern "system" fn(env: JniEnvPtr, obj: JObject) -> JObject;
+type DeleteGlobalRefFn = unsafe extern "system" fn(env: JniEnvPtr, obj: JObject);
+type DeleteLocalRefFn = unsafe extern "system" fn(env: JniEnvPtr, obj: JObject);
+type GetObjectClassFn = unsafe extern "system" fn(env: JniEnvPtr, obj: JObject) -> JClass;
+type GetMethodIdFn = unsafe extern "system" fn(
+    env: JniEnvPtr,
+    clazz: JClass,
+    name: *const c_char,
+    sig: *const c_char,
+) -> JMethodId;
+type CallObjectMethodAFn = unsafe extern "system" fn(
+    env: JniEnvPtr,
+    obj: JObject,
+    method_id: JMethodId,
+    args: *const JValue,
+) -> JObject;
+type CallIntMethodAFn = unsafe extern "system" fn(
+    env: JniEnvPtr,
+    obj: JObject,
+    method_id: JMethodId,
+    args: *const JValue,
+) -> JInt;
+type NewStringUtfFn = unsafe extern "system" fn(env: JniEnvPtr, utf: *const c_char) -> JString;
 type GetArrayLengthFn = unsafe extern "system" fn(env: JniEnvPtr, array: JObject) -> JSize;
 type NewByteArrayFn = unsafe extern "system" fn(env: JniEnvPtr, len: JSize) -> JByteArray;
 type GetByteArrayRegionFn = unsafe extern "system" fn(
@@ -53,9 +120,15 @@ type SetByteArrayRegionFn = unsafe extern "system" fn(
     len: JSize,
     buf: *const JByte,
 );
+type GetJavaVmFn = unsafe extern "system" fn(env: JniEnvPtr, vm: *mut JavaVmPtr) -> JInt;
 type GetDirectBufferAddressFn =
     unsafe extern "system" fn(env: JniEnvPtr, buf: JObject) -> *mut c_void;
 type GetDirectBufferCapacityFn = unsafe extern "system" fn(env: JniEnvPtr, buf: JObject) -> JLong;
+
+type VmGetEnvFn =
+    unsafe extern "system" fn(vm: JavaVmPtr, penv: *mut *mut c_void, version: JInt) -> JInt;
+type VmAttachDaemonFn =
+    unsafe extern "system" fn(vm: JavaVmPtr, penv: *mut *mut c_void, args: *mut c_void) -> JInt;
 
 #[inline]
 unsafe fn jni_slot(env: JniEnvPtr, slot: usize) -> Option<*const c_void> {
@@ -71,6 +144,74 @@ unsafe fn jni_slot(env: JniEnvPtr, slot: usize) -> Option<*const c_void> {
         None
     } else {
         Some(ptr)
+    }
+}
+
+#[inline]
+unsafe fn vm_slot(vm: JavaVmPtr, slot: usize) -> Option<*const c_void> {
+    if vm.is_null() {
+        return None;
+    }
+    let table = *vm;
+    if table.is_null() {
+        return None;
+    }
+    let ptr = *table.add(slot);
+    if ptr.is_null() {
+        None
+    } else {
+        Some(ptr)
+    }
+}
+
+unsafe fn attach_env(vm: JavaVmPtr) -> Option<JniEnvPtr> {
+    let get_env: VmGetEnvFn = std::mem::transmute(vm_slot(vm, JAVAVM_SLOT_GET_ENV)?);
+    let mut env_void: *mut c_void = std::ptr::null_mut();
+    let rc = get_env(vm, &mut env_void, JNI_VERSION_1_6);
+    if rc == JNI_OK && !env_void.is_null() {
+        return Some(env_void as JniEnvPtr);
+    }
+    if rc == JNI_EDETACHED {
+        let attach: VmAttachDaemonFn =
+            std::mem::transmute(vm_slot(vm, JAVAVM_SLOT_ATTACH_CURRENT_THREAD_AS_DAEMON)?);
+        if attach(vm, &mut env_void, std::ptr::null_mut()) == JNI_OK && !env_void.is_null() {
+            return Some(env_void as JniEnvPtr);
+        }
+    }
+    None
+}
+
+unsafe fn clear_exception_if_any(env: JniEnvPtr) -> bool {
+    if let Some(chk_ptr) = jni_slot(env, JNI_SLOT_EXCEPTION_CHECK) {
+        let chk: ExceptionCheckFn = std::mem::transmute(chk_ptr);
+        if chk(env) != 0 {
+            if let Some(clr_ptr) = jni_slot(env, JNI_SLOT_EXCEPTION_CLEAR) {
+                let clr: ExceptionClearFn = std::mem::transmute(clr_ptr);
+                clr(env);
+            }
+            return true;
+        }
+    }
+    false
+}
+
+unsafe fn delete_local_ref(env: JniEnvPtr, obj: JObject) {
+    if !obj.is_null() {
+        if let Some(ptr) = jni_slot(env, JNI_SLOT_DELETE_LOCAL_REF) {
+            let del: DeleteLocalRefFn = std::mem::transmute(ptr);
+            del(env, obj);
+        }
+    }
+}
+
+unsafe fn make_jstring(env: JniEnvPtr, s: &str) -> Option<JString> {
+    let f: NewStringUtfFn = std::mem::transmute(jni_slot(env, JNI_SLOT_NEW_STRING_UTF)?);
+    let cstr = CString::new(s).ok()?;
+    let js = f(env, cstr.as_ptr());
+    if js.is_null() {
+        None
+    } else {
+        Some(js)
     }
 }
 
@@ -109,6 +250,192 @@ unsafe fn copy_to_jbyte_array(env: JniEnvPtr, bytes: &[u8]) -> JByteArray {
     arr
 }
 
+// =============================================================================
+// Live Kotlin/Java PlatformAdapter Callback Bridge (Rust -> JVM/Android)
+// =============================================================================
+
+struct JniAdapterState {
+    vm: JavaVmPtr,
+    global_adapter: JObject,
+    m_invoke: Option<JMethodId>,
+    m_check_consent: Option<JMethodId>,
+    m_request_consent: Option<JMethodId>,
+}
+
+unsafe impl Send for JniAdapterState {}
+unsafe impl Sync for JniAdapterState {}
+
+static JNI_ADAPTERS: OnceCell<Mutex<BTreeMap<u64, Box<JniAdapterState>>>> = OnceCell::new();
+
+fn jni_adapters_map() -> &'static Mutex<BTreeMap<u64, Box<JniAdapterState>>> {
+    JNI_ADAPTERS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+unsafe extern "C" fn jni_cb_invoke_native(
+    user_data: *mut c_void,
+    op_ptr: *const u8,
+    op_len: usize,
+    payload_ptr: *const u8,
+    payload_len: usize,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    if user_data.is_null() || op_ptr.is_null() {
+        return -1;
+    }
+    let st = &*(user_data as *const JniAdapterState);
+    let Some(mid) = st.m_invoke else {
+        return -2;
+    };
+    let Some(env) = attach_env(st.vm) else {
+        return -3;
+    };
+    let op = std::str::from_utf8(std::slice::from_raw_parts(op_ptr, op_len)).unwrap_or("");
+    let payload = if !payload_ptr.is_null() && payload_len > 0 {
+        std::slice::from_raw_parts(payload_ptr, payload_len)
+    } else {
+        &[]
+    };
+    let Some(op_js) = make_jstring(env, op) else {
+        return -4;
+    };
+    let payload_jarr = copy_to_jbyte_array(env, payload);
+    let Some(call_ptr) = jni_slot(env, JNI_SLOT_CALL_OBJECT_METHOD_A) else {
+        delete_local_ref(env, op_js);
+        delete_local_ref(env, payload_jarr);
+        return -5;
+    };
+    let call_obj: CallObjectMethodAFn = std::mem::transmute(call_ptr);
+    let args = [JValue { l: op_js }, JValue { l: payload_jarr }];
+    let res_obj = call_obj(env, st.global_adapter, mid, args.as_ptr());
+    let had_exc = clear_exception_if_any(env);
+    delete_local_ref(env, op_js);
+    delete_local_ref(env, payload_jarr);
+    if had_exc || res_obj.is_null() {
+        return -6;
+    }
+    let bytes = copy_from_jbyte_array(env, res_obj).unwrap_or_default();
+    delete_local_ref(env, res_obj);
+    if !bytes.is_empty() && !out_ptr.is_null() && !out_len.is_null() {
+        let mut boxed = bytes.into_boxed_slice();
+        *out_len = boxed.len();
+        *out_ptr = boxed.as_mut_ptr();
+        std::mem::forget(boxed);
+    }
+    0
+}
+
+unsafe extern "C" fn jni_cb_check_consent(
+    user_data: *mut c_void,
+    cap_ptr: *const u8,
+    cap_len: usize,
+) -> u32 {
+    if user_data.is_null() || cap_ptr.is_null() {
+        return 0;
+    }
+    let st = &*(user_data as *const JniAdapterState);
+    let Some(mid) = st.m_check_consent else {
+        return 0;
+    };
+    let Some(env) = attach_env(st.vm) else {
+        return 0;
+    };
+    let cap = std::str::from_utf8(std::slice::from_raw_parts(cap_ptr, cap_len)).unwrap_or("");
+    let Some(cap_js) = make_jstring(env, cap) else {
+        return 0;
+    };
+    let Some(call_ptr) = jni_slot(env, JNI_SLOT_CALL_INT_METHOD_A) else {
+        delete_local_ref(env, cap_js);
+        return 0;
+    };
+    let call_int: CallIntMethodAFn = std::mem::transmute(call_ptr);
+    let args = [JValue { l: cap_js }];
+    let rc = call_int(env, st.global_adapter, mid, args.as_ptr());
+    let had_exc = clear_exception_if_any(env);
+    delete_local_ref(env, cap_js);
+    if had_exc || rc < 0 {
+        0
+    } else {
+        rc as u32
+    }
+}
+
+unsafe extern "C" fn jni_cb_request_consent(
+    user_data: *mut c_void,
+    cap_ptr: *const u8,
+    cap_len: usize,
+    reason_ptr: *const u8,
+    reason_len: usize,
+) -> u32 {
+    if user_data.is_null() || cap_ptr.is_null() {
+        return 0;
+    }
+    let st = &*(user_data as *const JniAdapterState);
+    let Some(mid) = st.m_request_consent else {
+        return 0;
+    };
+    let Some(env) = attach_env(st.vm) else {
+        return 0;
+    };
+    let cap = std::str::from_utf8(std::slice::from_raw_parts(cap_ptr, cap_len)).unwrap_or("");
+    let reason = if !reason_ptr.is_null() && reason_len > 0 {
+        std::str::from_utf8(std::slice::from_raw_parts(reason_ptr, reason_len)).unwrap_or("")
+    } else {
+        ""
+    };
+    let Some(cap_js) = make_jstring(env, cap) else {
+        return 0;
+    };
+    let Some(reason_js) = make_jstring(env, reason) else {
+        delete_local_ref(env, cap_js);
+        return 0;
+    };
+    let Some(call_ptr) = jni_slot(env, JNI_SLOT_CALL_INT_METHOD_A) else {
+        delete_local_ref(env, cap_js);
+        delete_local_ref(env, reason_js);
+        return 0;
+    };
+    let call_int: CallIntMethodAFn = std::mem::transmute(call_ptr);
+    let args = [JValue { l: cap_js }, JValue { l: reason_js }];
+    let rc = call_int(env, st.global_adapter, mid, args.as_ptr());
+    let had_exc = clear_exception_if_any(env);
+    delete_local_ref(env, cap_js);
+    delete_local_ref(env, reason_js);
+    if had_exc || rc < 0 {
+        0
+    } else {
+        rc as u32
+    }
+}
+
+unsafe extern "C" fn jni_cb_free_result(_user_data: *mut c_void, ptr: *mut u8, len: usize) {
+    if !ptr.is_null() && len > 0 {
+        let slice = std::ptr::slice_from_raw_parts_mut(ptr, len);
+        let _ = Box::from_raw(slice);
+    }
+}
+
+unsafe fn lookup_optional_method(
+    env: JniEnvPtr,
+    clazz: JClass,
+    name: &str,
+    sig: &str,
+) -> Option<JMethodId> {
+    let get_mid: GetMethodIdFn = std::mem::transmute(jni_slot(env, JNI_SLOT_GET_METHOD_ID)?);
+    let c_name = CString::new(name).ok()?;
+    let c_sig = CString::new(sig).ok()?;
+    let mid = get_mid(env, clazz, c_name.as_ptr(), c_sig.as_ptr());
+    if clear_exception_if_any(env) || mid.is_null() {
+        None
+    } else {
+        Some(mid)
+    }
+}
+
+// =============================================================================
+// Exported Standard JNI Symbols (`io.aerea.nexus.host.NexusNativeAbi`)
+// =============================================================================
+
 /// `io.aerea.nexus.host.NexusNativeAbi.hostAbiVersion() -> Int`
 #[no_mangle]
 pub unsafe extern "system" fn Java_io_aerea_nexus_host_NexusNativeAbi_hostAbiVersion(
@@ -129,6 +456,94 @@ pub unsafe extern "system" fn Java_io_aerea_nexus_host_NexusNativeAbi_hostInit(
         return -(HostAbiStatus::InvalidPayload as JLong);
     };
     nexus_host_init(cfg_bytes.as_ptr(), cfg_bytes.len())
+}
+
+/// Register a live Kotlin/Java platform adapter object with Rust's `HardwareRegistry`.
+/// Expected methods on `adapterObj`:
+/// - `nativeInvoke(String op, byte[] payload) -> byte[]`
+/// - `checkOsPermission(String capability) -> int`
+/// - `requestOsPermission(String capability, String rationale) -> int`
+///
+/// `io.aerea.nexus.host.NexusNativeAbi.hostRegisterAdapter(handle: Long, adapterObj: Any) -> Int`
+#[no_mangle]
+pub unsafe extern "system" fn Java_io_aerea_nexus_host_NexusNativeAbi_hostRegisterAdapter(
+    env: JniEnvPtr,
+    _class: JClass,
+    handle: JLong,
+    adapter_obj: JObject,
+) -> JInt {
+    if handle <= 0 || adapter_obj.is_null() {
+        return HostAbiStatus::InvalidHandle as JInt;
+    }
+    let Some(get_vm_ptr) = jni_slot(env, JNI_SLOT_GET_JAVA_VM) else {
+        return HostAbiStatus::InternalError as JInt;
+    };
+    let get_vm: GetJavaVmFn = std::mem::transmute(get_vm_ptr);
+    let mut vm: JavaVmPtr = std::ptr::null_mut();
+    if get_vm(env, &mut vm) != JNI_OK || vm.is_null() {
+        return HostAbiStatus::InternalError as JInt;
+    }
+
+    let Some(new_gref_ptr) = jni_slot(env, JNI_SLOT_NEW_GLOBAL_REF) else {
+        return HostAbiStatus::InternalError as JInt;
+    };
+    let new_gref: NewGlobalRefFn = std::mem::transmute(new_gref_ptr);
+    let global_adapter = new_gref(env, adapter_obj);
+    if global_adapter.is_null() {
+        return HostAbiStatus::InternalError as JInt;
+    }
+
+    let Some(get_cls_ptr) = jni_slot(env, JNI_SLOT_GET_OBJECT_CLASS) else {
+        return HostAbiStatus::InternalError as JInt;
+    };
+    let get_cls: GetObjectClassFn = std::mem::transmute(get_cls_ptr);
+    let clazz = get_cls(env, adapter_obj);
+    let m_invoke = lookup_optional_method(env, clazz, "nativeInvoke", "(Ljava/lang/String;[B)[B");
+    let m_check = lookup_optional_method(env, clazz, "checkOsPermission", "(Ljava/lang/String;)I");
+    let m_req = lookup_optional_method(
+        env,
+        clazz,
+        "requestOsPermission",
+        "(Ljava/lang/String;Ljava/lang/String;)I",
+    );
+    delete_local_ref(env, clazz);
+
+    let mut boxed = Box::new(JniAdapterState {
+        vm,
+        global_adapter,
+        m_invoke,
+        m_check_consent: m_check,
+        m_request_consent: m_req,
+    });
+    let user_data_ptr = (&mut *boxed as *mut JniAdapterState) as *mut c_void;
+
+    let adapter_name = b"android-jni-host";
+    let vtable = NexusPlatformAdapterVTable {
+        abi_version: NEXUS_HOST_ABI_VERSION,
+        target_platform: 3, // TargetPlatform::Android
+        adapter_name_ptr: adapter_name.as_ptr(),
+        adapter_name_len: adapter_name.len(),
+        user_data: user_data_ptr,
+        invoke_native: Some(jni_cb_invoke_native),
+        check_consent: Some(jni_cb_check_consent),
+        request_consent: Some(jni_cb_request_consent),
+        free_result: Some(jni_cb_free_result),
+    };
+    let rc = nexus_host_register_adapter(handle as u64, vtable);
+    if rc == HostAbiStatus::Ok as i32 {
+        if let Ok(mut map) = jni_adapters_map().lock() {
+            if let Some(old) = map.insert(handle as u64, boxed) {
+                if let Some(del_ptr) = jni_slot(env, JNI_SLOT_DELETE_GLOBAL_REF) {
+                    let del: DeleteGlobalRefFn = std::mem::transmute(del_ptr);
+                    del(env, old.global_adapter);
+                }
+            }
+        }
+    } else if let Some(del_ptr) = jni_slot(env, JNI_SLOT_DELETE_GLOBAL_REF) {
+        let del: DeleteGlobalRefFn = std::mem::transmute(del_ptr);
+        del(env, boxed.global_adapter);
+    }
+    rc
 }
 
 /// `io.aerea.nexus.host.NexusNativeAbi.hostNotifyLifecycle(handle: Long, state: Int) -> Int`
@@ -209,12 +624,21 @@ pub unsafe extern "system" fn Java_io_aerea_nexus_host_NexusNativeAbi_hostDispat
 /// `io.aerea.nexus.host.NexusNativeAbi.hostShutdown(handle: Long) -> Int`
 #[no_mangle]
 pub unsafe extern "system" fn Java_io_aerea_nexus_host_NexusNativeAbi_hostShutdown(
-    _env: JniEnvPtr,
+    env: JniEnvPtr,
     _class: JClass,
     handle: JLong,
 ) -> JInt {
     if handle <= 0 {
         return HostAbiStatus::InvalidHandle as JInt;
     }
-    nexus_host_shutdown(handle as u64)
+    let rc = nexus_host_shutdown(handle as u64);
+    if let Ok(mut map) = jni_adapters_map().lock() {
+        if let Some(old) = map.remove(&(handle as u64)) {
+            if let Some(del_ptr) = jni_slot(env, JNI_SLOT_DELETE_GLOBAL_REF) {
+                let del: DeleteGlobalRefFn = std::mem::transmute(del_ptr);
+                del(env, old.global_adapter);
+            }
+        }
+    }
+    rc
 }

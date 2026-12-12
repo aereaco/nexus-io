@@ -196,6 +196,10 @@ pub struct StreamDescriptor {
     pub label: String,
     pub capacity: usize,
     pub transport: TransportMode,
+    /// OS shared-memory object name (`"/nxshm_..."` on Unix, `"Local\\nxshm_..."` on Windows)
+    /// when `transport == TransportMode::SharedMemory`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shm_name: Option<String>,
 }
 
 /// RAII-style lease referencing an active buffer region.
@@ -617,10 +621,27 @@ impl ArenaRegion {
     }
 }
 
+enum RingBacking {
+    Heap(Box<[std::cell::UnsafeCell<u8>]>),
+    OsShared(OsSharedMemoryMapping),
+}
+
+impl RingBacking {
+    #[inline]
+    fn as_mut_ptr(&self) -> *mut u8 {
+        match self {
+            Self::Heap(slice) => slice.as_ptr() as *mut u8,
+            Self::OsShared(mapping) => mapping.ptr,
+        }
+    }
+}
+
 /// Lock-free Single-Producer Single-Consumer (SPSC) byte ring buffer with:
+/// - Genuine OS kernel shared-memory backing (`TransportMode::SharedMemory`) OR heap (`PortableCopy`)
 /// - Runtime-enforced single-producer / single-consumer exclusivity (`producer_active`, `consumer_active`)
 /// - Linearized revocation gate (`LifecycleGate`) preventing post-revocation cursor publication
 /// - Explicit `Ordering::Acquire` / `Ordering::Release` cursor synchronization
+/// - Contiguous wrap-around slice copies + zero-allocation `write_framed_atomic` / `read_framed_bytes`
 /// - Power-of-two capacity for fast bitmask indexing (`cursor & mask`).
 pub struct SpscRingBuffer {
     pub descriptor: StreamDescriptor,
@@ -628,7 +649,7 @@ pub struct SpscRingBuffer {
     gate: LifecycleGate,
     producer_active: AtomicBool,
     consumer_active: AtomicBool,
-    storage: Box<[std::cell::UnsafeCell<u8>]>,
+    storage: RingBacking,
     write_pos: AtomicU64,
     read_pos: AtomicU64,
 }
@@ -683,22 +704,69 @@ impl SpscRingBuffer {
             return Err(ArenaError::InvalidCapacity);
         }
         let cap = descriptor.capacity.next_power_of_two();
-        let mut storage = Vec::with_capacity(cap);
-        for _ in 0..cap {
-            storage.push(std::cell::UnsafeCell::new(0u8));
-        }
         let mut desc = descriptor;
         desc.capacity = cap;
+        let storage = match desc.transport {
+            TransportMode::PortableCopy => {
+                let mut vec = Vec::with_capacity(cap);
+                for _ in 0..cap {
+                    vec.push(std::cell::UnsafeCell::new(0u8));
+                }
+                desc.shm_name = None;
+                RingBacking::Heap(vec.into_boxed_slice())
+            }
+            TransportMode::SharedMemory => {
+                let tag = format!(
+                    "ring_{}_{}_{}",
+                    std::process::id(),
+                    desc.handle.id,
+                    uuid::Uuid::new_v4().simple()
+                );
+                let mapping = OsSharedMemoryMapping::create(&tag, cap)?;
+                desc.shm_name = Some(mapping.name().to_string());
+                RingBacking::OsShared(mapping)
+            }
+        };
         Ok(Self {
             descriptor: desc,
             mask: cap - 1,
             gate: LifecycleGate::new(),
             producer_active: AtomicBool::new(false),
             consumer_active: AtomicBool::new(false),
-            storage: storage.into_boxed_slice(),
+            storage,
             write_pos: AtomicU64::new(0),
             read_pos: AtomicU64::new(0),
         })
+    }
+
+    #[inline]
+    unsafe fn write_at_cursor(&self, cursor: usize, src: &[u8]) {
+        if src.is_empty() {
+            return;
+        }
+        let base = self.storage.as_mut_ptr();
+        let cap = self.capacity();
+        let start = cursor & self.mask;
+        let first = src.len().min(cap - start);
+        std::ptr::copy_nonoverlapping(src.as_ptr(), base.add(start), first);
+        if first < src.len() {
+            std::ptr::copy_nonoverlapping(src.as_ptr().add(first), base, src.len() - first);
+        }
+    }
+
+    #[inline]
+    unsafe fn read_at_cursor(&self, cursor: usize, dst: &mut [u8]) {
+        if dst.is_empty() {
+            return;
+        }
+        let base = self.storage.as_mut_ptr() as *const u8;
+        let cap = self.capacity();
+        let start = cursor & self.mask;
+        let first = dst.len().min(cap - start);
+        std::ptr::copy_nonoverlapping(base.add(start), dst.as_mut_ptr(), first);
+        if first < dst.len() {
+            std::ptr::copy_nonoverlapping(base, dst.as_mut_ptr().add(first), dst.len() - first);
+        }
     }
 
     #[inline]
@@ -736,7 +804,7 @@ impl SpscRingBuffer {
     }
 
     /// Producer write: acquires both the linearized `LifecycleGate` and the exclusive `producer_active`
-    /// guard, writes up to `src.len()` bytes, and publishes `write_pos` (`Release`) before releasing the gate.
+    /// guard, writes up to `src.len()` bytes via contiguous wrap-around copy, and publishes `write_pos` (`Release`).
     pub fn write(&self, src: &[u8]) -> Result<usize, ArenaError> {
         let _op_guard = self.gate.try_enter()?;
         let _side_guard = SideGuard::try_acquire(&self.producer_active)?;
@@ -749,15 +817,39 @@ impl SpscRingBuffer {
         if n == 0 {
             return Ok(0);
         }
-        for (i, &byte) in src[..n].iter().enumerate() {
-            let idx = ((w as usize).wrapping_add(i)) & self.mask;
-            // SAFETY: Enforced by `SideGuard` (sole producer) and `[w, r + cap)` bounds.
-            unsafe {
-                *self.storage[idx].get() = byte;
-            }
+        // SAFETY: Enforced by `SideGuard` (sole producer) and `[w, r + cap)` bounds.
+        unsafe {
+            self.write_at_cursor(w as usize, &src[..n]);
         }
         self.write_pos.store(w.wrapping_add(n as u64), Ordering::Release);
         Ok(n)
+    }
+
+    /// Zero-allocation atomic framed write: writes `[len: u32 LE][frame]` directly into the ring
+    /// in one cursor publication without allocating any intermediate `Vec`.
+    /// Returns `Err(ArenaError::BufferFull)` if the entire frame does not fit.
+    pub fn write_framed_atomic(&self, frame: &[u8]) -> Result<usize, ArenaError> {
+        let _op_guard = self.gate.try_enter()?;
+        let _side_guard = SideGuard::try_acquire(&self.producer_active)?;
+
+        let total = 4usize
+            .checked_add(frame.len())
+            .ok_or(ArenaError::OutOfBounds)?;
+        let w = self.write_pos.load(Ordering::Relaxed);
+        let r = self.read_pos.load(Ordering::Acquire);
+        let free = (self.capacity() as u64).saturating_sub(w.saturating_sub(r)) as usize;
+        if total > free {
+            return Err(ArenaError::BufferFull);
+        }
+        let len_hdr = (frame.len() as u32).to_le_bytes();
+        // SAFETY: Enforced by `SideGuard` (sole producer) and `total <= free`.
+        unsafe {
+            self.write_at_cursor(w as usize, &len_hdr);
+            self.write_at_cursor((w as usize).wrapping_add(4), frame);
+        }
+        self.write_pos
+            .store(w.wrapping_add(total as u64), Ordering::Release);
+        Ok(total)
     }
 
     /// Consumer read: acquires both the linearized `LifecycleGate` and the exclusive `consumer_active`
@@ -773,15 +865,44 @@ impl SpscRingBuffer {
         if n == 0 {
             return Ok(0);
         }
-        for (i, out) in dst[..n].iter_mut().enumerate() {
-            let idx = ((r as usize).wrapping_add(i)) & self.mask;
-            // SAFETY: Enforced by `SideGuard` (sole consumer) and `[r, w)` bounds.
-            unsafe {
-                *out = *self.storage[idx].get();
-            }
+        // SAFETY: Enforced by `SideGuard` (sole consumer) and `[r, w)` bounds.
+        unsafe {
+            self.read_at_cursor(r as usize, &mut dst[..n]);
         }
         self.read_pos.store(r.wrapping_add(n as u64), Ordering::Release);
         Ok(n)
+    }
+
+    /// Atomic framed consumer read: reads one complete `[len: u32 LE][frame]` written by
+    /// `write_framed_atomic` directly into a single `bytes::Bytes` buffer (no duplicate queue!).
+    pub fn read_framed_bytes(&self) -> Result<Option<bytes::Bytes>, ArenaError> {
+        let _op_guard = self.gate.try_enter()?;
+        let _side_guard = SideGuard::try_acquire(&self.consumer_active)?;
+
+        let r = self.read_pos.load(Ordering::Relaxed);
+        let w = self.write_pos.load(Ordering::Acquire);
+        let avail = w.saturating_sub(r) as usize;
+        if avail < 4 {
+            return Ok(None);
+        }
+        let mut len_hdr = [0u8; 4];
+        unsafe {
+            self.read_at_cursor(r as usize, &mut len_hdr);
+        }
+        let frame_len = u32::from_le_bytes(len_hdr) as usize;
+        let total = 4usize
+            .checked_add(frame_len)
+            .ok_or(ArenaError::OutOfBounds)?;
+        if avail < total {
+            return Ok(None);
+        }
+        let mut buf = bytes::BytesMut::zeroed(frame_len);
+        unsafe {
+            self.read_at_cursor((r as usize).wrapping_add(4), &mut buf);
+        }
+        self.read_pos
+            .store(r.wrapping_add(total as u64), Ordering::Release);
+        Ok(Some(buf.freeze()))
     }
 }
 
@@ -919,7 +1040,7 @@ impl NexusSharedArena {
     }
 
     /// Allocate a lock-free `SpscRingBuffer` owned by `owner_id`.
-    /// Rejects `TransportMode::SharedMemory` explicitly until genuine imported shared-memory mapping is implemented.
+    /// Supports both `TransportMode::SharedMemory` (OS kernel shared memory) and `PortableCopy`.
     pub fn alloc_ring(
         &self,
         owner_id: impl Into<String>,
@@ -927,9 +1048,6 @@ impl NexusSharedArena {
         capacity: usize,
         transport: TransportMode,
     ) -> Result<StreamDescriptor, ArenaError> {
-        if transport == TransportMode::SharedMemory {
-            return Err(ArenaError::UnsupportedTransport);
-        }
         let id = self.alloc_slot_id()?;
         let generation = 1u32;
         let handle = RingBufferHandle { id, generation };
@@ -939,6 +1057,7 @@ impl NexusSharedArena {
             label: label.into(),
             capacity,
             transport,
+            shm_name: None,
         };
         let ring = Arc::new(SpscRingBuffer::new(desc)?);
         let actual_desc = ring.descriptor.clone();
@@ -1117,13 +1236,25 @@ mod tests {
         let owner_b = arena.mint_owner_id("erp", "sensor").as_canonical();
         assert_ne!(owner_a, owner_b);
 
-        // SharedMemory MUST fail explicitly as UnsupportedTransport until real shared mapping is wired
-        // Ring SharedMemory remains explicitly gated as UnsupportedTransport until atomic IPC ring
-        // headers are implemented; flat buffer SharedMemory now uses real OS kernel shared memory!
+        // Genuine OS kernel SharedMemory works for BOTH SpscRingBuffer and flat ArenaRegion!
+        let shm_ring_desc = arena
+            .alloc_ring(&owner_a, "ipc.ring", 4096, TransportMode::SharedMemory)
+            .expect("OS shared memory SPSC ring allocation must succeed");
+        let shm_ring_name = shm_ring_desc
+            .shm_name
+            .clone()
+            .expect("SharedMemory ring must expose OS shm_name");
+        let shm_ring = arena.get_ring(shm_ring_desc.handle, Some(&owner_a)).unwrap();
+        shm_ring.write_framed_atomic(b"RING-SHM-ZCZS").unwrap();
+        let attached_ring = OsSharedMemoryMapping::attach(&shm_ring_name, 4096).unwrap();
+        assert_eq!(&attached_ring.as_slice()[4..17], b"RING-SHM-ZCZS");
+        drop(attached_ring);
         assert_eq!(
-            arena.alloc_ring(&owner_a, "nope", 16, TransportMode::SharedMemory).err(),
-            Some(ArenaError::UnsupportedTransport)
+            shm_ring.read_framed_bytes().unwrap().as_deref(),
+            Some(&b"RING-SHM-ZCZS"[..])
         );
+        assert_eq!(arena.revoke_owner(&owner_a), 1);
+
         let shm_lease = arena
             .alloc_buffer(&owner_a, "ipc.shared", 4096, TransportMode::SharedMemory)
             .expect("OS shared memory buffer allocation must succeed");

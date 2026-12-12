@@ -17,6 +17,7 @@
 //! 4. **Zero-Copy Data Plane:** Streaming hardware and UI batches flow through
 //!    `crate::arena::NexusSharedArena` (`SharedBufferHandle`, `RingBufferHandle`, `SpscRingBuffer`).
 
+pub mod drivers;
 pub mod fabric;
 pub mod os_native;
 pub mod platform;
