@@ -1,0 +1,4 @@
+module CNexusHostABI {
+    header "nexus_host_abi.h"
+    export *
+}

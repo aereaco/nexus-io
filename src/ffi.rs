@@ -18,6 +18,7 @@
 //!   [20..24] flags (u32 LE: bit 0 = raw binary, bit 1 = UTF-8 JSON)
 //!   [24..]   payload bytes (`payload_len` bytes)
 
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use once_cell::sync::OnceCell;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -28,7 +29,11 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use crate::arena::NexusSharedArena;
+use crate::daemon::client::{
+    daemon_api_bytes_signed_tls, daemon_api_json_signed_tls, DaemonTlsClientConfig,
+};
 use crate::db::Database;
+use crate::hardware::fabric::decode_device_frame_borrowed;
 use crate::hardware::os_native::UiEvent;
 use crate::hardware::platform::{
     AppLifecycleState, NativeUiCapability, NativeUiCapabilityDescriptor,
@@ -40,6 +45,13 @@ use crate::hardware::{
     HardwareStatus, OsShellProvider,
 };
 use crate::iam::capabilities::{Capability, CapabilitySet};
+use crate::security::crypto::{AeadAlgorithm, KemAlgorithm};
+use crate::security::e2ee::{
+    create_vault_envelope, decrypt_object_chunked, decrypt_vault_metadata, encrypt_object_chunked,
+    generate_client_key_bundle, unlock_key_bundle_with_password, unwrap_vault_dek,
+    ClientKemSecretKey, EncryptedKeyBundle, VaultEnvelopeHeader, VaultKdfParams,
+    DEFAULT_E2EE_CHUNK_SIZE,
+};
 use crate::ux::native_gui::NativeWebViewEngine;
 
 // =============================================================================
@@ -64,6 +76,14 @@ pub enum HostOpCode {
     AuthorizedDbQuery = 8,
     NotifyLifecycle = 9,
     PollEvents = 10,
+    VaultGenerateKeys = 11,
+    VaultSeal = 12,
+    VaultOpen = 13,
+    MeshListDevices = 14,
+    MeshAcquirePeripheralLease = 15,
+    MeshReleasePeripheralLease = 16,
+    MeshSendDeviceFrame = 17,
+    MeshRecvDeviceFrame = 18,
 }
 
 impl HostOpCode {
@@ -79,6 +99,14 @@ impl HostOpCode {
             8 => Some(Self::AuthorizedDbQuery),
             9 => Some(Self::NotifyLifecycle),
             10 => Some(Self::PollEvents),
+            11 => Some(Self::VaultGenerateKeys),
+            12 => Some(Self::VaultSeal),
+            13 => Some(Self::VaultOpen),
+            14 => Some(Self::MeshListDevices),
+            15 => Some(Self::MeshAcquirePeripheralLease),
+            16 => Some(Self::MeshReleasePeripheralLease),
+            17 => Some(Self::MeshSendDeviceFrame),
+            18 => Some(Self::MeshRecvDeviceFrame),
             _ => None,
         }
     }
@@ -203,6 +231,18 @@ pub struct HostInitConfig {
     /// Explicit capabilities granted to this host session (default-deny: empty = zero capabilities!).
     #[serde(default)]
     pub granted_capabilities: Vec<String>,
+    /// Optional remote Nexus-IO mesh daemon API URL (e.g. `https://127.0.0.1:8443`).
+    #[serde(default)]
+    pub mesh_api_url: Option<String>,
+    /// Optional PEM-encoded CA certificate for TLS 1.3 verification of `mesh_api_url`.
+    #[serde(default)]
+    pub mesh_tls_ca_pem: Option<String>,
+    /// Optional operator key ID for signed `/api/v1/*` mesh requests.
+    #[serde(default)]
+    pub mesh_key_id: Option<String>,
+    /// Optional operator Ed25519 private key (base64) for signed `/api/v1/*` mesh requests.
+    #[serde(default)]
+    pub mesh_privkey_b64: Option<String>,
 }
 
 fn parse_capability_name(raw: &str) -> Option<Capability> {
@@ -521,6 +561,114 @@ struct HostSession {
     hardware: Arc<HardwareRegistry>,
     events: RwLock<VecDeque<UiEvent>>,
     next_event_seq: AtomicU64,
+    /// Unlocked client-side PQ KEM secret keys pinned strictly inside Rust memory (never sent across FFI).
+    vault_keys: RwLock<BTreeMap<String, ClientKemSecretKey>>,
+    /// Dedicated lazily-created Tokio runtime for synchronous C-ABI / JNI / Swift mesh client calls.
+    mesh_rt: std::sync::Mutex<Option<tokio::runtime::Runtime>>,
+}
+
+impl Drop for HostSession {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.mesh_rt.lock() {
+            if let Some(rt) = guard.take() {
+                // Safe even if `nexus_host_shutdown` is invoked from inside another Tokio runtime!
+                rt.shutdown_background();
+            }
+        }
+    }
+}
+
+impl HostSession {
+    fn mesh_client_params(&self) -> Result<(&str, &str, &str, Option<DaemonTlsClientConfig>), &'static str> {
+        let url = self
+            .config
+            .mesh_api_url
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .ok_or("mesh_api_url not configured in HostInitConfig")?;
+        let key_id = self
+            .config
+            .mesh_key_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .ok_or("mesh_key_id not configured in HostInitConfig")?;
+        let privkey = self
+            .config
+            .mesh_privkey_b64
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .ok_or("mesh_privkey_b64 not configured in HostInitConfig")?;
+        let tls = self
+            .config
+            .mesh_tls_ca_pem
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|pem| DaemonTlsClientConfig {
+                ca_cert_pem: pem.as_bytes().to_vec(),
+                server_name: None,
+            });
+        Ok((url, key_id, privkey, tls))
+    }
+
+    /// Execute an async mesh client call safely from ANY thread (Android JNI, iOS GCD, C, or Tokio).
+    fn run_mesh_future<F, T>(&self, fut: F) -> Result<T, String>
+    where
+        F: std::future::Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let handle = {
+            let mut guard = self
+                .mesh_rt
+                .lock()
+                .map_err(|_| "Host mesh runtime lock poisoned".to_string())?;
+            if guard.is_none() {
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .thread_name("nexus-host-mesh")
+                    .enable_all()
+                    .build()
+                    .map_err(|e| format!("Failed to create host mesh runtime: {}", e))?;
+                *guard = Some(rt);
+            }
+            guard.as_ref().unwrap().handle().clone()
+        };
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        handle.spawn(async move {
+            let out = fut.await;
+            let _ = tx.send(out);
+        });
+        rx.recv()
+            .map_err(|_| "Host mesh async task cancelled".to_string())
+    }
+}
+
+fn parse_kem_alg(raw: Option<&str>) -> KemAlgorithm {
+    match raw.unwrap_or("x-wing-768").trim().to_ascii_lowercase().as_str() {
+        "ml-kem-768" | "ml_kem_768" | "mlkem768" => KemAlgorithm::MlKem768,
+        "ml-kem-1024" | "ml_kem_1024" | "mlkem1024" => KemAlgorithm::MlKem1024,
+        _ => KemAlgorithm::XWing768,
+    }
+}
+
+fn parse_aead_alg(raw: Option<&str>) -> AeadAlgorithm {
+    match raw
+        .unwrap_or("xchacha20-poly1305")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "aes-256-gcm" | "aes_256_gcm" | "aes256gcm" => AeadAlgorithm::Aes256Gcm,
+        _ => AeadAlgorithm::XChaCha20Poly1305,
+    }
+}
+
+fn http_status_to_abi(code: u16) -> HostAbiStatus {
+    match code {
+        200..=299 => HostAbiStatus::Ok,
+        401 | 403 => HostAbiStatus::PermissionDenied,
+        400 | 404 | 409 | 410 => HostAbiStatus::InvalidPayload,
+        _ => HostAbiStatus::InternalError,
+    }
 }
 
 static NEXT_HOST_HANDLE: AtomicU64 = AtomicU64::new(1);
@@ -844,6 +992,616 @@ pub fn dispatch_host_binary_frame(handle_id: u64, req_frame: &[u8]) -> Vec<u8> {
             let body = serde_json::to_vec(&json!({ "events": drained })).unwrap_or_default();
             encode_host_frame(opcode, HostAbiStatus::Ok, hdr.req_id, HOST_FLAG_JSON, &body)
         }
+        HostOpCode::VaultGenerateKeys => {
+            let req_val: Value = match serde_json::from_slice(payload) {
+                Ok(v) => v,
+                Err(_) => {
+                    return encode_host_frame(
+                        opcode,
+                        HostAbiStatus::InvalidPayload,
+                        hdr.req_id,
+                        HOST_FLAG_JSON,
+                        br#"{"error":"invalid JSON payload for VaultGenerateKeys"}"#,
+                    );
+                }
+            };
+            let user_id = req_val.get("user_id").and_then(|v| v.as_str()).unwrap_or("");
+            let password = req_val.get("password").and_then(|v| v.as_str()).unwrap_or("");
+            if user_id.is_empty() || password.is_empty() {
+                return encode_host_frame(
+                    opcode,
+                    HostAbiStatus::InvalidPayload,
+                    hdr.req_id,
+                    HOST_FLAG_JSON,
+                    br#"{"error":"user_id and password are required"}"#,
+                );
+            }
+            let kem_alg = parse_kem_alg(req_val.get("kem_alg").and_then(|v| v.as_str()));
+            let aead_alg = parse_aead_alg(req_val.get("aead_alg").and_then(|v| v.as_str()));
+            let include_recovery = req_val
+                .get("include_recovery_key")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let fast_kdf = req_val
+                .get("fast_kdf")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let kdf = if fast_kdf {
+                VaultKdfParams::with_costs(1024, 1, 1)
+            } else {
+                VaultKdfParams::production_default()
+            };
+            let kdf = match kdf {
+                Ok(k) => k,
+                Err(e) => {
+                    let body = serde_json::to_vec(&json!({ "error": e.to_string() })).unwrap_or_default();
+                    return encode_host_frame(opcode, HostAbiStatus::InternalError, hdr.req_id, HOST_FLAG_JSON, &body);
+                }
+            };
+            match generate_client_key_bundle(user_id, password, kdf, kem_alg, aead_alg, include_recovery) {
+                Ok((bundle, unlocked_sk, rec_key)) => {
+                    let pub_b64 = bundle.public_key_b64.clone();
+                    if let Ok(mut keys) = session.vault_keys.write() {
+                        keys.insert(user_id.to_string(), unlocked_sk);
+                    }
+                    let body = serde_json::to_vec(&json!({
+                        "ok": true,
+                        "user_id": user_id,
+                        "kem_alg": kem_alg,
+                        "aead_alg": aead_alg,
+                        "public_key_b64": pub_b64,
+                        "bundle": bundle,
+                        "recovery_key_b64": rec_key.map(|k| B64.encode(k)),
+                    }))
+                    .unwrap_or_default();
+                    encode_host_frame(opcode, HostAbiStatus::Ok, hdr.req_id, HOST_FLAG_JSON, &body)
+                }
+                Err(e) => {
+                    let body = serde_json::to_vec(&json!({ "error": e.to_string() })).unwrap_or_default();
+                    encode_host_frame(opcode, HostAbiStatus::InternalError, hdr.req_id, HOST_FLAG_JSON, &body)
+                }
+            }
+        }
+        HostOpCode::VaultSeal => {
+            let req_val: Value = match serde_json::from_slice(payload) {
+                Ok(v) => v,
+                Err(_) => {
+                    return encode_host_frame(
+                        opcode,
+                        HostAbiStatus::InvalidPayload,
+                        hdr.req_id,
+                        HOST_FLAG_JSON,
+                        br#"{"error":"invalid JSON payload for VaultSeal"}"#,
+                    );
+                }
+            };
+            let vault_id = req_val.get("vault_id").and_then(|v| v.as_str()).unwrap_or("");
+            let object_id = req_val.get("object_id").and_then(|v| v.as_str()).unwrap_or("");
+            let owner_id = req_val.get("owner_id").and_then(|v| v.as_str()).unwrap_or("");
+            if vault_id.is_empty() || object_id.is_empty() || owner_id.is_empty() {
+                return encode_host_frame(
+                    opcode,
+                    HostAbiStatus::InvalidPayload,
+                    hdr.req_id,
+                    HOST_FLAG_JSON,
+                    br#"{"error":"vault_id, object_id, and owner_id are required"}"#,
+                );
+            }
+            let aead_alg = parse_aead_alg(req_val.get("aead_alg").and_then(|v| v.as_str()));
+            let chunk_size = req_val
+                .get("chunk_size_bytes")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32)
+                .unwrap_or(DEFAULT_E2EE_CHUNK_SIZE);
+            let metadata_bytes = req_val
+                .get("metadata_utf8")
+                .and_then(|v| v.as_str())
+                .unwrap_or("{}")
+                .as_bytes()
+                .to_vec();
+            let plaintext: Vec<u8> = if let Some(b64) = req_val.get("plaintext_b64").and_then(|v| v.as_str()) {
+                match B64.decode(b64) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        let body = serde_json::to_vec(&json!({ "error": format!("invalid plaintext_b64: {}", e) })).unwrap_or_default();
+                        return encode_host_frame(opcode, HostAbiStatus::InvalidPayload, hdr.req_id, HOST_FLAG_JSON, &body);
+                    }
+                }
+            } else if let Some(s) = req_val.get("plaintext_utf8").and_then(|v| v.as_str()) {
+                s.as_bytes().to_vec()
+            } else {
+                return encode_host_frame(
+                    opcode,
+                    HostAbiStatus::InvalidPayload,
+                    hdr.req_id,
+                    HOST_FLAG_JSON,
+                    br#"{"error":"plaintext_utf8 or plaintext_b64 is required"}"#,
+                );
+            };
+
+            let mut owned_recipients: Vec<(String, KemAlgorithm, Vec<u8>)> = Vec::new();
+            if let Some(arr) = req_val.get("recipients").and_then(|v| v.as_array()) {
+                for r in arr {
+                    let rid = r.get("recipient_id").and_then(|v| v.as_str()).unwrap_or("");
+                    let kalg = parse_kem_alg(r.get("kem_alg").and_then(|v| v.as_str()));
+                    let pk_b64 = r.get("public_key_b64").and_then(|v| v.as_str()).unwrap_or("");
+                    if let Ok(pk) = B64.decode(pk_b64) {
+                        if !rid.is_empty() && !pk.is_empty() {
+                            owned_recipients.push((rid.to_string(), kalg, pk));
+                        }
+                    }
+                }
+            }
+            if owned_recipients.is_empty() {
+                if let Ok(keys) = session.vault_keys.read() {
+                    if let Some(sk) = keys.get(owner_id) {
+                        owned_recipients.push((owner_id.to_string(), sk.kem_alg, sk.public_key.clone()));
+                    }
+                }
+            }
+            if owned_recipients.is_empty() {
+                return encode_host_frame(
+                    opcode,
+                    HostAbiStatus::PermissionDenied,
+                    hdr.req_id,
+                    HOST_FLAG_JSON,
+                    br#"{"error":"No unlocked owner key or explicit recipients provided for VaultSeal"}"#,
+                );
+            }
+            let rec_refs: Vec<(&str, KemAlgorithm, &[u8])> = owned_recipients
+                .iter()
+                .map(|(id, alg, pk)| (id.as_str(), *alg, pk.as_slice()))
+                .collect();
+            match create_vault_envelope(
+                vault_id,
+                owner_id,
+                &metadata_bytes,
+                &rec_refs,
+                aead_alg,
+                chunk_size,
+            ) {
+                Ok((envelope, dek)) => {
+                    match encrypt_object_chunked(
+                        vault_id,
+                        object_id,
+                        envelope.key_epoch,
+                        aead_alg,
+                        &dek,
+                        envelope.chunk_size_bytes,
+                        &plaintext,
+                    ) {
+                        Ok(container) => {
+                            let env_bytes = serde_json::to_vec(&envelope).unwrap_or_default();
+                            // ZCZS binary response: [env_json_len: u32 LE][env_json_utf8][raw NXE2EE01 bytes]
+                            let mut out = Vec::with_capacity(4 + env_bytes.len() + container.len());
+                            out.extend_from_slice(&(env_bytes.len() as u32).to_le_bytes());
+                            out.extend_from_slice(&env_bytes);
+                            out.extend_from_slice(&container);
+                            encode_host_frame(opcode, HostAbiStatus::Ok, hdr.req_id, HOST_FLAG_BINARY, &out)
+                        }
+                        Err(e) => {
+                            let body = serde_json::to_vec(&json!({ "error": e.to_string() })).unwrap_or_default();
+                            encode_host_frame(opcode, HostAbiStatus::InternalError, hdr.req_id, HOST_FLAG_JSON, &body)
+                        }
+                    }
+                }
+                Err(e) => {
+                    let body = serde_json::to_vec(&json!({ "error": e.to_string() })).unwrap_or_default();
+                    encode_host_frame(opcode, HostAbiStatus::InternalError, hdr.req_id, HOST_FLAG_JSON, &body)
+                }
+            }
+        }
+        HostOpCode::VaultOpen => {
+            // ZCZS binary request: [meta_json_len: u32 LE][meta_json_utf8][raw NXE2EE01 container bytes]
+            if payload.len() < 4 {
+                return encode_host_frame(
+                    opcode,
+                    HostAbiStatus::InvalidPayload,
+                    hdr.req_id,
+                    HOST_FLAG_JSON,
+                    br#"{"error":"VaultOpen requires [meta_json_len: u32 LE][meta_json][NXE2EE01 bytes]"}"#,
+                );
+            }
+            let meta_len = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
+            if payload.len() < 4 + meta_len {
+                return encode_host_frame(
+                    opcode,
+                    HostAbiStatus::InvalidPayload,
+                    hdr.req_id,
+                    HOST_FLAG_JSON,
+                    br#"{"error":"VaultOpen truncated metadata header"}"#,
+                );
+            }
+            let meta_slice = &payload[4..4 + meta_len];
+            let container = &payload[4 + meta_len..];
+
+            #[derive(Deserialize)]
+            struct VaultOpenMeta {
+                recipient_id: String,
+                object_id: String,
+                envelope: VaultEnvelopeHeader,
+                #[serde(default)]
+                password: Option<String>,
+                #[serde(default)]
+                bundle: Option<EncryptedKeyBundle>,
+            }
+
+            let meta: VaultOpenMeta = match serde_json::from_slice(meta_slice) {
+                Ok(m) => m,
+                Err(e) => {
+                    let body = serde_json::to_vec(&json!({ "error": format!("invalid VaultOpen metadata: {}", e) })).unwrap_or_default();
+                    return encode_host_frame(opcode, HostAbiStatus::InvalidPayload, hdr.req_id, HOST_FLAG_JSON, &body);
+                }
+            };
+
+            let maybe_sk = session
+                .vault_keys
+                .read()
+                .ok()
+                .and_then(|m| m.get(&meta.recipient_id).cloned());
+            let sk = match maybe_sk {
+                Some(k) => k,
+                None => match (meta.password.as_deref(), meta.bundle.as_ref()) {
+                    (Some(pw), Some(bundle)) => {
+                        match unlock_key_bundle_with_password(&meta.recipient_id, pw, bundle) {
+                            Ok(unlocked) => {
+                                if let Ok(mut keys) = session.vault_keys.write() {
+                                    keys.insert(meta.recipient_id.clone(), unlocked.clone());
+                                }
+                                unlocked
+                            }
+                            Err(e) => {
+                                let body = serde_json::to_vec(&json!({ "error": e.to_string() })).unwrap_or_default();
+                                return encode_host_frame(opcode, HostAbiStatus::PermissionDenied, hdr.req_id, HOST_FLAG_JSON, &body);
+                            }
+                        }
+                    }
+                    _ => {
+                        return encode_host_frame(
+                            opcode,
+                            HostAbiStatus::PermissionDenied,
+                            hdr.req_id,
+                            HOST_FLAG_JSON,
+                            br#"{"error":"Recipient key not unlocked in host session; provide password + bundle"}"#,
+                        );
+                    }
+                },
+            };
+
+            let dek = match unwrap_vault_dek(&meta.envelope, &sk) {
+                Ok(d) => d,
+                Err(e) => {
+                    let body = serde_json::to_vec(&json!({ "error": e.to_string() })).unwrap_or_default();
+                    return encode_host_frame(opcode, HostAbiStatus::PermissionDenied, hdr.req_id, HOST_FLAG_JSON, &body);
+                }
+            };
+            let dec_meta = match decrypt_vault_metadata(&meta.envelope, &dek) {
+                Ok(m) => m,
+                Err(e) => {
+                    let body = serde_json::to_vec(&json!({ "error": e.to_string() })).unwrap_or_default();
+                    return encode_host_frame(opcode, HostAbiStatus::PermissionDenied, hdr.req_id, HOST_FLAG_JSON, &body);
+                }
+            };
+            let dec_pt = match decrypt_object_chunked(
+                &meta.envelope.vault_id,
+                &meta.object_id,
+                meta.envelope.key_epoch,
+                &dek,
+                container,
+            ) {
+                Ok(pt) => pt,
+                Err(e) => {
+                    let body = serde_json::to_vec(&json!({ "error": e.to_string() })).unwrap_or_default();
+                    return encode_host_frame(opcode, HostAbiStatus::PermissionDenied, hdr.req_id, HOST_FLAG_JSON, &body);
+                }
+            };
+            // ZCZS binary response: [dec_meta_len: u32 LE][dec_meta_bytes][dec_plaintext_bytes]
+            let mut out = Vec::with_capacity(4 + dec_meta.len() + dec_pt.len());
+            out.extend_from_slice(&(dec_meta.len() as u32).to_le_bytes());
+            out.extend_from_slice(&dec_meta);
+            out.extend_from_slice(&dec_pt);
+            encode_host_frame(opcode, HostAbiStatus::Ok, hdr.req_id, HOST_FLAG_BINARY, &out)
+        }
+        HostOpCode::MeshListDevices => {
+            if !session.capabilities.has(Capability::HwInfo) {
+                return encode_host_frame(
+                    opcode,
+                    HostAbiStatus::PermissionDenied,
+                    hdr.req_id,
+                    HOST_FLAG_JSON,
+                    br#"{"error":"Missing HwInfo capability for MeshListDevices"}"#,
+                );
+            }
+            let (url, key_id, privkey, tls) = match session.mesh_client_params() {
+                Ok(v) => v,
+                Err(msg) => {
+                    let body = serde_json::to_vec(&json!({ "error": msg })).unwrap_or_default();
+                    return encode_host_frame(opcode, HostAbiStatus::InvalidPayload, hdr.req_id, HOST_FLAG_JSON, &body);
+                }
+            };
+            let mut path = "/api/v1/devices".to_string();
+            if !payload.is_empty() {
+                if let Ok(v) = serde_json::from_slice::<Value>(payload) {
+                    let mut qs = Vec::new();
+                    if let Some(c) = v.get("class").and_then(|x| x.as_str()) {
+                        qs.push(format!("class={}", c));
+                    }
+                    if let Some(n) = v.get("node_id").and_then(|x| x.as_str()) {
+                        qs.push(format!("node_id={}", n));
+                    }
+                    if !qs.is_empty() {
+                        path = format!("{}?{}", path, qs.join("&"));
+                    }
+                }
+            }
+            let url = url.to_string();
+            let key_id = key_id.to_string();
+            let privkey = privkey.to_string();
+            match session.run_mesh_future(async move {
+                daemon_api_json_signed_tls("GET", &url, &path, None, &key_id, &privkey, tls.as_ref()).await
+            }) {
+                Ok(Ok((code, body_val))) => {
+                    let body = serde_json::to_vec(&body_val).unwrap_or_default();
+                    encode_host_frame(opcode, http_status_to_abi(code), hdr.req_id, HOST_FLAG_JSON, &body)
+                }
+                Ok(Err(e)) => {
+                    let body = serde_json::to_vec(&json!({ "error": e.to_string() })).unwrap_or_default();
+                    encode_host_frame(opcode, HostAbiStatus::InternalError, hdr.req_id, HOST_FLAG_JSON, &body)
+                }
+                Err(e) => {
+                    let body = serde_json::to_vec(&json!({ "error": e })).unwrap_or_default();
+                    encode_host_frame(opcode, HostAbiStatus::InternalError, hdr.req_id, HOST_FLAG_JSON, &body)
+                }
+            }
+        }
+        HostOpCode::MeshAcquirePeripheralLease => {
+            let has_hw_cap = session.capabilities.has(Capability::HwBus)
+                || session.capabilities.has(Capability::HwAudio)
+                || session.capabilities.has(Capability::HwCamera)
+                || session.capabilities.has(Capability::HwSensor);
+            if !has_hw_cap {
+                return encode_host_frame(
+                    opcode,
+                    HostAbiStatus::PermissionDenied,
+                    hdr.req_id,
+                    HOST_FLAG_JSON,
+                    br#"{"error":"Missing hardware peripheral capability for MeshAcquirePeripheralLease"}"#,
+                );
+            }
+            let req_val: Value = match serde_json::from_slice(payload) {
+                Ok(v) => v,
+                Err(_) => {
+                    return encode_host_frame(
+                        opcode,
+                        HostAbiStatus::InvalidPayload,
+                        hdr.req_id,
+                        HOST_FLAG_JSON,
+                        br#"{"error":"invalid JSON payload for MeshAcquirePeripheralLease"}"#,
+                    );
+                }
+            };
+            let (url, key_id, privkey, tls) = match session.mesh_client_params() {
+                Ok(v) => v,
+                Err(msg) => {
+                    let body = serde_json::to_vec(&json!({ "error": msg })).unwrap_or_default();
+                    return encode_host_frame(opcode, HostAbiStatus::InvalidPayload, hdr.req_id, HOST_FLAG_JSON, &body);
+                }
+            };
+            let url = url.to_string();
+            let key_id = key_id.to_string();
+            let privkey = privkey.to_string();
+            match session.run_mesh_future(async move {
+                daemon_api_json_signed_tls(
+                    "POST",
+                    &url,
+                    "/api/v1/devices/leases",
+                    Some(&req_val),
+                    &key_id,
+                    &privkey,
+                    tls.as_ref(),
+                )
+                .await
+            }) {
+                Ok(Ok((code, body_val))) => {
+                    let body = serde_json::to_vec(&body_val).unwrap_or_default();
+                    encode_host_frame(opcode, http_status_to_abi(code), hdr.req_id, HOST_FLAG_JSON, &body)
+                }
+                Ok(Err(e)) => {
+                    let body = serde_json::to_vec(&json!({ "error": e.to_string() })).unwrap_or_default();
+                    encode_host_frame(opcode, HostAbiStatus::InternalError, hdr.req_id, HOST_FLAG_JSON, &body)
+                }
+                Err(e) => {
+                    let body = serde_json::to_vec(&json!({ "error": e })).unwrap_or_default();
+                    encode_host_frame(opcode, HostAbiStatus::InternalError, hdr.req_id, HOST_FLAG_JSON, &body)
+                }
+            }
+        }
+        HostOpCode::MeshReleasePeripheralLease => {
+            let req_val: Value = match serde_json::from_slice(payload) {
+                Ok(v) => v,
+                Err(_) => {
+                    return encode_host_frame(
+                        opcode,
+                        HostAbiStatus::InvalidPayload,
+                        hdr.req_id,
+                        HOST_FLAG_JSON,
+                        br#"{"error":"invalid JSON payload for MeshReleasePeripheralLease"}"#,
+                    );
+                }
+            };
+            let lease_id = req_val.get("lease_id").and_then(|v| v.as_str()).unwrap_or("");
+            if lease_id.is_empty() {
+                return encode_host_frame(
+                    opcode,
+                    HostAbiStatus::InvalidPayload,
+                    hdr.req_id,
+                    HOST_FLAG_JSON,
+                    br#"{"error":"lease_id is required"}"#,
+                );
+            }
+            let (url, key_id, privkey, tls) = match session.mesh_client_params() {
+                Ok(v) => v,
+                Err(msg) => {
+                    let body = serde_json::to_vec(&json!({ "error": msg })).unwrap_or_default();
+                    return encode_host_frame(opcode, HostAbiStatus::InvalidPayload, hdr.req_id, HOST_FLAG_JSON, &body);
+                }
+            };
+            let url = url.to_string();
+            let key_id = key_id.to_string();
+            let privkey = privkey.to_string();
+            let path = format!("/api/v1/devices/leases/{}", lease_id);
+            match session.run_mesh_future(async move {
+                daemon_api_json_signed_tls("DELETE", &url, &path, None, &key_id, &privkey, tls.as_ref()).await
+            }) {
+                Ok(Ok((code, body_val))) => {
+                    let body = serde_json::to_vec(&body_val).unwrap_or_default();
+                    encode_host_frame(opcode, http_status_to_abi(code), hdr.req_id, HOST_FLAG_JSON, &body)
+                }
+                Ok(Err(e)) => {
+                    let body = serde_json::to_vec(&json!({ "error": e.to_string() })).unwrap_or_default();
+                    encode_host_frame(opcode, HostAbiStatus::InternalError, hdr.req_id, HOST_FLAG_JSON, &body)
+                }
+                Err(e) => {
+                    let body = serde_json::to_vec(&json!({ "error": e })).unwrap_or_default();
+                    encode_host_frame(opcode, HostAbiStatus::InternalError, hdr.req_id, HOST_FLAG_JSON, &body)
+                }
+            }
+        }
+        HostOpCode::MeshSendDeviceFrame => {
+            // Pure ZCZS binary payload: [lease_id_len: u16 LE][lease_id_utf8][raw NXDF v1 frame]
+            if payload.len() < 2 {
+                return encode_host_frame(
+                    opcode,
+                    HostAbiStatus::InvalidPayload,
+                    hdr.req_id,
+                    HOST_FLAG_JSON,
+                    br#"{"error":"MeshSendDeviceFrame requires [lease_id_len: u16 LE][lease_id][NXDF]"}"#,
+                );
+            }
+            let lid_len = u16::from_le_bytes([payload[0], payload[1]]) as usize;
+            if payload.len() < 2 + lid_len {
+                return encode_host_frame(
+                    opcode,
+                    HostAbiStatus::InvalidPayload,
+                    hdr.req_id,
+                    HOST_FLAG_JSON,
+                    br#"{"error":"MeshSendDeviceFrame truncated lease_id"}"#,
+                );
+            }
+            let Ok(lease_id) = std::str::from_utf8(&payload[2..2 + lid_len]) else {
+                return encode_host_frame(
+                    opcode,
+                    HostAbiStatus::InvalidPayload,
+                    hdr.req_id,
+                    HOST_FLAG_JSON,
+                    br#"{"error":"MeshSendDeviceFrame lease_id is not UTF-8"}"#,
+                );
+            };
+            let nxdf_slice = &payload[2 + lid_len..];
+            if let Err(e) = decode_device_frame_borrowed(nxdf_slice) {
+                let body = serde_json::to_vec(&json!({ "error": format!("invalid NXDF v1 frame: {}", e) })).unwrap_or_default();
+                return encode_host_frame(opcode, HostAbiStatus::InvalidPayload, hdr.req_id, HOST_FLAG_JSON, &body);
+            }
+            let (url, key_id, privkey, tls) = match session.mesh_client_params() {
+                Ok(v) => v,
+                Err(msg) => {
+                    let body = serde_json::to_vec(&json!({ "error": msg })).unwrap_or_default();
+                    return encode_host_frame(opcode, HostAbiStatus::InvalidPayload, hdr.req_id, HOST_FLAG_JSON, &body);
+                }
+            };
+            let url = url.to_string();
+            let key_id = key_id.to_string();
+            let privkey = privkey.to_string();
+            let path = format!("/api/v1/devices/sessions/{}/frames", lease_id);
+            let nxdf_owned = nxdf_slice.to_vec();
+            match session.run_mesh_future(async move {
+                daemon_api_bytes_signed_tls(
+                    "POST",
+                    &url,
+                    &path,
+                    Some("application/octet-stream"),
+                    &nxdf_owned,
+                    &[],
+                    &key_id,
+                    &privkey,
+                    tls.as_ref(),
+                )
+                .await
+            }) {
+                Ok(Ok((code, _, body))) => {
+                    encode_host_frame(opcode, http_status_to_abi(code), hdr.req_id, HOST_FLAG_JSON, &body)
+                }
+                Ok(Err(e)) => {
+                    let body = serde_json::to_vec(&json!({ "error": e.to_string() })).unwrap_or_default();
+                    encode_host_frame(opcode, HostAbiStatus::InternalError, hdr.req_id, HOST_FLAG_JSON, &body)
+                }
+                Err(e) => {
+                    let body = serde_json::to_vec(&json!({ "error": e })).unwrap_or_default();
+                    encode_host_frame(opcode, HostAbiStatus::InternalError, hdr.req_id, HOST_FLAG_JSON, &body)
+                }
+            }
+        }
+        HostOpCode::MeshRecvDeviceFrame => {
+            let lease_id = if payload.starts_with(b"{") {
+                serde_json::from_slice::<Value>(payload)
+                    .ok()
+                    .and_then(|v| v.get("lease_id").and_then(|s| s.as_str()).map(|s| s.to_string()))
+                    .unwrap_or_default()
+            } else {
+                String::from_utf8_lossy(payload).trim().to_string()
+            };
+            if lease_id.is_empty() {
+                return encode_host_frame(
+                    opcode,
+                    HostAbiStatus::InvalidPayload,
+                    hdr.req_id,
+                    HOST_FLAG_JSON,
+                    br#"{"error":"lease_id is required for MeshRecvDeviceFrame"}"#,
+                );
+            }
+            let (url, key_id, privkey, tls) = match session.mesh_client_params() {
+                Ok(v) => v,
+                Err(msg) => {
+                    let body = serde_json::to_vec(&json!({ "error": msg })).unwrap_or_default();
+                    return encode_host_frame(opcode, HostAbiStatus::InvalidPayload, hdr.req_id, HOST_FLAG_JSON, &body);
+                }
+            };
+            let url = url.to_string();
+            let key_id = key_id.to_string();
+            let privkey = privkey.to_string();
+            let path = format!("/api/v1/devices/sessions/{}/frames", lease_id);
+            match session.run_mesh_future(async move {
+                daemon_api_bytes_signed_tls(
+                    "GET",
+                    &url,
+                    &path,
+                    None,
+                    &[],
+                    &[],
+                    &key_id,
+                    &privkey,
+                    tls.as_ref(),
+                )
+                .await
+            }) {
+                Ok(Ok((code, _, body))) => {
+                    let flag = if (200..=299).contains(&code) {
+                        HOST_FLAG_BINARY
+                    } else {
+                        HOST_FLAG_JSON
+                    };
+                    encode_host_frame(opcode, http_status_to_abi(code), hdr.req_id, flag, &body)
+                }
+                Ok(Err(e)) => {
+                    let body = serde_json::to_vec(&json!({ "error": e.to_string() })).unwrap_or_default();
+                    encode_host_frame(opcode, HostAbiStatus::InternalError, hdr.req_id, HOST_FLAG_JSON, &body)
+                }
+                Err(e) => {
+                    let body = serde_json::to_vec(&json!({ "error": e })).unwrap_or_default();
+                    encode_host_frame(opcode, HostAbiStatus::InternalError, hdr.req_id, HOST_FLAG_JSON, &body)
+                }
+            }
+        }
     }
 }
 
@@ -871,6 +1629,8 @@ pub fn init_host_session(cfg: HostInitConfig) -> Result<u64, String> {
         hardware: Arc::new(HardwareRegistry::new()),
         events: RwLock::new(VecDeque::new()),
         next_event_seq: AtomicU64::new(0),
+        vault_keys: RwLock::new(BTreeMap::new()),
+        mesh_rt: std::sync::Mutex::new(None),
     });
     sessions_map()
         .write()

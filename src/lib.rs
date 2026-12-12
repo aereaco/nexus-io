@@ -6,6 +6,7 @@ pub mod db;
 pub mod economy;
 pub mod execution;
 pub mod ffi;
+pub mod ffi_jni;
 pub mod hardware;
 pub mod iam;
 pub mod js;

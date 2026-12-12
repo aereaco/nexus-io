@@ -225,6 +225,7 @@ fn narrow_binary_host_abi_enforces_scoping_consent_binary_uiops_and_lifecycle() 
             "db.read".into(),
             "db.write".into(),
         ],
+        ..Default::default()
     };
     let cfg_bytes = serde_json::to_vec(&cfg).unwrap();
     let handle_i64 = unsafe { nexus_host_init(cfg_bytes.as_ptr(), cfg_bytes.len()) };
