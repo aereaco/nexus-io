@@ -1,14 +1,18 @@
 // Thin Android Host Adapter for Nexus-IO (`Android System WebView` + narrow binary ABI).
 //
-// Architectural boundary:
-// - ZERO Nexus application logic, ZERO database/mesh/IAM/vault logic lives in Kotlin.
+// Architectural boundary & threading/copy invariants:
+// - ZERO Nexus application, database, mesh, IAM, or vault logic lives in Kotlin.
 // - Rust (`libnexus_io.so` via `io/src/ffi_jni.rs` + `io/include/nexus_host_abi.h`) owns the
 //   entire runtime, authorization, NexusDb, PQ E2EE vault, mesh client, and hardware policy.
-// - Registers this Activity as a live `PlatformAdapter` with Rust (`hostRegisterAdapter`),
-//   bridging `nativeInvoke` (`ui.present`), `checkOsPermission`, and `requestOsPermission`.
-// - Exposes a ZERO-BASE64 raw binary `NXHB` v1 endpoint (`https://nexus-host.local/nxhb`)
-//   to `Nexus-UX` (`nativeScope`) via `WebViewClient.shouldInterceptRequest` + off-heap
-//   `ByteBuffer.allocateDirect` JNI dispatch!
+// - Threading: ALL `NXHB` v1 dispatch executes on a dedicated background `HandlerThread`
+//   (`nexus-nxhb-worker`), NEVER blocking the Android Main/UI thread. Interactive UI dialogs
+//   (`DatePickerDialog`, `TimePickerDialog`, share sheet) are presented asynchronously on the
+//   Main thread and reply via completion callback—NEVER blocking the worker thread either!
+// - Binary WebView bridge: Uses `androidx.webkit:webkit:1.12.1` (`WebViewCompat.addWebMessageListener`
+//   + `WebMessageCompat.TYPE_ARRAY_BUFFER` when `WebViewFeature.WEB_MESSAGE_ARRAY_BUFFER` is
+//   supported, `minSdk = 26`), eliminating Base64 and ISO-8859-1 string conversion.
+//   Honest boundary note: WebView `ArrayBuffer` -> Kotlin `ByteArray` -> off-heap
+//   `ByteBuffer.allocateDirect` -> Rust incurs one explicit WebView/JVM boundary copy.
 
 package io.aerea.nexus.host
 
@@ -18,18 +22,21 @@ import android.app.TimePickerDialog
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
-import android.webkit.WebMessage
-import android.webkit.WebMessagePort
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Looper
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.webkit.JavaScriptReplyProxy
+import androidx.webkit.WebMessageCompat
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import org.json.JSONObject
 import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.Calendar
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicReference
 
 object NexusNativeAbi {
     init {
@@ -53,18 +60,26 @@ object NexusNativeAbi {
 class NexusHostActivity : Activity() {
     companion object {
         private const val PERM_REQ_CODE = 4201
+        private const val NXHB_HEADER_SIZE = 24
+        private const val NXHB_ABI_VERSION: Short = 1
+        private const val NXHB_OP_PRESENT_NATIVE_UI: Short = 3
+        private const val NXHB_FLAG_JSON = 1 shl 1
     }
 
     private var hostHandle: Long = 0L
     private lateinit var webView: WebView
-    private var nativePort: WebMessagePort? = null
+    private lateinit var workerThread: HandlerThread
+    private lateinit var workerHandler: Handler
 
-    // Reusable off-heap direct buffers for ZCZS binary frame exchange (zero JVM heap copy).
+    // Reusable off-heap direct buffers accessed exclusively on `workerThread`.
     private val directReqBuf: ByteBuffer = ByteBuffer.allocateDirect(64 * 1024)
     private val directRespBuf: ByteBuffer = ByteBuffer.allocateDirect(256 * 1024)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        workerThread = HandlerThread("nexus-nxhb-worker").apply { start() }
+        workerHandler = Handler(workerThread.looper)
 
         val initCfg = JSONObject()
             .put("app_id", packageName)
@@ -82,7 +97,6 @@ class NexusHostActivity : Activity() {
 
         hostHandle = NexusNativeAbi.hostInit(initCfg.toString().toByteArray(Charsets.UTF_8))
         if (hostHandle > 0L) {
-            // Register live Android PlatformAdapter callbacks (ui.present, check/request consent) into Rust!
             NexusNativeAbi.hostRegisterAdapter(hostHandle, this)
             NexusNativeAbi.hostNotifyLifecycle(hostHandle, 0 /* LAUNCHING */)
         }
@@ -93,59 +107,154 @@ class NexusHostActivity : Activity() {
             settings.domStorageEnabled = true
             webViewClient = object : WebViewClient() {
                 override fun onPageFinished(view: WebView, url: String) {
-                    // Attach zero-Base64 WebMessageChannel transferring raw NXHB binary frames directly
-                    // into `ByteBuffer.allocateDirect` JNI without Base64 encoding!
-                    val channel = view.createWebMessageChannel()
-                    val hostSide = channel[0]
-                    val jsSide = channel[1]
-                    nativePort = hostSide
-                    hostSide.setWebMessageCallback(object : WebMessagePort.WebMessageCallback() {
-                        override fun onMessage(port: WebMessagePort, message: WebMessage) {
-                            val reqBytes = message.data?.toByteArray(Charsets.ISO_8859_1) ?: return
-                            val respBytes = dispatchDirect(reqBytes)
-                            port.postMessage(WebMessage(String(respBytes, Charsets.ISO_8859_1)))
-                        }
-                    })
                     val bootstrap = """
-                        window.addEventListener('message', function onNexusPort(ev) {
-                          if (ev.data === '__nexus_nxhb_port__' && ev.ports && ev.ports[0]) {
-                            window.removeEventListener('message', onNexusPort);
-                            const port = ev.ports[0];
-                            const pending = new Map();
-                            port.onmessage = (m) => {
-                              const raw = m.data;
-                              const bytes = raw instanceof ArrayBuffer ? new Uint8Array(raw) : Uint8Array.from(raw, c => c.charCodeAt(0));
-                              if (bytes.byteLength >= 16) {
-                                const rid = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(12, true);
-                                const resolve = pending.get(rid);
-                                if (resolve) { pending.delete(rid); resolve(bytes); }
-                              }
-                            };
-                            window.nexusNative = {
-                              platform: 'android',
-                              abiVersion: $abiVer,
-                              dispatchBinary: (frame) => new Promise((resolve) => {
-                                const rid = new DataView(frame.buffer, frame.byteOffset, frame.byteLength).getUint32(12, true);
-                                pending.set(rid, resolve);
-                                let str = '';
-                                for (let i = 0; i < frame.length; i++) str += String.fromCharCode(frame[i]);
-                                port.postMessage(str);
-                              })
-                            };
-                          }
-                        });
+                        (function() {
+                          if (!window.nexusHostChannel || window.nexusNative) return;
+                          const pending = new Map();
+                          window.nexusHostChannel.onmessage = (ev) => {
+                            const raw = ev.data;
+                            if (!(raw instanceof ArrayBuffer)) return;
+                            const bytes = new Uint8Array(raw);
+                            if (bytes.byteLength >= 16) {
+                              const rid = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(12, true);
+                              const resolve = pending.get(rid);
+                              if (resolve) { pending.delete(rid); resolve(bytes); }
+                            }
+                          };
+                          window.nexusNative = {
+                            platform: 'android',
+                            abiVersion: $abiVer,
+                            dispatchBinary: (frame) => new Promise((resolve) => {
+                              const rid = new DataView(frame.buffer, frame.byteOffset, frame.byteLength).getUint32(12, true);
+                              pending.set(rid, resolve);
+                              const ab = frame.byteOffset === 0 && frame.byteLength === frame.buffer.byteLength
+                                ? frame.buffer
+                                : frame.slice().buffer;
+                              window.nexusHostChannel.postMessage(ab);
+                            })
+                          };
+                        })();
                     """.trimIndent()
-                    view.evaluateJavascript(bootstrap) {
-                        view.postWebMessage(
-                            WebMessage("__nexus_nxhb_port__", arrayOf(jsSide)),
-                            android.net.Uri.parse(url)
-                        )
-                    }
+                    view.evaluateJavascript(bootstrap, null)
                 }
             }
         }
+
+        // Attach genuine raw ArrayBuffer WebMessageListener (AndroidX WebKit 1.12+, minSdk 26).
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)
+            && WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_ARRAY_BUFFER)
+        ) {
+            WebViewCompat.addWebMessageListener(
+                webView,
+                "nexusHostChannel",
+                setOf("*")
+            ) { _, message, _, _, replyProxy ->
+                if (message.type != WebMessageCompat.TYPE_ARRAY_BUFFER) return@addWebMessageListener
+                val reqBytes = message.arrayBuffer
+                // Immediately hop off the Main thread onto `workerHandler`!
+                workerHandler.post {
+                    handleIncomingNxhbOnWorker(reqBytes, replyProxy)
+                }
+            }
+        }
+
         setContentView(webView)
         webView.loadUrl(intent.getStringExtra("nexus_url") ?: "https://127.0.0.1:8443/")
+    }
+
+    private fun handleIncomingNxhbOnWorker(reqBytes: ByteArray, replyProxy: JavaScriptReplyProxy) {
+        if (hostHandle <= 0L || reqBytes.size < NXHB_HEADER_SIZE) return
+        val hdr = ByteBuffer.wrap(reqBytes, 0, NXHB_HEADER_SIZE).order(ByteOrder.LITTLE_ENDIAN)
+        val opcode = hdr.getShort(6)
+        val reqId = hdr.getInt(12)
+        val payloadLen = hdr.getInt(16)
+
+        // 1. Rust ALWAYS authorizes (`CapabilitySet`, `ConsentProvider`, strategy negotiation) first!
+        //    `nativeInvoke` never blocks; for interactive dialogs it returns `{"deferred_async":true}`.
+        val respBytes = dispatchDirectOnWorker(reqBytes)
+
+        // 2. If Rust authorized an interactive modal (`status == 0` + `deferred_async == true`),
+        //    present the Android dialog asynchronously on the Main thread and reply on completion!
+        if (opcode == NXHB_OP_PRESENT_NATIVE_UI
+            && respBytes.size >= NXHB_HEADER_SIZE
+            && NXHB_HEADER_SIZE + payloadLen == reqBytes.size
+        ) {
+            val rHdr = ByteBuffer.wrap(respBytes, 0, NXHB_HEADER_SIZE).order(ByteOrder.LITTLE_ENDIAN)
+            val status = rHdr.getInt(8)
+            val rLen = rHdr.getInt(16)
+            if (status == 0 && NXHB_HEADER_SIZE + rLen == respBytes.size) {
+                val rJson = try {
+                    JSONObject(String(respBytes, NXHB_HEADER_SIZE, rLen, Charsets.UTF_8))
+                } catch (_: Exception) {
+                    null
+                }
+                val dataObj = rJson?.optJSONObject("data")
+                val valObj = dataObj?.optJSONObject("value")
+                if (valObj?.optBoolean("deferred_async", false) == true) {
+                    val reqObj = try {
+                        JSONObject(String(reqBytes, NXHB_HEADER_SIZE, payloadLen, Charsets.UTF_8))
+                    } catch (_: Exception) {
+                        JSONObject()
+                    }
+                    val capability = dataObj.optString("capability", reqObj.optString("capability", ""))
+                    val strategy = dataObj.optString("requested_strategy", reqObj.optString("strategy", "auto"))
+                    val paramsStr = reqObj.optJSONObject("params")?.toString() ?: "{}"
+                    presentNativeUiAsync(capability, paramsStr) { outcomeJson ->
+                        val envelope = JSONObject()
+                            .put("status", "ok")
+                            .put("op", "ui.present")
+                            .put(
+                                "data",
+                                JSONObject()
+                                    .put("capability", capability)
+                                    .put("requested_strategy", strategy)
+                                    .put("resolution", "native_adapter")
+                                    .put("cancelled", outcomeJson.optBoolean("cancelled", false))
+                                    .put("value", outcomeJson)
+                                    .put("adapter_id", "android-jni-host")
+                                    .put("platform", "android")
+                            )
+                            .toString()
+                            .toByteArray(Charsets.UTF_8)
+                        val frame = encodeNxhbJsonResponse(NXHB_OP_PRESENT_NATIVE_UI, 0, reqId, envelope)
+                        runOnUiThread {
+                            if (!isFinishing && !isDestroyed) {
+                                replyProxy.postMessage(frame)
+                            }
+                        }
+                    }
+                    return
+                }
+            }
+        }
+
+        runOnUiThread {
+            if (!isFinishing && !isDestroyed) {
+                replyProxy.postMessage(respBytes)
+            }
+        }
+    }
+
+    private fun encodeNxhbJsonResponse(
+        opcode: Short,
+        status: Int,
+        reqId: Int,
+        payload: ByteArray
+    ): ByteArray {
+        val out = ByteArray(NXHB_HEADER_SIZE + payload.size)
+        val bb = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
+        out[0] = 'N'.code.toByte()
+        out[1] = 'X'.code.toByte()
+        out[2] = 'H'.code.toByte()
+        out[3] = 'B'.code.toByte()
+        bb.putShort(4, NXHB_ABI_VERSION)
+        bb.putShort(6, opcode)
+        bb.putInt(8, status)
+        bb.putInt(12, reqId)
+        bb.putInt(16, payload.size)
+        bb.putInt(20, NXHB_FLAG_JSON)
+        System.arraycopy(payload, 0, out, NXHB_HEADER_SIZE, payload.size)
+        return out
     }
 
     override fun onResume() {
@@ -159,6 +268,7 @@ class NexusHostActivity : Activity() {
     }
 
     override fun onDestroy() {
+        workerThread.quitSafely()
         if (hostHandle > 0L) {
             NexusNativeAbi.hostNotifyLifecycle(hostHandle, 4 /* TERMINATING */)
             NexusNativeAbi.hostShutdown(hostHandle)
@@ -188,35 +298,46 @@ class NexusHostActivity : Activity() {
             return 1 // GRANTED
         }
         runOnUiThread {
-            ActivityCompat.requestPermissions(this, arrayOf(perm), PERM_REQ_CODE)
+            if (!isFinishing && !isDestroyed) {
+                ActivityCompat.requestPermissions(this, arrayOf(perm), PERM_REQ_CODE)
+            }
         }
-        return 3 // PENDING (OS dialog displayed asynchronously)
+        return 3 // PENDING (non-blocking OS permission prompt)
     }
 
-    /** Called directly by Rust (`ffi_jni.rs`) via `PlatformAdapter::present_native_ui` / `invoke_os_capability`. */
+    /**
+     * Non-blocking synchronous adapter hook called by Rust (`ffi_jni.rs`) after Rust enforces
+     * `CapabilitySet`, `ConsentProvider`, and strategy negotiation. Interactive modal dialogs
+     * return `{"deferred_async":true}` immediately so neither Main nor `workerThread` ever blocks.
+     */
     fun nativeInvoke(op: String, payload: ByteArray): ByteArray {
-        val json = try {
-            JSONObject(String(payload, Charsets.UTF_8))
-        } catch (_: Exception) {
-            JSONObject()
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return JSONObject()
+                .put("error", "nativeInvoke must not execute on the Android Main thread")
+                .toString()
+                .toByteArray(Charsets.UTF_8)
         }
         if (op == "ui.present") {
-            val cap = json.optString("capability", "")
-            val params = json.optJSONObject("params")?.toString() ?: "{}"
-            val latch = CountDownLatch(1)
-            val resultRef = AtomicReference("{\"cancelled\":true}")
-            presentNativeUi(cap, params) { res ->
-                resultRef.set(res)
-                latch.countDown()
+            val req = try { JSONObject(String(payload, Charsets.UTF_8)) } catch (_: Exception) { JSONObject() }
+            val cap = req.optString("capability", "")
+            if (cap == "date-picker" || cap == "time-picker" || cap == "share-sheet") {
+                return JSONObject()
+                    .put("deferred_async", true)
+                    .put("capability", cap)
+                    .toString()
+                    .toByteArray(Charsets.UTF_8)
             }
-            latch.await(120, TimeUnit.SECONDS)
-            return resultRef.get().toByteArray(Charsets.UTF_8)
         }
         return JSONObject().put("ok", true).put("op", op).toString().toByteArray(Charsets.UTF_8)
     }
 
-    fun presentNativeUi(capability: String, paramsJson: String, onResult: (String) -> Unit) {
+    /** Fully asynchronous native UI presentation on the Main thread (zero thread blocking). */
+    fun presentNativeUiAsync(capability: String, paramsJson: String, onResult: (JSONObject) -> Unit) {
         runOnUiThread {
+            if (isFinishing || isDestroyed) {
+                onResult(JSONObject().put("cancelled", true))
+                return@runOnUiThread
+            }
             when (capability) {
                 "date-picker" -> {
                     val cal = Calendar.getInstance()
@@ -224,14 +345,14 @@ class NexusHostActivity : Activity() {
                         this,
                         { _, y, m, d ->
                             val iso = "%04d-%02d-%02d".format(y, m + 1, d)
-                            onResult(JSONObject().put("value", iso).put("cancelled", false).toString())
+                            onResult(JSONObject().put("value", iso).put("cancelled", false))
                         },
                         cal.get(Calendar.YEAR),
                         cal.get(Calendar.MONTH),
                         cal.get(Calendar.DAY_OF_MONTH)
                     ).apply {
                         setOnCancelListener {
-                            onResult(JSONObject().put("cancelled", true).toString())
+                            onResult(JSONObject().put("cancelled", true))
                         }
                     }.show()
                 }
@@ -241,33 +362,33 @@ class NexusHostActivity : Activity() {
                         this,
                         { _, h, min ->
                             val hhmm = "%02d:%02d".format(h, min)
-                            onResult(JSONObject().put("value", hhmm).put("cancelled", false).toString())
+                            onResult(JSONObject().put("value", hhmm).put("cancelled", false))
                         },
                         cal.get(Calendar.HOUR_OF_DAY),
                         cal.get(Calendar.MINUTE),
                         true
                     ).apply {
                         setOnCancelListener {
-                            onResult(JSONObject().put("cancelled", true).toString())
+                            onResult(JSONObject().put("cancelled", true))
                         }
                     }.show()
                 }
                 "share-sheet" -> {
-                    val params = JSONObject(paramsJson)
+                    val params = try { JSONObject(paramsJson) } catch (_: Exception) { JSONObject() }
                     val sendIntent = Intent(Intent.ACTION_SEND).apply {
                         type = "text/plain"
                         putExtra(Intent.EXTRA_TEXT, params.optString("text", ""))
                     }
                     startActivity(Intent.createChooser(sendIntent, params.optString("title", "Share")))
-                    onResult(JSONObject().put("shared", true).put("cancelled", false).toString())
+                    onResult(JSONObject().put("dispatched", true).put("cancelled", false))
                 }
-                else -> onResult(JSONObject().put("unsupported", true).toString())
+                else -> onResult(JSONObject().put("unsupported", true).put("cancelled", true))
             }
         }
     }
 
-    @Synchronized
-    fun dispatchDirect(reqFrame: ByteArray): ByteArray {
+    /** Executes strictly on `workerThread` using reusable off-heap direct ByteBuffers. */
+    private fun dispatchDirectOnWorker(reqFrame: ByteArray): ByteArray {
         if (hostHandle <= 0L || reqFrame.isEmpty()) return ByteArray(0)
         if (reqFrame.size <= directReqBuf.capacity()) {
             directReqBuf.clear()
