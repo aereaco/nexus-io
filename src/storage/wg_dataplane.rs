@@ -329,7 +329,13 @@ pub mod engine {
                         }
                     }
                     if let Some(p) = self.peers_by_slot.get_mut(&existing_slot) {
-                        if spec.endpoint.is_some() {
+                        // Standard WireGuard roaming rule: NEVER clobber a live, cryptographically
+                        // authenticated NAT/roaming endpoint (fresh RX within 180s) with a stale
+                        // directory or private-LAN metadata endpoint during periodic reconciliation!
+                        let has_fresh_auth_ep = p.endpoint.is_some()
+                            && p.last_rx_ms > 0
+                            && now_ms().saturating_sub(p.last_rx_ms) < 180_000;
+                        if spec.endpoint.is_some() && !has_fresh_auth_ep {
                             p.endpoint = spec.endpoint;
                         }
                         p.allowed_ips = spec.allowed_ips.clone();
@@ -340,13 +346,20 @@ pub mod engine {
                     return Ok(false);
                 }
                 // Pubkey or PSK changed -> explicitly tear down old slot & construct fresh Tunn with new index!
-                let preserved_ep = self
+                // Preserve a fresh authenticated NAT/roaming endpoint across PQ PSK rekey!
+                let (preserved_ep, preserved_fresh) = self
                     .peers_by_slot
                     .get(&existing_slot)
-                    .and_then(|p| p.endpoint);
+                    .map(|p| {
+                        let fresh = p.endpoint.is_some()
+                            && p.last_rx_ms > 0
+                            && now_ms().saturating_sub(p.last_rx_ms) < 180_000;
+                        (p.endpoint, fresh)
+                    })
+                    .unwrap_or((None, false));
                 let _ = self.remove_peer(&spec.node_id);
                 let mut updated = spec;
-                if updated.endpoint.is_none() {
+                if preserved_fresh || updated.endpoint.is_none() {
                     updated.endpoint = preserved_ep;
                 }
                 return self.insert_fresh_peer(updated).map(|_| true);
@@ -901,7 +914,15 @@ fn configure_linux_tun_addrs(name: &str, ipv6: Ipv6Addr, ipv4: Ipv4Addr) -> Resu
         Ok(())
     };
     run(&["link", "set", "dev", name, "mtu", &WG_TUN_MTU.to_string(), "up"])?;
-    let _ = run(&["-6", "addr", "replace", &format!("{}/128", ipv6), "dev", name]);
+    let _ = run(&[
+        "-6",
+        "addr",
+        "replace",
+        &format!("{}/128", ipv6),
+        "dev",
+        name,
+        "nodad",
+    ]);
     let _ = run(&["addr", "replace", &format!("{}/32", ipv4), "dev", name]);
     Ok(())
 }
