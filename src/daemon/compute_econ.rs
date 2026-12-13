@@ -1987,6 +1987,10 @@ pub struct ApiGpuComputeRunRequest {
     pub workgroups: [u32; 3],
     #[serde(default)]
     pub min_vram_mb: u64,
+    #[serde(default)]
+    pub exclude_nodes: Vec<String>,
+    #[serde(default)]
+    pub target_node_id: Option<String>,
     #[serde(default = "default_allow_fallback_gpu")]
     pub allow_fallback_adapter: bool,
     #[serde(default)]
@@ -2133,16 +2137,22 @@ pub async fn api_compute_gpu_run(req: &mut Request, depot: &mut Depot, res: &mut
         }
     };
 
-    // 1. 4D GPU-aware node ranking across the live cluster!
+    // 1. 4D GPU-aware node ranking across the live cluster (honoring explicit `exclude_nodes` / `target_node_id`)!
+    let exclude_set: BTreeSet<String> = payload.exclude_nodes.iter().cloned().collect();
     let mut ranked = select_ranked_nodes_4d(
         &st,
         &PlacementQuery {
             min_vram_mb: payload.min_vram_mb,
+            exclude_nodes: exclude_set,
             ..Default::default()
         },
     )
     .await
     .unwrap_or_default();
+
+    if let Some(ref target) = payload.target_node_id {
+        ranked.retain(|(e, _, _)| e.node_id == *target);
+    }
 
     // Sort GPU-advertising nodes ahead of non-GPU nodes while preserving 4D score order.
     ranked.sort_by(|a, b| {
@@ -2215,8 +2225,12 @@ pub async fn api_compute_gpu_run(req: &mut Request, depot: &mut Depot, res: &mut
         }
     }
 
-    // Fallback to local execution if cluster ranking returned empty (e.g. single-node cold start)
-    if executed_outcome.is_none() && ranked.is_empty() {
+    // Fallback to local execution ONLY when neither `target_node_id` nor `exclude_nodes` excludes self
+    if executed_outcome.is_none()
+        && ranked.is_empty()
+        && payload.target_node_id.is_none()
+        && !payload.exclude_nodes.iter().any(|n| n == &st.node_id)
+    {
         match crate::compute::gpu_compute::execute_wgsl_compute(dispatch).await {
             Ok(r) => {
                 executed_outcome = Some((st.node_id.clone(), None, r));
@@ -2286,6 +2300,232 @@ pub async fn api_compute_gpu_run(req: &mut Request, depot: &mut Depot, res: &mut
         "output_b64": B64.encode(&result.output_bytes),
         "ledger_tx_id": econ_tx_id,
         "ledger_recorded": ledger_recorded,
+    })));
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ApiGpuMapRequest {
+    #[serde(default)]
+    pub job_id: Option<String>,
+    #[serde(default = "default_gpu_entry")]
+    pub entry_point: String,
+    pub wgsl: String,
+    /// Array of hex-encoded binary input shards; each shard runs concurrently on a distinct
+    /// cluster GPU node via raw binary TLS 1.3 `NXGP` v1 and is reassembled in exact order!
+    pub shards_hex: Vec<String>,
+    pub shard_output_lens: Vec<usize>,
+    #[serde(default = "default_gpu_workgroups")]
+    pub workgroups_per_shard: [u32; 3],
+    #[serde(default)]
+    pub min_vram_mb: u64,
+    #[serde(default = "default_allow_fallback_gpu")]
+    pub allow_fallback_adapter: bool,
+    #[serde(default)]
+    pub developer_id: Option<String>,
+}
+
+/// `POST /api/v1/compute/gpu/map` — True multi-node distributed sharded GPU execution:
+/// fans out N independent GPU shards concurrently across distinct cluster nodes via raw binary
+/// `NXGP` v1 (`/mesh/v1/compute/gpu/run`, with automatic failover), reassembles the exact combined
+/// output tensor/buffer in shard order, and meters every shard into OpenRaft's economic ledger!
+#[handler]
+pub async fn api_compute_gpu_map(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    match maybe_forward_mutation_to_leader(req, &st, res).await {
+        Ok(Some(())) => return,
+        Ok(None) => {}
+        Err(err) => {
+            render_auth_error(res, err);
+            return;
+        }
+    }
+    let Some((auth, raw_body)) =
+        authenticate_operator(req, &st, OperatorRole::Deployer, true, res).await
+    else {
+        return;
+    };
+    let payload: ApiGpuMapRequest = match serde_json::from_slice(&raw_body) {
+        Ok(p) => p,
+        Err(e) => {
+            res.status_code(StatusCode::BAD_REQUEST);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+            return;
+        }
+    };
+    if payload.shards_hex.is_empty() || payload.shards_hex.len() != payload.shard_output_lens.len() {
+        res.status_code(StatusCode::BAD_REQUEST);
+        res.render(Json(serde_json::json!({
+            "error": "shards_hex must be non-empty and match shard_output_lens length"
+        })));
+        return;
+    }
+
+    let mut decoded_shards = Vec::with_capacity(payload.shards_hex.len());
+    for (idx, hx) in payload.shards_hex.iter().enumerate() {
+        match hex::decode(hx.trim()) {
+            Ok(b) => decoded_shards.push((idx, Bytes::from(b), payload.shard_output_lens[idx])),
+            Err(e) => {
+                res.status_code(StatusCode::BAD_REQUEST);
+                res.render(Json(serde_json::json!({
+                    "error": format!("Invalid hex in shard {}: {}", idx, e)
+                })));
+                return;
+            }
+        }
+    }
+
+    let mut ranked = select_ranked_nodes_4d(
+        &st,
+        &PlacementQuery {
+            min_vram_mb: payload.min_vram_mb,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_or_default();
+    ranked.sort_by(|a, b| {
+        let a_gpu = a.1.resources.as_ref().map(|r| !r.gpus.is_empty()).unwrap_or(false);
+        let b_gpu = b.1.resources.as_ref().map(|r| !r.gpus.is_empty()).unwrap_or(false);
+        b_gpu
+            .cmp(&a_gpu)
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.0.node_id.cmp(&b.0.node_id))
+    });
+    if ranked.is_empty() {
+        res.status_code(StatusCode::SERVICE_UNAVAILABLE);
+        res.render(Json(serde_json::json!({ "error": "No eligible GPU worker nodes available" })));
+        return;
+    }
+
+    let job_id = payload
+        .job_id
+        .unwrap_or_else(|| format!("gpu-map-{}", now_ms()));
+    let dev_id = payload
+        .developer_id
+        .unwrap_or_else(|| auth.key_id.clone());
+    let node_kid = st.current_node_key_id();
+    let node_sk = st.current_privkey();
+
+    let mut futs = Vec::with_capacity(decoded_shards.len());
+    for (idx, shard_in, out_len) in decoded_shards {
+        let st_c = st.clone();
+        let workers = ranked.clone();
+        let entry_c = payload.entry_point.clone();
+        let wgsl_c = payload.wgsl.clone();
+        let wg = payload.workgroups_per_shard;
+        let allow_fb = payload.allow_fallback_adapter;
+        let kid_c = node_kid.clone();
+        let sk_c = node_sk.clone();
+        futs.push(async move {
+            let dispatch = crate::compute::gpu_compute::GpuComputeDispatch {
+                entry_point: entry_c,
+                wgsl_source: wgsl_c,
+                input_bytes: shard_in,
+                output_len: out_len,
+                workgroups: wg,
+                allow_fallback_adapter: allow_fb,
+            };
+            let nxgp_req = crate::compute::gpu_compute::encode_nxgp_request(&dispatch)?;
+            let mut last_err = String::new();
+            for offset in 0..workers.len() {
+                let (ref entry, ref cap, _) = workers[(idx + offset) % workers.len()];
+                if entry.node_id == st_c.node_id {
+                    match crate::compute::gpu_compute::execute_wgsl_compute(dispatch.clone()).await {
+                        Ok(r) => return Ok((idx, entry.node_id.clone(), cap.clone(), r)),
+                        Err(e) => last_err = format!("local {} error: {}", entry.node_id, e),
+                    }
+                } else {
+                    let url = st_c.peer_api_url(&entry.api_addr);
+                    match client::daemon_api_bytes_signed_tls(
+                        "POST",
+                        &url,
+                        "/mesh/v1/compute/gpu/run",
+                        Some("application/octet-stream"),
+                        &nxgp_req,
+                        &[],
+                        &kid_c,
+                        &sk_c,
+                        st_c.tls_client.as_ref(),
+                    )
+                    .await
+                    {
+                        Ok((200, _, raw_resp)) => {
+                            if let Ok(r) = crate::compute::gpu_compute::decode_nxgp_response(raw_resp) {
+                                return Ok((idx, entry.node_id.clone(), cap.clone(), r));
+                            }
+                        }
+                        Ok((code, _, body)) => {
+                            last_err = format!("{} HTTP {}: {}", entry.node_id, code, String::from_utf8_lossy(&body));
+                        }
+                        Err(e) => last_err = format!("{} error: {}", entry.node_id, e),
+                    }
+                }
+            }
+            Err(anyhow!("GPU shard {} failed on all nodes: {}", idx, last_err))
+        });
+    }
+
+    let results = futures::future::join_all(futs).await;
+    let mut combined = Vec::new();
+    let mut shard_reports = Vec::with_capacity(results.len());
+    let mut nodes_used: BTreeSet<String> = BTreeSet::new();
+
+    for r in results {
+        match r {
+            Ok((idx, executed_on, cap, out)) => {
+                nodes_used.insert(executed_on.clone());
+                combined.extend_from_slice(&out.output_bytes);
+                let gpu_vram = cap.resources.as_ref().map(|x| x.total_vram_total_mb()).unwrap_or(512).max(256);
+                let gpu_cnt = cap.resources.as_ref().map(|x| x.gpus.len() as u32).unwrap_or(1).max(1);
+                let tx_id = format!("econ-gpu-map-{}-{}", job_id, idx);
+                let _ = commit_economic_usage_event(
+                    &st,
+                    EconomicMeterInput {
+                        tx_id: tx_id.clone(),
+                        job_id: job_id.clone(),
+                        event_kind: EconomicEventKind::GpuComputeJob,
+                        node_id: executed_on.clone(),
+                        developer_id: dev_id.clone(),
+                        user_id: auth.key_id.clone(),
+                        cpu_cores: cap.cpu_cores.max(1),
+                        gpu_vram_mb: gpu_vram,
+                        gpu_count: gpu_cnt,
+                        storage_bytes: 0,
+                        duration_ms: (out.elapsed_us / 1000).max(1),
+                        tokens_processed: ((payload.workgroups_per_shard[0] as u64)
+                            * (payload.workgroups_per_shard[1] as u64)
+                            * (payload.workgroups_per_shard[2] as u64))
+                        .max(1),
+                    },
+                )
+                .await;
+                shard_reports.push(serde_json::json!({
+                    "shard_index": idx,
+                    "executed_on": executed_on,
+                    "adapter_name": out.adapter_name,
+                    "backend": out.backend,
+                    "elapsed_us": out.elapsed_us,
+                    "output_len": out.output_bytes.len(),
+                    "ledger_tx_id": tx_id,
+                }));
+            }
+            Err(e) => {
+                res.status_code(StatusCode::BAD_GATEWAY);
+                res.render(Json(serde_json::json!({ "ok": false, "error": e.to_string() })));
+                return;
+            }
+        }
+    }
+
+    res.render(Json(serde_json::json!({
+        "ok": true,
+        "job_kind": "distributed_gpu_map",
+        "job_id": job_id,
+        "shard_count": shard_reports.len(),
+        "nodes_used": nodes_used.into_iter().collect::<Vec<_>>(),
+        "combined_output_len": combined.len(),
+        "combined_output_hex": hex::encode(&combined),
+        "shards": shard_reports,
     })));
 }
 
@@ -2405,6 +2645,84 @@ pub async fn api_compute_wasm_shm_run(req: &mut Request, depot: &mut Depot, res:
     }
 }
 
+/// `POST /api/v1/compute/wasm/shm-run/raw` — Zero-JSON/Zero-Base64 raw binary Wasmtime
+/// `SharedMemory` execution endpoint. Request body: `[u32_le wasm_len][wasm_bytes][input_bytes]`.
+/// Response body: raw `application/octet-stream` guest output bytes!
+#[handler]
+pub async fn api_compute_wasm_shm_run_raw(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    let Some((_auth, raw_body)) =
+        authenticate_operator(req, &st, OperatorRole::Deployer, true, res).await
+    else {
+        return;
+    };
+    #[cfg(not(feature = "runtime-wasm"))]
+    {
+        let _ = raw_body;
+        res.status_code(StatusCode::NOT_IMPLEMENTED);
+        res.render(Json(serde_json::json!({
+            "error": "Wasm shared-memory execution requires `--features exec-wasm`"
+        })));
+        return;
+    }
+    #[cfg(feature = "runtime-wasm")]
+    {
+        if raw_body.len() < 4 {
+            res.status_code(StatusCode::BAD_REQUEST);
+            res.render(Json(serde_json::json!({ "error": "Raw SHM frame too short (< 4 bytes)" })));
+            return;
+        }
+        let wasm_len = u32::from_le_bytes(raw_body[0..4].try_into().unwrap()) as usize;
+        if 4 + wasm_len > raw_body.len() {
+            res.status_code(StatusCode::BAD_REQUEST);
+            res.render(Json(serde_json::json!({ "error": "Raw SHM wasm_len exceeds body length" })));
+            return;
+        }
+        let entrypoint = req
+            .headers()
+            .get("x-nexus-entrypoint")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("handle");
+        let max_mem_mb: u32 = req
+            .headers()
+            .get("x-nexus-max-mem-mb")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(16);
+        let max_fuel: u64 = req
+            .headers()
+            .get("x-nexus-max-fuel")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(5_000_000);
+
+        match crate::execution::wasm::execute_wasm_shared_memory_zero_copy(
+            &raw_body[4..4 + wasm_len],
+            entrypoint,
+            &raw_body[4 + wasm_len..],
+            max_mem_mb,
+            max_fuel,
+        ) {
+            Ok(r) => {
+                res.headers_mut().insert(
+                    salvo::http::header::CONTENT_TYPE,
+                    salvo::http::header::HeaderValue::from_static("application/octet-stream"),
+                );
+                res.headers_mut().insert(
+                    salvo::http::header::HeaderName::from_static("x-nexus-transport-mode"),
+                    salvo::http::header::HeaderValue::from_static("shared_memory_zero_copy"),
+                );
+                res.status_code(StatusCode::OK);
+                let _ = res.write_body(Bytes::from(r.output_bytes));
+            }
+            Err(e) => {
+                res.status_code(StatusCode::BAD_REQUEST);
+                res.render(Json(serde_json::json!({ "error": e.to_string() })));
+            }
+        }
+    }
+}
+
 #[cfg(feature = "runtime-wasm")]
 #[derive(Debug, Clone, Deserialize)]
 pub struct ApiPluginInstallRequest {
@@ -2504,6 +2822,9 @@ pub async fn api_plugins_install(req: &mut Request, depot: &mut Depot, res: &mut
             }
         };
         let cas_bytes = Bytes::from(wasm_bytes.clone());
+        // Verify-Before-Store: verify cryptographic manifest+binary signature BEFORE writing to CAS;
+        // if CAS persistence fails, roll back activation cleanly so zero unverified or non-durable state exists!
+        let plugin_id_for_rollback = payload.manifest.plugin_id.clone();
         match st.plugins.install_signed(
             payload.manifest,
             wasm_bytes,
@@ -2512,8 +2833,15 @@ pub async fn api_plugins_install(req: &mut Request, depot: &mut Depot, res: &mut
             st.dev_allow_unsigned_artifacts,
         ) {
             Ok(info) => {
-                // Persist verified plugin binary into node's BLAKE3 CasStore!
-                let _ = st.cas.put_verified_blob("plugins", "blobs/", cas_bytes).await;
+                if let Err(e) = st.cas.put_verified_blob("plugins", "blobs/", cas_bytes).await {
+                    let _ = st.plugins.uninstall(&plugin_id_for_rollback);
+                    res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+                    res.render(Json(serde_json::json!({
+                        "ok": false,
+                        "error": format!("Failed persisting verified plugin binary to CAS: {}", e)
+                    })));
+                    return;
+                }
                 res.status_code(StatusCode::CREATED);
                 res.render(Json(serde_json::json!({
                     "ok": true,
@@ -2592,10 +2920,13 @@ pub async fn api_plugins_invoke(req: &mut Request, depot: &mut Depot, res: &mut 
             Vec::new()
         };
 
-        match st.plugins.invoke(
+        match st.plugins.invoke_with_host(
             &plugin_id,
             &input_bytes,
             payload.required_capability.as_deref(),
+            crate::execution::plugins::PluginHostContext {
+                nexus_db: Some(st.nexus_db.clone()),
+            },
         ) {
             Ok(out) => {
                 // Best-effort economic metering into OpenRaft micro-ZA ledger when running as leader

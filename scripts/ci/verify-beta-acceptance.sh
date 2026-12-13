@@ -38,12 +38,17 @@ cargo test --no-default-features --features "core,hw-all" \
   --test mobile_device_layer \
   -- --nocapture
 
-echo "=== [7/8] Fault Injection & Multi-Process Recovery ==="
+echo "=== [7/9] Fault Injection & Multi-Process Recovery ==="
 cargo test --no-default-features --features "core,exec-wasm" --test fault_injection -- --test-threads=1 --nocapture
 cargo test --no-default-features --features "core,exec-wasm" --test mesh_multiprocess -- --test-threads=1 --nocapture
 
-echo "=== [8/8] CLI Binary Smoke (--version & help) ==="
-cargo build --no-default-features --features "core,exec-wasm,hw-all" --bin nexus
+echo "=== [8/9] Integrated 3-Node TLS Beta Product E2E (GPU Map, SHM ZCZS, Signed Plugins, PoS, Settlement, Failover) ==="
+cargo test --no-default-features --features "core,exec-wasm,exec-gpu,hw-all" --lib execution::plugins::tests -- --nocapture
+cargo test --no-default-features --features "core,hw-all" --lib hardware::drivers::ble_gatt::tests -- --nocapture
+cargo test --no-default-features --features "core,exec-wasm,exec-gpu,hw-all" --test beta_product_e2e -- --test-threads=1 --nocapture
+
+echo "=== [9/9] CLI Binary Smoke (--version & help) ==="
+cargo build --no-default-features --features "core,exec-wasm,exec-gpu,hw-all" --bin nexus
 ./target/debug/nexus --version
 ./target/debug/nexus help | grep -q "node join"
 ./target/debug/nexus help | grep -q "devices"

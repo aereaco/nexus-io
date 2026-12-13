@@ -264,6 +264,8 @@ async fn workstream_6_distributed_cpu_gpu_pipeline_parallel_infer_and_honest_enf
                 name: "NVIDIA RTX 4090".to_string(),
                 vram_total: 24 * 1024 * 1024 * 1024,
                 vram_free: 24 * 1024 * 1024 * 1024,
+                vram_measured: true,
+                backend: Some("NVML".into()),
             }]);
             cfg.is_green = Some(true);
         } else {
@@ -271,6 +273,8 @@ async fn workstream_6_distributed_cpu_gpu_pipeline_parallel_infer_and_honest_enf
                 name: "NVIDIA A100 80GB".to_string(),
                 vram_total: 80 * 1024 * 1024 * 1024,
                 vram_free: 80 * 1024 * 1024 * 1024,
+                vram_measured: true,
+                backend: Some("NVML".into()),
             }]);
         }
         futs.push(spawn_node_daemon(cfg));

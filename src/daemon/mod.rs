@@ -3557,8 +3557,16 @@ pub fn build_daemon_router(state: Arc<DaemonState>) -> Router {
                 .post(compute_econ::api_compute_gpu_run),
         )
         .push(
+            Router::with_path("/api/v1/compute/gpu/map")
+                .post(compute_econ::api_compute_gpu_map),
+        )
+        .push(
             Router::with_path("/api/v1/compute/wasm/shm-run")
                 .post(compute_econ::api_compute_wasm_shm_run),
+        )
+        .push(
+            Router::with_path("/api/v1/compute/wasm/shm-run/raw")
+                .post(compute_econ::api_compute_wasm_shm_run_raw),
         )
         .push(
             Router::with_path("/api/v1/plugins")
@@ -4260,8 +4268,19 @@ pub async fn spawn_node_daemon(cfg: NodeDaemonConfig) -> Result<SpawnedDaemonHan
             cfg.data_dir.join("shards"),
         )),
         #[cfg(feature = "runtime-wasm")]
-        plugins: Arc::new(crate::execution::plugins::WasmPluginRegistry::new()),
+        plugins: Arc::new(crate::execution::plugins::WasmPluginRegistry::with_persistence(
+            cfg.data_dir.join("plugins_manifest.json"),
+        )),
     });
+
+    // Durably restore previously installed signed WASM plugins from `plugins_manifest.json` + CAS
+    #[cfg(feature = "runtime-wasm")]
+    if let Err(e) = state.plugins.restore_from_cas(&state.cas).await {
+        eprintln!(
+            "[nexus-daemon:{}] Warning: failed restoring persisted WASM plugins on startup: {}",
+            state.node_id, e
+        );
+    }
 
     // Best-effort background publication of local WireGuard PQ overlay metadata into OpenRaft
     // once a leader is elected (holds a Weak ref AND handle is aborted on shutdown so `state.db`

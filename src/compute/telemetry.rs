@@ -2,11 +2,21 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use sysinfo::{Disks, System};
 
+fn default_vram_measured() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GpuInfo {
     pub name: String,
     pub vram_total: u64,
     pub vram_free: u64,
+    /// `true` when reported by hardware telemetry (NVML/`nvidia-smi`); `false` when derived from
+    /// portable `wgpu` adapter buffer-binding limits (honestly marked as upper-bound estimate).
+    #[serde(default = "default_vram_measured")]
+    pub vram_measured: bool,
+    #[serde(default)]
+    pub backend: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +75,8 @@ impl NodeResources {
                             name,
                             vram_total: mem.0,
                             vram_free: mem.1,
+                            vram_measured: true,
+                            backend: Some("NVML".to_string()),
                         });
                     }
                 }
@@ -95,6 +107,8 @@ impl NodeResources {
                                     name: parts[0].to_string(),
                                     vram_total: total_mb.saturating_mul(1024 * 1024),
                                     vram_free: free_mb.saturating_mul(1024 * 1024),
+                                    vram_measured: true,
+                                    backend: Some("nvidia-smi".to_string()),
                                 });
                             }
                         }

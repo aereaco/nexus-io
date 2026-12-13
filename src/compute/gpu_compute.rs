@@ -277,6 +277,9 @@ pub fn discover_wgpu_gpu_info() -> Vec<crate::compute::telemetry::GpuInfo> {
             name: format!("{} ({})", a.name, a.backend),
             vram_total: a.estimated_vram_bytes,
             vram_free: a.estimated_vram_bytes,
+            // Explicitly mark wgpu buffer-limit estimate as unmeasured (not live OS free-VRAM counter!)
+            vram_measured: false,
+            backend: Some(a.backend),
         });
     }
     out

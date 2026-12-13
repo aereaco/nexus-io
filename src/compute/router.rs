@@ -275,6 +275,8 @@ mod tests {
                     name: "NVIDIA RTX 4090".into(),
                     vram_total: 24 * 1024 * 1024 * 1024,
                     vram_free: 20 * 1024 * 1024 * 1024,
+                    vram_measured: true,
+                    backend: Some("NVML".into()),
                 }],
                 is_green: true,
                 labels: BTreeMap::from([

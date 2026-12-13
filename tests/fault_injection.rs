@@ -1160,6 +1160,8 @@ async fn two_node_live_p2p_mesh_gossip_blob_hydration_and_remote_cell_dispatch()
                 name: "NVIDIA RTX 4090".into(),
                 vram_total: 24 * 1024 * 1024 * 1024,
                 vram_free: 22 * 1024 * 1024 * 1024,
+                vram_measured: true,
+                backend: Some("NVML".into()),
             }],
             is_green: true,
             labels: BTreeMap::from([("region".into(), "us-west".into())]),

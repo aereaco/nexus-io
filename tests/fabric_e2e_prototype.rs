@@ -1104,6 +1104,8 @@ async fn slice3_and_4_cpu_gpu_compute_pool_parallel_wasm_real_inference_and_econ
                 name: "NVIDIA RTX 4090".into(),
                 vram_total: 24576 * 1024 * 1024,
                 vram_free: 24576 * 1024 * 1024,
+                vram_measured: true,
+                backend: Some("NVML".into()),
             }]);
             cfg.inference_endpoint = Some(format!("http://127.0.0.1:{}", gpu_infer_port));
             cfg.node_labels.insert("tier".into(), "gpu-ai".into());

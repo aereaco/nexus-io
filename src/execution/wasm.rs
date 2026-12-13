@@ -100,29 +100,25 @@ pub fn execute_wasm_shared_memory_zero_copy(
         .map_err(|e| anyhow!("Wasm shared-memory module compilation failed: {}", e))?;
 
     // Compute required 64 KiB Wasm pages for input/output window within ceiling.
-    let max_pages = (max_memory_mb.max(1) * 16).max(4);
+    let max_pages = (max_memory_mb.max(1) * 16).max(1);
     let needed_pages = (((input.len() + 4096) + 65535) / 65536).max(1) as u32;
     if needed_pages > max_pages {
         anyhow::bail!(
-            "Input payload ({} bytes) exceeds shared-memory ceiling ({} MiB)",
+            "Input payload ({} bytes) exceeds shared-memory ceiling ({} MiB / {} pages)",
             input.len(),
-            max_memory_mb
+            max_memory_mb,
+            max_pages
         );
     }
 
-    // Match imported shared memory's declared minimum/maximum if present, bounded by `max_pages`.
+    // Strictly enforce ceiling: REJECT any module requesting more minimum shared pages than `max_pages`!
     let (min_p, max_p) = module
         .imports()
         .find_map(|imp| {
             if imp.module() == "env" && imp.name() == "memory" {
                 if let wasmtime::ExternType::Memory(mt) = imp.ty() {
                     if mt.is_shared() {
-                        let min = (mt.minimum() as u32).max(needed_pages);
-                        let max = mt
-                            .maximum()
-                            .map(|m| (m as u32).min(max_pages).max(min))
-                            .unwrap_or(max_pages.max(min));
-                        return Some((min, max));
+                        return Some((mt.minimum(), mt.maximum()));
                     }
                 }
             }
@@ -132,7 +128,37 @@ pub fn execute_wasm_shared_memory_zero_copy(
             anyhow!("Wasm module does not import shared memory at (\"env\", \"memory\")")
         })?;
 
-    let mem_ty = MemoryType::shared(min_p, max_p)
+    if min_p > max_pages as u64 {
+        anyhow::bail!(
+            "Wasm module rejected: declared shared memory minimum ({} pages) exceeds configured limit ({} pages / {} MiB)",
+            min_p,
+            max_pages,
+            max_memory_mb
+        );
+    }
+    if let Some(decl_max) = max_p {
+        if decl_max < needed_pages as u64 {
+            anyhow::bail!(
+                "Wasm module rejected: declared shared memory maximum ({} pages) is smaller than required input ({} pages)",
+                decl_max,
+                needed_pages
+            );
+        }
+    }
+    let alloc_min = (min_p as u32).max(needed_pages);
+    let alloc_max = max_p
+        .map(|m| (m as u32).min(max_pages))
+        .unwrap_or(max_pages);
+    if alloc_min > alloc_max || alloc_max > max_pages {
+        anyhow::bail!(
+            "Wasm module rejected: shared memory bounds ({}..={}) exceed ceiling {}",
+            alloc_min,
+            alloc_max,
+            max_pages
+        );
+    }
+
+    let mem_ty = MemoryType::shared(alloc_min, alloc_max)
         .map_err(|e| anyhow!("Invalid SharedMemory MemoryType: {}", e))?;
     let shared_mem = SharedMemory::new(&engine, mem_ty)
         .map_err(|e| anyhow!("Failed to allocate Wasmtime SharedMemory: {}", e))?;
@@ -157,7 +183,7 @@ pub fn execute_wasm_shared_memory_zero_copy(
     }
 
     let limits = StoreLimitsBuilder::new()
-        .memory_size((max_p as usize).saturating_mul(65536))
+        .memory_size((alloc_max as usize).saturating_mul(65536))
         .instances(4)
         .build();
     let mut store = Store::new(&engine, WasmInstanceState { limits });

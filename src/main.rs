@@ -689,6 +689,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             name,
                             vram_total: vram_bytes,
                             vram_free: vram_bytes,
+                            vram_measured: false,
+                            backend: Some("operator-override".to_string()),
                         }]);
                     }
                     cfg.inference_endpoint =

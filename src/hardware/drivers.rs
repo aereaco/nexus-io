@@ -2063,6 +2063,191 @@ pub mod camera {
         out
     }
 
+    #[cfg(target_os = "windows")]
+    #[link(name = "user32")]
+    extern "system" {
+        fn SendMessageW(
+            hwnd: *mut std::ffi::c_void,
+            msg: u32,
+            wparam: usize,
+            lparam: isize,
+        ) -> isize;
+        fn DestroyWindow(hwnd: *mut std::ffi::c_void) -> i32;
+    }
+
+    #[cfg(target_os = "windows")]
+    #[repr(C)]
+    struct VideoHdr {
+        lp_data: *mut u8,
+        dw_buffer_length: u32,
+        dw_bytes_used: u32,
+        dw_time_captured: u32,
+        dw_user: usize,
+        dw_flags: u32,
+        dw_reserved: [usize; 4],
+    }
+
+    #[cfg(target_os = "windows")]
+    static WIN_CAM_LATEST_FRAME: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+
+    #[cfg(target_os = "windows")]
+    unsafe extern "system" fn win_cam_frame_callback(
+        _hwnd: *mut std::ffi::c_void,
+        vhdr: *mut VideoHdr,
+    ) -> isize {
+        if !vhdr.is_null() {
+            let hdr = &*vhdr;
+            if !hdr.lp_data.is_null() && hdr.dw_bytes_used > 0 {
+                let len = (hdr.dw_bytes_used as usize).min(hdr.dw_buffer_length as usize);
+                let bytes = std::slice::from_raw_parts(hdr.lp_data as *const u8, len);
+                if let Ok(mut slot) = WIN_CAM_LATEST_FRAME.lock() {
+                    slot.clear();
+                    slot.extend_from_slice(bytes);
+                }
+            }
+        }
+        1
+    }
+
+    /// Real Windows camera capture driver using dynamic `avicap32.dll` (`capCreateCaptureWindowW`)
+    /// + `WM_CAP_DRIVER_CONNECT` + `WM_CAP_SET_CALLBACK_FRAME` + `WM_CAP_GRAB_FRAME_NOSTOP`.
+    #[cfg(target_os = "windows")]
+    pub struct WindowsCameraCaptureDriver {
+        device_id: String,
+        hwnd: std::sync::atomic::AtomicUsize,
+        hmod: std::sync::atomic::AtomicUsize,
+    }
+
+    #[cfg(target_os = "windows")]
+    impl WindowsCameraCaptureDriver {
+        pub fn open(device_id: impl Into<String>, driver_index: u16) -> Result<Self, String> {
+            type CapCreateWinFn = unsafe extern "system" fn(
+                *const u16,
+                u32,
+                i32,
+                i32,
+                i32,
+                i32,
+                *mut std::ffi::c_void,
+                i32,
+            ) -> *mut std::ffi::c_void;
+            const WM_CAP_SET_CALLBACK_FRAME: u32 = 0x0405;
+            const WM_CAP_DRIVER_CONNECT: u32 = 0x040A;
+            const WM_CAP_DRIVER_DISCONNECT: u32 = 0x040B;
+
+            let hmod = unsafe { LoadLibraryA(b"avicap32.dll\0".as_ptr()) };
+            if hmod.is_null() {
+                return Err("avicap32.dll unavailable on this Windows host".into());
+            }
+            let proc = unsafe { GetProcAddress(hmod, b"capCreateCaptureWindowW\0".as_ptr()) };
+            if proc.is_null() {
+                unsafe { FreeLibrary(hmod) };
+                return Err("capCreateCaptureWindowW not exported by avicap32.dll".into());
+            }
+            let create_fn: CapCreateWinFn = unsafe { std::mem::transmute(proc) };
+            let title: Vec<u16> = "NexusCam\0".encode_utf16().collect();
+            let hwnd = unsafe { create_fn(title.as_ptr(), 0, 0, 0, 320, 240, std::ptr::null_mut(), 0) };
+            if hwnd.is_null() {
+                unsafe { FreeLibrary(hmod) };
+                return Err("capCreateCaptureWindowW returned NULL".into());
+            }
+            let connected = unsafe { SendMessageW(hwnd, WM_CAP_DRIVER_CONNECT, driver_index as usize, 0) };
+            if connected == 0 {
+                unsafe {
+                    DestroyWindow(hwnd);
+                    FreeLibrary(hmod);
+                }
+                return Err(format!("WM_CAP_DRIVER_CONNECT({}) failed", driver_index));
+            }
+            let cb_ok = unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_CAP_SET_CALLBACK_FRAME,
+                    0,
+                    win_cam_frame_callback as *const () as usize as isize,
+                )
+            };
+            if cb_ok == 0 {
+                unsafe {
+                    SendMessageW(hwnd, WM_CAP_DRIVER_DISCONNECT, 0, 0);
+                    DestroyWindow(hwnd);
+                    FreeLibrary(hmod);
+                }
+                return Err("WM_CAP_SET_CALLBACK_FRAME failed".into());
+            }
+            Ok(Self {
+                device_id: device_id.into(),
+                hwnd: std::sync::atomic::AtomicUsize::new(hwnd as usize),
+                hmod: std::sync::atomic::AtomicUsize::new(hmod as usize),
+            })
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    impl super::PhysicalDeviceSession for WindowsCameraCaptureDriver {
+        fn device_id(&self) -> &str {
+            &self.device_id
+        }
+        fn driver_name(&self) -> &'static str {
+            "windows-avicap32-capture"
+        }
+        fn write_frame(
+            &self,
+            _kind: crate::hardware::fabric::DeviceFrameKind,
+            _payload: &[u8],
+        ) -> Result<usize, super::DriverWriteError> {
+            Err(super::DriverWriteError::PreWrite(
+                "WindowsCameraCaptureDriver is capture-only".into(),
+            ))
+        }
+        fn read_frame(&self, dst: &mut [u8]) -> Result<usize, String> {
+            use std::sync::atomic::Ordering;
+            const WM_CAP_GRAB_FRAME_NOSTOP: u32 = 0x043D;
+            let hwnd = self.hwnd.load(Ordering::Acquire) as *mut std::ffi::c_void;
+            if hwnd.is_null() {
+                return Err("Windows camera capture closed".into());
+            }
+            let ok = unsafe { SendMessageW(hwnd, WM_CAP_GRAB_FRAME_NOSTOP, 0, 0) };
+            if ok == 0 {
+                return Ok(0);
+            }
+            let mut slot = WIN_CAM_LATEST_FRAME
+                .lock()
+                .map_err(|_| "Windows camera frame lock poisoned".to_string())?;
+            let n = slot.len().min(dst.len());
+            if n > 0 {
+                dst[..n].copy_from_slice(&slot[..n]);
+                slot.clear();
+            }
+            Ok(n)
+        }
+        fn close(&self) {
+            use std::sync::atomic::Ordering;
+            const WM_CAP_SET_CALLBACK_FRAME: u32 = 0x0405;
+            const WM_CAP_DRIVER_DISCONNECT: u32 = 0x040B;
+            let hwnd = self.hwnd.swap(0, Ordering::AcqRel) as *mut std::ffi::c_void;
+            if !hwnd.is_null() {
+                unsafe {
+                    SendMessageW(hwnd, WM_CAP_SET_CALLBACK_FRAME, 0, 0);
+                    SendMessageW(hwnd, WM_CAP_DRIVER_DISCONNECT, 0, 0);
+                    DestroyWindow(hwnd);
+                }
+            }
+            let hmod = self.hmod.swap(0, Ordering::AcqRel) as *mut std::ffi::c_void;
+            if !hmod.is_null() {
+                unsafe { FreeLibrary(hmod) };
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    impl Drop for WindowsCameraCaptureDriver {
+        fn drop(&mut self) {
+            use super::PhysicalDeviceSession;
+            self.close();
+        }
+    }
+
     #[cfg(target_os = "linux")]
     pub fn probe_local_cameras() -> Vec<HardwareDevice> {
         let mut out = Vec::new();
@@ -2410,10 +2595,29 @@ pub mod ble_gatt {
     pub const ATT_OP_WRITE_REQ: u8 = 0x12;
     pub const ATT_OP_WRITE_RSP: u8 = 0x13;
     pub const ATT_OP_HANDLE_VALUE_NTF: u8 = 0x1B;
+    pub const ATT_OP_HANDLE_VALUE_IND: u8 = 0x1D;
+    pub const ATT_OP_HANDLE_VALUE_CFM: u8 = 0x1E;
     pub const ATT_OP_WRITE_CMD: u8 = 0x52;
 
     pub const GATT_PRIMARY_SERVICE_UUID: u16 = 0x2800;
     pub const GATT_CHARACTERISTIC_UUID: u16 = 0x2803;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct GattServiceRecord {
+        pub start_handle: u16,
+        pub end_handle: u16,
+        /// 2-byte (16-bit) or 16-byte (128-bit) little-endian Bluetooth UUID bytes.
+        pub uuid_bytes: Vec<u8>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct GattCharacteristicRecord {
+        pub decl_handle: u16,
+        pub properties: u8,
+        pub value_handle: u16,
+        /// 2-byte (16-bit) or 16-byte (128-bit) little-endian Bluetooth UUID bytes.
+        pub uuid_bytes: Vec<u8>,
+    }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum AttPdu {
@@ -2432,9 +2636,15 @@ pub mod ble_gatt {
             start_handle: u16,
             end_handle: u16,
         },
+        DiscoverPrimaryServicesResponse {
+            services: Vec<GattServiceRecord>,
+        },
         DiscoverCharacteristicsRequest {
             start_handle: u16,
             end_handle: u16,
+        },
+        DiscoverCharacteristicsResponse {
+            characteristics: Vec<GattCharacteristicRecord>,
         },
         ReadCharacteristicRequest {
             handle: u16,
@@ -2452,6 +2662,11 @@ pub mod ble_gatt {
             handle: u16,
             value: Vec<u8>,
         },
+        HandleValueIndication {
+            handle: u16,
+            value: Vec<u8>,
+        },
+        HandleValueConfirmation,
     }
 
     impl AttPdu {
@@ -2482,6 +2697,19 @@ pub mod ble_gatt {
                     let u = GATT_PRIMARY_SERVICE_UUID.to_le_bytes();
                     vec![ATT_OP_READ_BY_GROUP_TYPE_REQ, s[0], s[1], e[0], e[1], u[0], u[1]]
                 }
+                Self::DiscoverPrimaryServicesResponse { services } => {
+                    let uuid_len = services.first().map(|s| s.uuid_bytes.len()).unwrap_or(2);
+                    let entry_len = (4 + uuid_len) as u8;
+                    let mut out = Vec::with_capacity(2 + services.len() * (entry_len as usize));
+                    out.push(ATT_OP_READ_BY_GROUP_TYPE_RSP);
+                    out.push(entry_len);
+                    for s in services {
+                        out.extend_from_slice(&s.start_handle.to_le_bytes());
+                        out.extend_from_slice(&s.end_handle.to_le_bytes());
+                        out.extend_from_slice(&s.uuid_bytes[..uuid_len.min(s.uuid_bytes.len())]);
+                    }
+                    out
+                }
                 Self::DiscoverCharacteristicsRequest {
                     start_handle,
                     end_handle,
@@ -2490,6 +2718,21 @@ pub mod ble_gatt {
                     let e = end_handle.to_le_bytes();
                     let u = GATT_CHARACTERISTIC_UUID.to_le_bytes();
                     vec![ATT_OP_READ_BY_TYPE_REQ, s[0], s[1], e[0], e[1], u[0], u[1]]
+                }
+                Self::DiscoverCharacteristicsResponse { characteristics } => {
+                    let uuid_len = characteristics.first().map(|c| c.uuid_bytes.len()).unwrap_or(2);
+                    let entry_len = (5 + uuid_len) as u8;
+                    let mut out =
+                        Vec::with_capacity(2 + characteristics.len() * (entry_len as usize));
+                    out.push(ATT_OP_READ_BY_TYPE_RSP);
+                    out.push(entry_len);
+                    for c in characteristics {
+                        out.extend_from_slice(&c.decl_handle.to_le_bytes());
+                        out.push(c.properties);
+                        out.extend_from_slice(&c.value_handle.to_le_bytes());
+                        out.extend_from_slice(&c.uuid_bytes[..uuid_len.min(c.uuid_bytes.len())]);
+                    }
+                    out
                 }
                 Self::ReadCharacteristicRequest { handle } => {
                     let h = handle.to_le_bytes();
@@ -2526,6 +2769,15 @@ pub mod ble_gatt {
                     out.extend_from_slice(value);
                     out
                 }
+                Self::HandleValueIndication { handle, value } => {
+                    let h = handle.to_le_bytes();
+                    let mut out = Vec::with_capacity(3 + value.len());
+                    out.push(ATT_OP_HANDLE_VALUE_IND);
+                    out.extend_from_slice(&h);
+                    out.extend_from_slice(value);
+                    out
+                }
+                Self::HandleValueConfirmation => vec![ATT_OP_HANDLE_VALUE_CFM],
             }
         }
 
@@ -2551,11 +2803,42 @@ pub mod ble_gatt {
                         end_handle: u16::from_le_bytes([raw[3], raw[4]]),
                     })
                 }
+                ATT_OP_READ_BY_GROUP_TYPE_RSP if raw.len() >= 2 => {
+                    let entry_len = raw[1] as usize;
+                    if entry_len < 6 || (raw.len() - 2) % entry_len != 0 {
+                        return Err("Malformed ATT READ_BY_GROUP_TYPE_RSP length".into());
+                    }
+                    let mut services = Vec::new();
+                    for chunk in raw[2..].chunks_exact(entry_len) {
+                        services.push(GattServiceRecord {
+                            start_handle: u16::from_le_bytes([chunk[0], chunk[1]]),
+                            end_handle: u16::from_le_bytes([chunk[2], chunk[3]]),
+                            uuid_bytes: chunk[4..].to_vec(),
+                        });
+                    }
+                    Ok(Self::DiscoverPrimaryServicesResponse { services })
+                }
                 ATT_OP_READ_BY_TYPE_REQ if raw.len() >= 7 => {
                     Ok(Self::DiscoverCharacteristicsRequest {
                         start_handle: u16::from_le_bytes([raw[1], raw[2]]),
                         end_handle: u16::from_le_bytes([raw[3], raw[4]]),
                     })
+                }
+                ATT_OP_READ_BY_TYPE_RSP if raw.len() >= 2 => {
+                    let entry_len = raw[1] as usize;
+                    if entry_len < 7 || (raw.len() - 2) % entry_len != 0 {
+                        return Err("Malformed ATT READ_BY_TYPE_RSP length".into());
+                    }
+                    let mut characteristics = Vec::new();
+                    for chunk in raw[2..].chunks_exact(entry_len) {
+                        characteristics.push(GattCharacteristicRecord {
+                            decl_handle: u16::from_le_bytes([chunk[0], chunk[1]]),
+                            properties: chunk[2],
+                            value_handle: u16::from_le_bytes([chunk[3], chunk[4]]),
+                            uuid_bytes: chunk[5..].to_vec(),
+                        });
+                    }
+                    Ok(Self::DiscoverCharacteristicsResponse { characteristics })
                 }
                 ATT_OP_READ_REQ if raw.len() == 3 => Ok(Self::ReadCharacteristicRequest {
                     handle: u16::from_le_bytes([raw[1], raw[2]]),
@@ -2578,6 +2861,11 @@ pub mod ble_gatt {
                     handle: u16::from_le_bytes([raw[1], raw[2]]),
                     value: raw[3..].to_vec(),
                 }),
+                ATT_OP_HANDLE_VALUE_IND if raw.len() >= 3 => Ok(Self::HandleValueIndication {
+                    handle: u16::from_le_bytes([raw[1], raw[2]]),
+                    value: raw[3..].to_vec(),
+                }),
+                ATT_OP_HANDLE_VALUE_CFM if raw.len() == 1 => Ok(Self::HandleValueConfirmation),
                 other => Err(format!("Unsupported/malformed ATT opcode 0x{:02x}", other)),
             }
         }
@@ -2753,9 +3041,24 @@ pub mod ble_gatt {
                     start_handle: 0x0001,
                     end_handle: 0xFFFF,
                 },
+                AttPdu::DiscoverPrimaryServicesResponse {
+                    services: vec![GattServiceRecord {
+                        start_handle: 0x0001,
+                        end_handle: 0x000F,
+                        uuid_bytes: vec![0x0D, 0x18], // Heart Rate Service 0x180D
+                    }],
+                },
                 AttPdu::DiscoverCharacteristicsRequest {
                     start_handle: 0x0010,
                     end_handle: 0x0020,
+                },
+                AttPdu::DiscoverCharacteristicsResponse {
+                    characteristics: vec![GattCharacteristicRecord {
+                        decl_handle: 0x0011,
+                        properties: 0x12, // Read + Notify
+                        value_handle: 0x0012,
+                        uuid_bytes: vec![0x37, 0x2A], // Heart Rate Measurement 0x2A37
+                    }],
                 },
                 AttPdu::ReadCharacteristicRequest { handle: 0x0012 },
                 AttPdu::ReadCharacteristicResponse {
@@ -2776,6 +3079,11 @@ pub mod ble_gatt {
                     handle: 0x0018,
                     value: vec![0x11, 0x22, 0x33],
                 },
+                AttPdu::HandleValueIndication {
+                    handle: 0x0019,
+                    value: vec![0x44, 0x55],
+                },
+                AttPdu::HandleValueConfirmation,
                 AttPdu::ErrorResponse {
                     req_opcode: ATT_OP_READ_REQ,
                     handle: 0x0012,
