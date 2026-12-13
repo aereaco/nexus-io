@@ -2378,7 +2378,7 @@ pub mod camera {
                 _pad1: u32,
             }
             extern "C" {
-                fn open(path: *const i8, oflag: c_int, ...) -> c_int;
+                fn open(path: *const std::ffi::c_char, oflag: c_int, ...) -> c_int;
                 fn close(fd: c_int) -> c_int;
                 fn ioctl(fd: c_int, req: c_ulong, ...) -> c_int;
                 fn mmap(
