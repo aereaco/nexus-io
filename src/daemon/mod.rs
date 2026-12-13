@@ -3323,6 +3323,7 @@ pub struct SpawnedDaemonHandle {
     bootstrap_task: tokio::task::JoinHandle<()>,
     reconciler_task: tokio::task::JoinHandle<()>,
     health_task: tokio::task::JoinHandle<()>,
+    overlay_task: tokio::task::JoinHandle<()>,
     pgwire_task: Option<tokio::task::JoinHandle<()>>,
     mysqlwire_task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -3337,6 +3338,7 @@ impl SpawnedDaemonHandle {
             t.abort();
             let _ = tokio::time::timeout(Duration::from_millis(250), t).await;
         }
+        self.overlay_task.abort();
         self.health_task.abort();
         self.reconciler_task.abort();
         self.bootstrap_task.abort();
@@ -3350,6 +3352,7 @@ impl SpawnedDaemonHandle {
             http_abort.abort();
         }
         self.mesh_task.abort();
+        let _ = tokio::time::timeout(Duration::from_millis(500), self.overlay_task).await;
         let _ = tokio::time::timeout(Duration::from_millis(500), self.health_task).await;
         let _ = tokio::time::timeout(Duration::from_millis(500), self.reconciler_task).await;
         let _ = tokio::time::timeout(Duration::from_millis(500), self.bootstrap_task).await;
@@ -4227,12 +4230,16 @@ pub async fn spawn_node_daemon(cfg: NodeDaemonConfig) -> Result<SpawnedDaemonHan
     });
 
     // Best-effort background publication of local WireGuard PQ overlay metadata into OpenRaft
-    // once a leader is elected (never blocks startup!).
-    {
-        let st_ov = state.clone();
+    // once a leader is elected (holds a Weak ref AND handle is aborted on shutdown so `state.db`
+    // is never kept locked across fast restarts!).
+    let overlay_task = {
+        let st_ov_weak = Arc::downgrade(&state);
         tokio::spawn(async move {
             for _ in 0..40 {
                 tokio::time::sleep(Duration::from_millis(250)).await;
+                let Some(st_ov) = st_ov_weak.upgrade() else {
+                    break;
+                };
                 if st_ov
                     .openraft
                     .raft
@@ -4249,8 +4256,8 @@ pub async fn spawn_node_daemon(cfg: NodeDaemonConfig) -> Result<SpawnedDaemonHan
                     }
                 }
             }
-        });
-    }
+        })
+    };
 
     let reconciler_task = spawn_dispatch_reconciler(state.clone());
     let health_task = fabric::spawn_health_and_healing_worker(state.clone());
@@ -4322,6 +4329,7 @@ pub async fn spawn_node_daemon(cfg: NodeDaemonConfig) -> Result<SpawnedDaemonHan
         bootstrap_task,
         reconciler_task,
         health_task,
+        overlay_task,
         pgwire_task,
         mysqlwire_task,
     })
