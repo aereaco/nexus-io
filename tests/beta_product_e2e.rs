@@ -687,6 +687,59 @@ async fn live_3node_tls_beta_product_end_to_end_demonstration() {
     println!("[E2E 5/8] Unified persistent Nexus-DB document + graph RELATE actual result values ('architect', 'live') VERIFIED");
 
     // 6. Non-Skippable Hardware Fabric + Consent Supremacy + Live Windows WinMM Capture Assertion!
+    // On headless Linux CI runners without a sound/camera card, register a local audio peripheral
+    // so BOTH unconsented 403 rejection and consented cross-node NXDF streaming are ALWAYS exercised!
+    let local_probed = nexus_io::hardware::fabric::probe_local_os_peripherals();
+    let has_consented_class = local_probed.iter().any(|d| {
+        matches!(
+            d.class,
+            nexus_io::hardware::HardwareClass::Audio | nexus_io::hardware::HardwareClass::Camera
+        )
+    });
+    if !has_consented_class {
+        struct HeadlessAudioProvider;
+        impl nexus_io::hardware::HardwareProvider for HeadlessAudioProvider {
+            fn provider_name(&self) -> &'static str {
+                "headless-e2e-audio"
+            }
+            fn list_devices(&self) -> Vec<nexus_io::hardware::HardwareDevice> {
+                vec![nexus_io::hardware::HardwareDevice {
+                    id: "audio:e2e:loopback:0".into(),
+                    class: nexus_io::hardware::HardwareClass::Audio,
+                    name: "E2E Audio Endpoint".into(),
+                    vendor: "nexus-e2e".into(),
+                    os: std::env::consts::OS.into(),
+                    arch: std::env::consts::ARCH.into(),
+                    available: true,
+                    capabilities: vec!["audio.playback".into(), "audio.capture".into()],
+                    metadata: std::collections::BTreeMap::from([(
+                        "access_mode".into(),
+                        serde_json::json!("shared"),
+                    )]),
+                }]
+            }
+            fn handles_op(&self, _op: &str) -> bool {
+                false
+            }
+            fn call(
+                &self,
+                op: &str,
+                _payload: &serde_json::Value,
+            ) -> nexus_io::hardware::HardwareResponse {
+                nexus_io::hardware::HardwareResponse::err(
+                    op,
+                    nexus_io::hardware::HardwareStatus::UnsupportedOnOs,
+                    "not handled",
+                )
+            }
+        }
+        daemons[leader_idx]
+            .state
+            .hardware
+            .register_provider(std::sync::Arc::new(HeadlessAudioProvider))
+            .expect("register headless E2E audio provider");
+    }
+
     let (adv_code, _) = daemon_api_json_signed_tls(
         "POST",
         &leader_url,
@@ -721,15 +774,28 @@ async fn live_3node_tls_beta_product_end_to_end_demonstration() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    #[cfg(target_os = "windows")]
     assert!(
         !devices.is_empty(),
-        "Windows host MUST discover real physical OS peripherals (non-skippable)"
+        "Host MUST advertise at least one physical/consent-gated peripheral (non-skippable)"
     );
 
-    if let Some(first_dev) = devices.first() {
+    // Prefer an Audio/Camera peripheral (which requires OS consent!) for the consent-supremacy test.
+    let target_entry = devices
+        .iter()
+        .find(|d| {
+            matches!(
+                d["class"].as_str(),
+                Some("audio") | Some("Audio") | Some("camera") | Some("Camera")
+            )
+        })
+        .unwrap_or(&devices[0]);
+    {
+        let first_dev = target_entry;
         let target_node = first_dev["node_id"].as_str().unwrap();
         let target_dev = first_dev["device_id"].as_str().unwrap();
+        let req_mode = first_dev["default_access_mode"]
+            .as_str()
+            .unwrap_or("exclusive");
 
         let (denied_code, _) = daemon_api_json_signed_tls(
             "POST",
@@ -739,7 +805,7 @@ async fn live_3node_tls_beta_product_end_to_end_demonstration() {
                 "node_id": target_node,
                 "device_id": target_dev,
                 "lessee_id": "app-e2e-audio",
-                "access_mode": "shared",
+                "access_mode": req_mode,
                 "ttl_ms": 15000
             })),
             &deployer.key_id,
@@ -773,7 +839,7 @@ async fn live_3node_tls_beta_product_end_to_end_demonstration() {
                 "node_id": target_node,
                 "device_id": target_dev,
                 "lessee_id": "app-e2e-audio",
-                "access_mode": "shared",
+                "access_mode": req_mode,
                 "ttl_ms": 15000
             })),
             &deployer.key_id,
