@@ -1,0 +1,1525 @@
+//! Operational WireGuard L3 Data Plane (`boringtun` + OS TUN adapters).
+//!
+//! Architectural invariants:
+//! - Single Rust `boringtun::noise::Tunn` packet engine shared across Linux (`/dev/net/tun`),
+//!   Windows (`wintun-bindings`), and (Stage 4) Android (`VpnService` TUN fd).
+//! - Explicit O(1) packet demultiplexing:
+//!   - Every incoming UDP datagram passes through `RateLimiter::verify_packet()` FIRST (MAC1 check +
+//!     MAC2 cookie challenge under load) before any Diffie-Hellman computation to prevent CPU exhaustion.
+//!   - `HandshakeInit` (type 1): `parse_handshake_anon()` extracts initiator's 32-byte static pubkey
+//!     -> O(1) lookup in `slot_by_pubkey` (unknown/revoked peers dropped immediately).
+//!   - `HandshakeResponse` (type 2), `PacketCookieReply` (type 3), `PacketData` (type 4):
+//!     O(1) lookup by `receiver_idx >> 8` in `peers_by_slot`.
+//! - Strict cryptokey routing: decrypted inner IPv4/IPv6 packets MUST have a source address in the
+//!   authenticated peer's `allowed_ips` list (preventing IP spoofing across peers).
+//! - Explicit PSK rekey lifecycle: rotating a PQ PSK constructs a fresh `Tunn` with a new 24-bit
+//!   slot index, swaps it atomically, initiates a fresh Noise_IKpsk2 handshake, and only promotes
+//!   posture from `HybridPqPskPending` to `HybridPqPsk` once a live handshake completes after install.
+//! - Per-peer `/128` IPv6 ULA and `/32` IPv4 host routes ONLY (never a blanket `100.64.0.0/10` route).
+
+use anyhow::{anyhow, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::security::now_ms;
+use crate::storage::wireguard::WireGuardPqPosture;
+
+pub const WG_DEFAULT_UDP_PORT: u16 = 51820;
+pub const WG_TUN_MTU: u16 = 1280;
+pub const WG_SCRATCH_BUF_LEN: usize = 2048;
+
+/// Observable startup & runtime status of the local WireGuard overlay interface.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum OverlayInterfaceState {
+    Disabled,
+    Initializing,
+    Up {
+        interface_name: String,
+        overlay_ipv6: String,
+        overlay_ipv4: String,
+        udp_listen_port: u16,
+        backend: String,
+    },
+    Degraded {
+        reason: String,
+    },
+}
+
+/// Observable per-peer live WireGuard tunnel telemetry (distinct from static OpenRaft metadata).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WgPeerRuntimeStatus {
+    pub node_id: String,
+    pub wg_pubkey: String,
+    pub endpoint: Option<String>,
+    pub allowed_ips: Vec<String>,
+    pub state: String, // "disconnected" | "handshaking" | "connected"
+    pub tx_packets: u64,
+    pub rx_packets: u64,
+    pub tx_bytes: u64,
+    pub rx_bytes: u64,
+    pub last_rx_ms: u64,
+    pub last_handshake_ms: Option<u64>,
+    pub psk_epoch: u64,
+    pub pq_handshake_confirmed: bool,
+    pub pq_posture: WireGuardPqPosture,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WgDataplaneSnapshot {
+    pub interface_state: OverlayInterfaceState,
+    pub peers: Vec<WgPeerRuntimeStatus>,
+    pub rate_limited_packets: u64,
+    pub unknown_peer_drops: u64,
+    pub spoofed_src_drops: u64,
+}
+
+/// Extract source IP address from a raw IPv4 or IPv6 packet header (zero allocation).
+pub fn packet_src_ip(ip_packet: &[u8]) -> Option<IpAddr> {
+    if ip_packet.is_empty() {
+        return None;
+    }
+    match ip_packet[0] >> 4 {
+        4 if ip_packet.len() >= 20 => Some(IpAddr::V4(Ipv4Addr::new(
+            ip_packet[12],
+            ip_packet[13],
+            ip_packet[14],
+            ip_packet[15],
+        ))),
+        6 if ip_packet.len() >= 40 => {
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&ip_packet[8..24]);
+            Some(IpAddr::V6(Ipv6Addr::from(octets)))
+        }
+        _ => None,
+    }
+}
+
+/// Extract destination IP address from a raw IPv4 or IPv6 packet header (zero allocation).
+pub fn packet_dst_ip(ip_packet: &[u8]) -> Option<IpAddr> {
+    if ip_packet.is_empty() {
+        return None;
+    }
+    match ip_packet[0] >> 4 {
+        4 if ip_packet.len() >= 20 => Some(IpAddr::V4(Ipv4Addr::new(
+            ip_packet[16],
+            ip_packet[17],
+            ip_packet[18],
+            ip_packet[19],
+        ))),
+        6 if ip_packet.len() >= 40 => {
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&ip_packet[24..40]);
+            Some(IpAddr::V6(Ipv6Addr::from(octets)))
+        }
+        _ => None,
+    }
+}
+
+// =============================================================================
+// 1. Core `boringtun` Multi-Peer Packet Engine (Cross-Platform, Feature `net-vpn`)
+// =============================================================================
+
+#[cfg(feature = "net-vpn")]
+pub mod engine {
+    use super::*;
+    use base64::{engine::general_purpose, Engine as _};
+    use boringtun::noise::handshake::parse_handshake_anon;
+    use boringtun::noise::rate_limiter::RateLimiter;
+    use boringtun::noise::{Packet, Tunn, TunnResult};
+    use boringtun::x25519::{PublicKey, StaticSecret};
+    use crate::security::KemAlgorithm;
+
+    /// Desired peer specification synced from OpenRaft `overlay_peers` + PQ PSK state.
+    #[derive(Debug, Clone)]
+    pub struct WgPeerSpec {
+        pub node_id: String,
+        pub pubkey: [u8; 32],
+        pub allowed_ips: Vec<IpAddr>,
+        pub endpoint: Option<SocketAddr>,
+        pub preshared_key: Option<[u8; 32]>,
+        pub psk_epoch: u64,
+        pub kem_alg: Option<KemAlgorithm>,
+        pub rotated_at_ms: u64,
+    }
+
+    pub enum OutboundAction<'a> {
+        SendUdp { dst: SocketAddr, packet: &'a [u8] },
+        Drop,
+    }
+
+    pub enum InboundAction<'a> {
+        WriteToTun { packet: &'a [u8] },
+        SendUdp { dst: SocketAddr, packet: &'a [u8] },
+        Drop,
+    }
+
+    struct WgPeerSlot {
+        _slot_id: u32,
+        node_id: String,
+        pubkey: [u8; 32],
+        pubkey_b64: String,
+        allowed_ips: Vec<IpAddr>,
+        endpoint: Option<SocketAddr>,
+        tunn: Tunn,
+        preshared_key: Option<[u8; 32]>,
+        psk_epoch: u64,
+        kem_alg: Option<KemAlgorithm>,
+        psk_installed_at_ms: Option<u64>,
+        psk_installed_instant: Option<Instant>,
+        handshake_confirmed_at_ms: Option<u64>,
+        tx_packets: u64,
+        rx_packets: u64,
+        tx_bytes: u64,
+        rx_bytes: u64,
+        last_rx_ms: u64,
+        last_handshake_ms: Option<u64>,
+    }
+
+    impl WgPeerSlot {
+        fn current_posture(&self) -> WireGuardPqPosture {
+            match (self.preshared_key, self.kem_alg, self.psk_installed_at_ms) {
+                (Some(_), Some(alg), Some(rot_ms)) => {
+                    if let Some(conf_ms) = self.handshake_confirmed_at_ms {
+                        WireGuardPqPosture::HybridPqPsk {
+                            kem_alg: alg,
+                            psk_epoch: self.psk_epoch,
+                            rotated_at_ms: rot_ms,
+                            handshake_confirmed_at_ms: conf_ms,
+                        }
+                    } else {
+                        WireGuardPqPosture::HybridPqPskPending {
+                            kem_alg: alg,
+                            psk_epoch: self.psk_epoch,
+                            rotated_at_ms: rot_ms,
+                        }
+                    }
+                }
+                _ => WireGuardPqPosture::ClassicalOnly,
+            }
+        }
+
+        fn refresh_handshake_confirmation(&mut self) {
+            let (since_hs, _, _, _, _) = self.tunn.stats();
+            if let Some(age) = since_hs {
+                let now = now_ms();
+                self.last_handshake_ms = Some(now.saturating_sub(age.as_millis() as u64));
+                // Confirm PQ PSK active ONLY if a WireGuard Noise_IKpsk2 handshake completed
+                // AFTER this Tunn was instantiated with the PSK!
+                if self.preshared_key.is_some() && self.handshake_confirmed_at_ms.is_none() {
+                    if let Some(inst) = self.psk_installed_instant {
+                        if age <= inst.elapsed().saturating_add(Duration::from_millis(50)) {
+                            self.handshake_confirmed_at_ms = Some(now);
+                        }
+                    }
+                }
+            }
+        }
+
+        fn status(&self) -> WgPeerRuntimeStatus {
+            let connected = self
+                .tunn
+                .stats()
+                .0
+                .is_some_and(|age| age < Duration::from_secs(180));
+            let state = if connected {
+                "connected"
+            } else if self.endpoint.is_some() {
+                "handshaking"
+            } else {
+                "disconnected"
+            };
+            WgPeerRuntimeStatus {
+                node_id: self.node_id.clone(),
+                wg_pubkey: self.pubkey_b64.clone(),
+                endpoint: self.endpoint.map(|e| e.to_string()),
+                allowed_ips: self.allowed_ips.iter().map(|ip| ip.to_string()).collect(),
+                state: state.to_string(),
+                tx_packets: self.tx_packets,
+                rx_packets: self.rx_packets,
+                tx_bytes: self.tx_bytes,
+                rx_bytes: self.rx_bytes,
+                last_rx_ms: self.last_rx_ms,
+                last_handshake_ms: self.last_handshake_ms,
+                psk_epoch: self.psk_epoch,
+                pq_handshake_confirmed: self.handshake_confirmed_at_ms.is_some(),
+                pq_posture: self.current_posture(),
+            }
+        }
+    }
+
+    pub struct WgPacketEngine {
+        static_private: StaticSecret,
+        static_public: PublicKey,
+        rate_limiter: Arc<RateLimiter>,
+        peers_by_slot: BTreeMap<u32, WgPeerSlot>,
+        slot_by_pubkey: HashMap<[u8; 32], u32>,
+        slot_by_node_id: HashMap<String, u32>,
+        slot_by_ip: HashMap<IpAddr, u32>,
+        next_slot_id: u32,
+        last_rate_reset: Instant,
+        pub rate_limited_packets: u64,
+        pub unknown_peer_drops: u64,
+        pub spoofed_src_drops: u64,
+    }
+
+    impl WgPacketEngine {
+        pub fn new(static_private_bytes: [u8; 32], handshake_rate_limit_per_sec: u64) -> Self {
+            let static_private = StaticSecret::from(static_private_bytes);
+            let static_public = PublicKey::from(&static_private);
+            let rate_limiter = Arc::new(RateLimiter::new(
+                &static_public,
+                handshake_rate_limit_per_sec.max(10),
+            ));
+            Self {
+                static_private,
+                static_public,
+                rate_limiter,
+                peers_by_slot: BTreeMap::new(),
+                slot_by_pubkey: HashMap::new(),
+                slot_by_node_id: HashMap::new(),
+                slot_by_ip: HashMap::new(),
+                next_slot_id: 1,
+                last_rate_reset: Instant::now(),
+                rate_limited_packets: 0,
+                unknown_peer_drops: 0,
+                spoofed_src_drops: 0,
+            }
+        }
+
+        pub fn public_key_bytes(&self) -> [u8; 32] {
+            *self.static_public.as_bytes()
+        }
+
+        fn alloc_slot_id(&mut self) -> u32 {
+            // BoringTun encodes peer index into upper 24 bits (`index << 8`)
+            let mut id = self.next_slot_id;
+            loop {
+                id = if id >= 0x00FF_FFFE { 1 } else { id + 1 };
+                if !self.peers_by_slot.contains_key(&id) {
+                    self.next_slot_id = id;
+                    return id;
+                }
+            }
+        }
+
+        /// Add, update, or explicitly rekey a peer. Returns `true` if a new `Tunn` was created
+        /// (new peer or rotated PSK/pubkey) and the caller should initiate a fresh handshake.
+        pub fn upsert_peer(&mut self, spec: WgPeerSpec) -> Result<bool> {
+            // If peer already exists with identical pubkey and identical PSK, update endpoint/routes in-place!
+            if let Some(&existing_slot) = self.slot_by_node_id.get(&spec.node_id) {
+                let same_crypto = self.peers_by_slot.get(&existing_slot).is_some_and(|p| {
+                    p.pubkey == spec.pubkey
+                        && p.preshared_key == spec.preshared_key
+                        && p.psk_epoch == spec.psk_epoch
+                });
+                if same_crypto {
+                    let old_ips = self
+                        .peers_by_slot
+                        .get(&existing_slot)
+                        .map(|p| p.allowed_ips.clone())
+                        .unwrap_or_default();
+                    for ip in old_ips {
+                        if self.slot_by_ip.get(&ip) == Some(&existing_slot) {
+                            self.slot_by_ip.remove(&ip);
+                        }
+                    }
+                    if let Some(p) = self.peers_by_slot.get_mut(&existing_slot) {
+                        if spec.endpoint.is_some() {
+                            p.endpoint = spec.endpoint;
+                        }
+                        p.allowed_ips = spec.allowed_ips.clone();
+                    }
+                    for ip in &spec.allowed_ips {
+                        self.slot_by_ip.insert(*ip, existing_slot);
+                    }
+                    return Ok(false);
+                }
+                // Pubkey or PSK changed -> explicitly tear down old slot & construct fresh Tunn with new index!
+                let preserved_ep = self
+                    .peers_by_slot
+                    .get(&existing_slot)
+                    .and_then(|p| p.endpoint);
+                let _ = self.remove_peer(&spec.node_id);
+                let mut updated = spec;
+                if updated.endpoint.is_none() {
+                    updated.endpoint = preserved_ep;
+                }
+                return self.insert_fresh_peer(updated).map(|_| true);
+            }
+            self.insert_fresh_peer(spec).map(|_| true)
+        }
+
+        fn insert_fresh_peer(&mut self, spec: WgPeerSpec) -> Result<u32> {
+            let slot_id = self.alloc_slot_id();
+            let peer_pub = PublicKey::from(spec.pubkey);
+            let tunn = Tunn::new(
+                self.static_private.clone(),
+                peer_pub,
+                spec.preshared_key,
+                Some(25),
+                slot_id,
+                Some(self.rate_limiter.clone()),
+            );
+            let psk_installed_at_ms = spec.preshared_key.map(|_| {
+                if spec.rotated_at_ms > 0 {
+                    spec.rotated_at_ms
+                } else {
+                    now_ms()
+                }
+            });
+            let psk_installed_instant = spec.preshared_key.map(|_| Instant::now());
+            let slot = WgPeerSlot {
+                _slot_id: slot_id,
+                node_id: spec.node_id.clone(),
+                pubkey: spec.pubkey,
+                pubkey_b64: general_purpose::STANDARD.encode(spec.pubkey),
+                allowed_ips: spec.allowed_ips.clone(),
+                endpoint: spec.endpoint,
+                tunn,
+                preshared_key: spec.preshared_key,
+                psk_epoch: spec.psk_epoch,
+                kem_alg: spec.kem_alg,
+                psk_installed_at_ms,
+                psk_installed_instant,
+                handshake_confirmed_at_ms: None,
+                tx_packets: 0,
+                rx_packets: 0,
+                tx_bytes: 0,
+                rx_bytes: 0,
+                last_rx_ms: 0,
+                last_handshake_ms: None,
+            };
+            self.slot_by_node_id.insert(spec.node_id, slot_id);
+            self.slot_by_pubkey.insert(spec.pubkey, slot_id);
+            for ip in &spec.allowed_ips {
+                self.slot_by_ip.insert(*ip, slot_id);
+            }
+            self.peers_by_slot.insert(slot_id, slot);
+            Ok(slot_id)
+        }
+
+        /// Immediately evict a peer (e.g. on OpenRaft key revocation).
+        pub fn remove_peer(&mut self, node_id: &str) -> bool {
+            let Some(slot_id) = self.slot_by_node_id.remove(node_id) else {
+                return false;
+            };
+            if let Some(peer) = self.peers_by_slot.remove(&slot_id) {
+                self.slot_by_pubkey.remove(&peer.pubkey);
+                for ip in &peer.allowed_ips {
+                    if self.slot_by_ip.get(ip) == Some(&slot_id) {
+                        self.slot_by_ip.remove(ip);
+                    }
+                }
+                true
+            } else {
+                false
+            }
+        }
+
+        /// Format an explicit Noise_IKpsk2 Handshake Initiation for `node_id`.
+        pub fn format_handshake_for_peer<'a>(
+            &mut self,
+            node_id: &str,
+            scratch: &'a mut [u8],
+        ) -> Option<(SocketAddr, &'a [u8])> {
+            let &slot_id = self.slot_by_node_id.get(node_id)?;
+            let peer = self.peers_by_slot.get_mut(&slot_id)?;
+            let dst = peer.endpoint?;
+            match peer.tunn.format_handshake_initiation(scratch, true) {
+                TunnResult::WriteToNetwork(pkt) => Some((dst, pkt)),
+                _ => None,
+            }
+        }
+
+        /// Encapsulate an outbound IPv4/IPv6 packet from the OS TUN into an encrypted WireGuard UDP packet.
+        pub fn encapsulate_outbound<'a>(
+            &mut self,
+            ip_packet: &[u8],
+            scratch: &'a mut [u8],
+        ) -> OutboundAction<'a> {
+            let Some(dst_ip) = packet_dst_ip(ip_packet) else {
+                return OutboundAction::Drop;
+            };
+            let Some(&slot_id) = self.slot_by_ip.get(&dst_ip) else {
+                return OutboundAction::Drop;
+            };
+            let Some(peer) = self.peers_by_slot.get_mut(&slot_id) else {
+                return OutboundAction::Drop;
+            };
+            let Some(dst_addr) = peer.endpoint else {
+                return OutboundAction::Drop;
+            };
+            match peer.tunn.encapsulate(ip_packet, scratch) {
+                TunnResult::WriteToNetwork(pkt) => {
+                    peer.tx_packets = peer.tx_packets.saturating_add(1);
+                    peer.tx_bytes = peer.tx_bytes.saturating_add(ip_packet.len() as u64);
+                    OutboundAction::SendUdp {
+                        dst: dst_addr,
+                        packet: pkt,
+                    }
+                }
+                _ => OutboundAction::Drop,
+            }
+        }
+
+        /// Process an incoming WireGuard UDP datagram with full rate limiting, O(1) peer demux,
+        /// authenticated endpoint roaming, cryptokey source-IP verification, and handshake tracking.
+        pub fn decapsulate_inbound<'a>(
+            &mut self,
+            src: SocketAddr,
+            datagram: &[u8],
+            scratch: &'a mut [u8],
+        ) -> InboundAction<'a> {
+            // 1. Verify MAC1 & enforce MAC2 cookie rate limiting BEFORE any DH computation!
+            //    Use a small stack buffer for cookie replies (<= 64 bytes) so `scratch` remains
+            //    unborrowed for `Tunn::decapsulate` below (zero heap allocations!).
+            let mut rl_buf = [0u8; 256];
+            let parsed = match self
+                .rate_limiter
+                .verify_packet(Some(src.ip()), datagram, &mut rl_buf)
+            {
+                Ok(p) => p,
+                Err(TunnResult::WriteToNetwork(cookie_reply)) => {
+                    self.rate_limited_packets = self.rate_limited_packets.saturating_add(1);
+                    let len = cookie_reply.len();
+                    if len > scratch.len() {
+                        return InboundAction::Drop;
+                    }
+                    scratch[..len].copy_from_slice(cookie_reply);
+                    return InboundAction::SendUdp {
+                        dst: src,
+                        packet: &scratch[..len],
+                    };
+                }
+                Err(_) => {
+                    self.unknown_peer_drops = self.unknown_peer_drops.saturating_add(1);
+                    return InboundAction::Drop;
+                }
+            };
+
+            // 2. O(1) Peer selection across all 4 WireGuard packet types:
+            let slot_id = match parsed {
+                Packet::HandshakeInit(init) => {
+                    match parse_handshake_anon(&self.static_private, &self.static_public, &init) {
+                        Ok(half) => match self.slot_by_pubkey.get(&half.peer_static_public) {
+                            Some(&sid) => sid,
+                            None => {
+                                self.unknown_peer_drops = self.unknown_peer_drops.saturating_add(1);
+                                return InboundAction::Drop;
+                            }
+                        },
+                        Err(_) => {
+                            self.unknown_peer_drops = self.unknown_peer_drops.saturating_add(1);
+                            return InboundAction::Drop;
+                        }
+                    }
+                }
+                Packet::HandshakeResponse(resp) => {
+                    let sid = resp.receiver_idx >> 8;
+                    if !self.peers_by_slot.contains_key(&sid) {
+                        self.unknown_peer_drops = self.unknown_peer_drops.saturating_add(1);
+                        return InboundAction::Drop;
+                    }
+                    sid
+                }
+                Packet::PacketCookieReply(cookie) => {
+                    let sid = cookie.receiver_idx >> 8;
+                    if !self.peers_by_slot.contains_key(&sid) {
+                        self.unknown_peer_drops = self.unknown_peer_drops.saturating_add(1);
+                        return InboundAction::Drop;
+                    }
+                    sid
+                }
+                Packet::PacketData(data) => {
+                    let sid = data.receiver_idx >> 8;
+                    if !self.peers_by_slot.contains_key(&sid) {
+                        self.unknown_peer_drops = self.unknown_peer_drops.saturating_add(1);
+                        return InboundAction::Drop;
+                    }
+                    sid
+                }
+            };
+
+            let Some(peer) = self.peers_by_slot.get_mut(&slot_id) else {
+                return InboundAction::Drop;
+            };
+
+            // 3. Hand packet to the matched peer's `Tunn::decapsulate`:
+            let res = peer.tunn.decapsulate(Some(src.ip()), datagram, scratch);
+            match res {
+                TunnResult::WriteToTunnelV4(pkt, _) | TunnResult::WriteToTunnelV6(pkt, _) => {
+                    // Cryptokey routing enforcement: verify inner source IP belongs to this peer!
+                    let Some(inner_src) = packet_src_ip(pkt) else {
+                        self.spoofed_src_drops = self.spoofed_src_drops.saturating_add(1);
+                        return InboundAction::Drop;
+                    };
+                    if !peer.allowed_ips.contains(&inner_src) {
+                        self.spoofed_src_drops = self.spoofed_src_drops.saturating_add(1);
+                        return InboundAction::Drop;
+                    }
+                    peer.endpoint = Some(src);
+                    peer.rx_packets = peer.rx_packets.saturating_add(1);
+                    peer.rx_bytes = peer.rx_bytes.saturating_add(pkt.len() as u64);
+                    peer.last_rx_ms = now_ms();
+                    peer.refresh_handshake_confirmation();
+                    InboundAction::WriteToTun { packet: pkt }
+                }
+                TunnResult::WriteToNetwork(pkt) => {
+                    // Handshake response / keepalive ACK -> update authenticated endpoint & confirm HS!
+                    peer.endpoint = Some(src);
+                    peer.last_rx_ms = now_ms();
+                    peer.refresh_handshake_confirmation();
+                    InboundAction::SendUdp {
+                        dst: src,
+                        packet: pkt,
+                    }
+                }
+                TunnResult::Done => {
+                    // Authenticated keepalive or completed handshake response (initiator side!)
+                    peer.endpoint = Some(src);
+                    peer.last_rx_ms = now_ms();
+                    peer.refresh_handshake_confirmation();
+                    InboundAction::Drop
+                }
+                TunnResult::Err(_) => InboundAction::Drop,
+            }
+        }
+
+        /// Drain any queued outbound packets generated after handshake completion on `src`.
+        pub fn drain_queued_after_handshake<'a>(
+            &mut self,
+            src: SocketAddr,
+            scratch: &'a mut [u8],
+        ) -> Option<(SocketAddr, &'a [u8])> {
+            let slot_id = self
+                .peers_by_slot
+                .iter()
+                .find_map(|(&sid, p)| (p.endpoint == Some(src)).then_some(sid))?;
+            let peer = self.peers_by_slot.get_mut(&slot_id)?;
+            if let TunnResult::WriteToNetwork(pkt) = peer.tunn.decapsulate(None, &[], scratch) {
+                return Some((src, pkt));
+            }
+            None
+        }
+
+        /// Periodic timer tick (call every ~250ms): resets rate limiter every 1s and drives
+        /// keepalives, handshake retransmissions, and rekey timers.
+        pub fn tick_timers(&mut self, out: &mut Vec<(SocketAddr, Vec<u8>)>) {
+            if self.last_rate_reset.elapsed() >= Duration::from_secs(1) {
+                self.rate_limiter.reset_count();
+                self.last_rate_reset = Instant::now();
+            }
+            let mut scratch = [0u8; WG_SCRATCH_BUF_LEN];
+            for peer in self.peers_by_slot.values_mut() {
+                peer.refresh_handshake_confirmation();
+                if let Some(dst) = peer.endpoint {
+                    if let TunnResult::WriteToNetwork(pkt) = peer.tunn.update_timers(&mut scratch) {
+                        out.push((dst, pkt.to_vec()));
+                    }
+                }
+            }
+        }
+
+        pub fn peer_statuses(&self) -> Vec<WgPeerRuntimeStatus> {
+            self.peers_by_slot.values().map(|p| p.status()).collect()
+        }
+
+        pub fn peer_posture(&self, node_id: &str) -> Option<WireGuardPqPosture> {
+            let sid = self.slot_by_node_id.get(node_id)?;
+            self.peers_by_slot.get(sid).map(|p| p.current_posture())
+        }
+    }
+}
+
+// =============================================================================
+// 2. Live OS TUN + UDP Socket Pump (Linux `/dev/net/tun` & Windows `wintun`)
+// =============================================================================
+
+#[cfg(feature = "net-vpn")]
+pub struct LiveWgTunnel {
+    interface_name: String,
+    overlay_ipv6: Ipv6Addr,
+    overlay_ipv4: Ipv4Addr,
+    udp_port: u16,
+    backend_name: &'static str,
+    engine: Arc<Mutex<engine::WgPacketEngine>>,
+    udp: Arc<std::net::UdpSocket>,
+    shutdown: Arc<AtomicBool>,
+    installed_routes: Mutex<Vec<IpAddr>>,
+    #[cfg(target_os = "windows")]
+    wintun_session: Option<Arc<wintun_bindings::Session>>,
+    threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
+}
+
+#[cfg(feature = "net-vpn")]
+impl LiveWgTunnel {
+    /// Start a real OS WireGuard L3 tunnel (`nexus0`) backed by `boringtun::noise::Tunn`.
+    /// Fails explicitly with a clear diagnostic error if OS TUN privileges/drivers are absent
+    /// (never fakes an active interface!).
+    pub fn start(
+        interface_name: &str,
+        static_private_bytes: [u8; 32],
+        overlay_ipv6: Ipv6Addr,
+        overlay_ipv4: Ipv4Addr,
+        udp_port: u16,
+    ) -> Result<Arc<Self>> {
+        let udp = Arc::new(
+            std::net::UdpSocket::bind(("0.0.0.0", udp_port)).map_err(|e| {
+                anyhow!(
+                    "Failed binding WireGuard UDP socket on 0.0.0.0:{}: {}",
+                    udp_port,
+                    e
+                )
+            })?,
+        );
+        udp.set_read_timeout(Some(Duration::from_millis(200)))?;
+        let actual_port = udp.local_addr()?.port();
+        let engine = Arc::new(Mutex::new(engine::WgPacketEngine::new(
+            static_private_bytes,
+            100,
+        )));
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        #[cfg(target_os = "linux")]
+        {
+            let tun_fd = open_linux_tun(interface_name)?;
+            configure_linux_tun_addrs(interface_name, overlay_ipv6, overlay_ipv4)?;
+            let tunnel = Arc::new(Self {
+                interface_name: interface_name.to_string(),
+                overlay_ipv6,
+                overlay_ipv4,
+                udp_port: actual_port,
+                backend_name: "boringtun+linux-tun",
+                engine: engine.clone(),
+                udp: udp.clone(),
+                shutdown: shutdown.clone(),
+                installed_routes: Mutex::new(Vec::new()),
+                threads: Mutex::new(Vec::new()),
+            });
+            spawn_linux_pump_threads(&tunnel, tun_fd);
+            return Ok(tunnel);
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            let (session, adapter_name) = open_and_configure_windows_wintun(
+                interface_name,
+                overlay_ipv6,
+                overlay_ipv4,
+            )?;
+            let tunnel = Arc::new(Self {
+                interface_name: adapter_name,
+                overlay_ipv6,
+                overlay_ipv4,
+                udp_port: actual_port,
+                backend_name: "boringtun+wintun",
+                engine: engine.clone(),
+                udp: udp.clone(),
+                shutdown: shutdown.clone(),
+                installed_routes: Mutex::new(Vec::new()),
+                wintun_session: Some(session.clone()),
+                threads: Mutex::new(Vec::new()),
+            });
+            spawn_windows_pump_threads(&tunnel, session);
+            return Ok(tunnel);
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        {
+            let _ = (interface_name, overlay_ipv6, overlay_ipv4, actual_port, engine, shutdown);
+            anyhow::bail!(
+                "Live OS TUN adapter not yet implemented for target OS '{}' (Android VpnService arrives in Stage 4)",
+                std::env::consts::OS
+            );
+        }
+    }
+
+    pub fn sync_peer(&self, spec: engine::WgPeerSpec) -> Result<bool> {
+        let allowed_ips = spec.allowed_ips.clone();
+        let node_id = spec.node_id.clone();
+        let rekeyed = {
+            let mut eng = self
+                .engine
+                .lock()
+                .map_err(|_| anyhow!("WgPacketEngine lock poisoned"))?;
+            eng.upsert_peer(spec)?
+        };
+        // Install explicit per-peer /128 and /32 host routes ONLY (never blanket /10!)
+        self.ensure_peer_host_routes(&allowed_ips);
+        if rekeyed {
+            self.initiate_handshake(&node_id);
+        }
+        Ok(rekeyed)
+    }
+
+    pub fn remove_peer(&self, node_id: &str) -> bool {
+        self.engine
+            .lock()
+            .map(|mut e| e.remove_peer(node_id))
+            .unwrap_or(false)
+    }
+
+    pub fn initiate_handshake(&self, node_id: &str) {
+        let mut scratch = [0u8; WG_SCRATCH_BUF_LEN];
+        if let Ok(mut eng) = self.engine.lock() {
+            if let Some((dst, pkt)) = eng.format_handshake_for_peer(node_id, &mut scratch) {
+                let _ = self.udp.send_to(pkt, dst);
+            }
+        }
+    }
+
+    pub fn peer_posture(&self, node_id: &str) -> Option<WireGuardPqPosture> {
+        self.engine
+            .lock()
+            .ok()
+            .and_then(|e| e.peer_posture(node_id))
+    }
+
+    pub fn snapshot(&self) -> WgDataplaneSnapshot {
+        let (peers, rl, unk, spoof) = self
+            .engine
+            .lock()
+            .map(|e| {
+                (
+                    e.peer_statuses(),
+                    e.rate_limited_packets,
+                    e.unknown_peer_drops,
+                    e.spoofed_src_drops,
+                )
+            })
+            .unwrap_or_default();
+        WgDataplaneSnapshot {
+            interface_state: OverlayInterfaceState::Up {
+                interface_name: self.interface_name.clone(),
+                overlay_ipv6: self.overlay_ipv6.to_string(),
+                overlay_ipv4: self.overlay_ipv4.to_string(),
+                udp_listen_port: self.udp_port,
+                backend: self.backend_name.to_string(),
+            },
+            peers,
+            rate_limited_packets: rl,
+            unknown_peer_drops: unk,
+            spoofed_src_drops: spoof,
+        }
+    }
+
+    fn ensure_peer_host_routes(&self, ips: &[IpAddr]) {
+        let mut installed = match self.installed_routes.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        for &ip in ips {
+            if installed.contains(&ip) {
+                continue;
+            }
+            if install_os_peer_host_route(&self.interface_name, ip).is_ok() {
+                installed.push(ip);
+            }
+        }
+    }
+
+    pub fn shutdown(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        #[cfg(target_os = "windows")]
+        if let Some(ref s) = self.wintun_session {
+            let _ = s.shutdown();
+        }
+        if let Ok(mut threads) = self.threads.lock() {
+            for h in threads.drain(..) {
+                let _ = h.join();
+            }
+        }
+    }
+}
+
+#[cfg(feature = "net-vpn")]
+impl Drop for LiveWgTunnel {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[cfg(all(feature = "net-vpn", target_os = "linux"))]
+fn open_linux_tun(name: &str) -> Result<std::os::fd::RawFd> {
+    use std::ffi::CString;
+    use std::os::raw::{c_char, c_int, c_short, c_ulong};
+    const O_RDWR: c_int = 2;
+    const IFF_TUN: c_short = 0x0001;
+    const IFF_NO_PI: c_short = 0x1000;
+    const TUNSETIFF: c_ulong = 0x4004_54ca;
+
+    #[repr(C)]
+    struct IfReq {
+        ifr_name: [u8; 16],
+        ifr_flags: c_short,
+        _pad: [u8; 22],
+    }
+
+    extern "C" {
+        fn open(path: *const c_char, oflag: c_int, ...) -> c_int;
+        fn ioctl(fd: c_int, req: c_ulong, ...) -> c_int;
+        fn close(fd: c_int) -> c_int;
+    }
+
+    let cpath = CString::new("/dev/net/tun")?;
+    let fd = unsafe { open(cpath.as_ptr(), O_RDWR) };
+    if fd < 0 {
+        return Err(anyhow!(
+            "Failed opening /dev/net/tun (requires CAP_NET_ADMIN): {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let mut ifr = IfReq {
+        ifr_name: [0u8; 16],
+        ifr_flags: IFF_TUN | IFF_NO_PI,
+        _pad: [0u8; 22],
+    };
+    let name_bytes = name.as_bytes();
+    let copy_len = name_bytes.len().min(15);
+    ifr.ifr_name[..copy_len].copy_from_slice(&name_bytes[..copy_len]);
+    let rc = unsafe { ioctl(fd, TUNSETIFF, &mut ifr) };
+    if rc < 0 {
+        let err = std::io::Error::last_os_error();
+        unsafe { close(fd) };
+        return Err(anyhow!("TUNSETIFF '{}' failed: {}", name, err));
+    }
+    Ok(fd)
+}
+
+#[cfg(all(feature = "net-vpn", target_os = "linux"))]
+fn configure_linux_tun_addrs(name: &str, ipv6: Ipv6Addr, ipv4: Ipv4Addr) -> Result<()> {
+    let run = |args: &[&str]| -> Result<()> {
+        let status = std::process::Command::new("ip").args(args).status()?;
+        if !status.success() {
+            anyhow::bail!("ip {:?} exited with {}", args, status);
+        }
+        Ok(())
+    };
+    run(&["link", "set", "dev", name, "mtu", &WG_TUN_MTU.to_string(), "up"])?;
+    let _ = run(&["-6", "addr", "replace", &format!("{}/128", ipv6), "dev", name]);
+    let _ = run(&["addr", "replace", &format!("{}/32", ipv4), "dev", name]);
+    Ok(())
+}
+
+#[cfg(all(feature = "net-vpn", target_os = "linux"))]
+fn spawn_linux_pump_threads(tunnel: &Arc<LiveWgTunnel>, tun_fd: std::os::fd::RawFd) {
+    use std::os::raw::{c_int, c_void};
+    extern "C" {
+        fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
+        fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
+        fn close(fd: c_int) -> c_int;
+    }
+
+    // Thread 1: TUN -> boringtun encapsulate -> UDP
+    let t1_eng = tunnel.engine.clone();
+    let t1_udp = tunnel.udp.clone();
+    let t1_stop = tunnel.shutdown.clone();
+    let h1 = std::thread::Builder::new()
+        .name("nexus-wg-tun-tx".into())
+        .spawn(move || {
+            let mut tun_buf = [0u8; WG_SCRATCH_BUF_LEN];
+            let mut out_buf = [0u8; WG_SCRATCH_BUF_LEN];
+            while !t1_stop.load(Ordering::Relaxed) {
+                let n = unsafe { read(tun_fd, tun_buf.as_mut_ptr() as *mut c_void, tun_buf.len()) };
+                if n <= 0 {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                if let Ok(mut eng) = t1_eng.lock() {
+                    if let engine::OutboundAction::SendUdp { dst, packet } =
+                        eng.encapsulate_outbound(&tun_buf[..n as usize], &mut out_buf)
+                    {
+                        let _ = t1_udp.send_to(packet, dst);
+                    }
+                }
+            }
+            unsafe { close(tun_fd) };
+        })
+        .ok();
+
+    // Thread 2: UDP -> boringtun decapsulate -> TUN
+    let t2_eng = tunnel.engine.clone();
+    let t2_udp = tunnel.udp.clone();
+    let t2_stop = tunnel.shutdown.clone();
+    let h2 = std::thread::Builder::new()
+        .name("nexus-wg-udp-rx".into())
+        .spawn(move || {
+            let mut udp_buf = [0u8; WG_SCRATCH_BUF_LEN];
+            let mut out_buf = [0u8; WG_SCRATCH_BUF_LEN];
+            while !t2_stop.load(Ordering::Relaxed) {
+                let Ok((n, src)) = t2_udp.recv_from(&mut udp_buf) else {
+                    continue;
+                };
+                if let Ok(mut eng) = t2_eng.lock() {
+                    match eng.decapsulate_inbound(src, &udp_buf[..n], &mut out_buf) {
+                        engine::InboundAction::WriteToTun { packet } => {
+                            let _ = unsafe {
+                                write(tun_fd, packet.as_ptr() as *const c_void, packet.len())
+                            };
+                        }
+                        engine::InboundAction::SendUdp { dst, packet } => {
+                            let _ = t2_udp.send_to(packet, dst);
+                        }
+                        engine::InboundAction::Drop => {}
+                    }
+                    while let Some((dst, pkt)) = eng.drain_queued_after_handshake(src, &mut out_buf) {
+                        let _ = t2_udp.send_to(pkt, dst);
+                    }
+                }
+            }
+        })
+        .ok();
+
+    // Thread 3: Timer ticker (250ms keepalives, handshake retry & rate-limiter reset)
+    let t3_eng = tunnel.engine.clone();
+    let t3_udp = tunnel.udp.clone();
+    let t3_stop = tunnel.shutdown.clone();
+    let h3 = std::thread::Builder::new()
+        .name("nexus-wg-timers".into())
+        .spawn(move || {
+            let mut pending = Vec::new();
+            while !t3_stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(250));
+                pending.clear();
+                if let Ok(mut eng) = t3_eng.lock() {
+                    eng.tick_timers(&mut pending);
+                }
+                for (dst, pkt) in pending.drain(..) {
+                    let _ = t3_udp.send_to(&pkt, dst);
+                }
+            }
+        })
+        .ok();
+
+    if let Ok(mut list) = tunnel.threads.lock() {
+        if let Some(h) = h1 { list.push(h); }
+        if let Some(h) = h2 { list.push(h); }
+        if let Some(h) = h3 { list.push(h); }
+    }
+}
+
+#[cfg(all(feature = "net-vpn", target_os = "windows"))]
+fn locate_wintun_dll() -> Option<std::path::PathBuf> {
+    if let Ok(p) = std::env::var("NEXUS_WINTUN_DLL") {
+        let pb = std::path::PathBuf::from(p);
+        if pb.exists() {
+            return Some(pb);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let cand = dir.join("wintun.dll");
+            if cand.exists() {
+                return Some(cand);
+            }
+        }
+    }
+    for cand in [
+        std::path::PathBuf::from("wintun.dll"),
+        std::path::PathBuf::from(r"C:\Program Files\WireGuard\wintun.dll"),
+        std::path::PathBuf::from(r"C:\Windows\System32\wintun.dll"),
+    ] {
+        if cand.exists() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+#[cfg(all(feature = "net-vpn", target_os = "windows"))]
+fn open_and_configure_windows_wintun(
+    name: &str,
+    ipv6: Ipv6Addr,
+    ipv4: Ipv4Addr,
+) -> Result<(Arc<wintun_bindings::Session>, String)> {
+    let wintun = if let Some(dll_path) = locate_wintun_dll() {
+        unsafe { wintun_bindings::load_from_path(&dll_path) }.map_err(|e| {
+            anyhow!(
+                "Failed loading wintun.dll from '{}': {}",
+                dll_path.display(),
+                e
+            )
+        })?
+    } else {
+        unsafe { wintun_bindings::load() }.map_err(|e| {
+            anyhow!(
+                "wintun.dll not found (place signed wintun.dll next to nexus.exe or set NEXUS_WINTUN_DLL): {}",
+                e
+            )
+        })?
+    };
+
+    // Deterministic GUID derived from adapter name so restarts reuse the same Windows NDIS adapter
+    let h = blake3::hash(format!("NEXUS-WINTUN-GUID-v1|{}", name).as_bytes());
+    let guid = u128::from_le_bytes(h.as_bytes()[..16].try_into().unwrap());
+    let adapter = match wintun_bindings::Adapter::open(&wintun, name) {
+        Ok(a) => a,
+        Err(_) => wintun_bindings::Adapter::create(&wintun, name, "Nexus-IO WireGuard", Some(guid))
+            .map_err(|e| {
+                anyhow!(
+                    "Failed creating Windows Wintun adapter '{}' (requires Administrator privileges): {}",
+                    name,
+                    e
+                )
+            })?,
+    };
+    let actual_name = adapter.get_name().unwrap_or_else(|_| name.to_string());
+
+    // Start the Wintun session FIRST so the Windows NDIS interface transitions to MediaConnected
+    // before we configure IPv4 /32, IPv6 ULA /128, MTU 1280, and per-peer host routes!
+    let session = adapter
+        .start_session(4 * 1024 * 1024)
+        .map_err(|e| anyhow!("Wintun start_session failed: {}", e))?;
+
+    // Disable IPv6 DAD & router discovery on the point-to-point TUN so the ULA /128 becomes
+    // Preferred & immediately bindable without a 1-second Tentative delay.
+    let _ = std::process::Command::new("netsh")
+        .args([
+            "interface",
+            "ipv6",
+            "set",
+            "interface",
+            &actual_name,
+            "dadtransmits=0",
+            "routerdiscovery=disabled",
+            "store=active",
+        ])
+        .status();
+
+    // Configure IPv4 /32, IPv6 ULA /128, and MTU 1280 cleanly via netsh (active store)
+    let _ = std::process::Command::new("netsh")
+        .args([
+            "interface",
+            "ipv4",
+            "set",
+            "address",
+            &format!("name={}", actual_name),
+            "source=static",
+            &format!("address={}", ipv4),
+            "mask=255.255.255.255",
+            "store=active",
+        ])
+        .status();
+    let _ = std::process::Command::new("netsh")
+        .args([
+            "interface",
+            "ipv6",
+            "add",
+            "address",
+            &format!("interface={}", actual_name),
+            &format!("address={}/128", ipv6),
+            "store=active",
+        ])
+        .status();
+    let _ = std::process::Command::new("netsh")
+        .args([
+            "interface",
+            "ipv4",
+            "set",
+            "subinterface",
+            &actual_name,
+            &format!("mtu={}", WG_TUN_MTU),
+            "store=active",
+        ])
+        .status();
+    let _ = std::process::Command::new("netsh")
+        .args([
+            "interface",
+            "ipv6",
+            "set",
+            "subinterface",
+            &actual_name,
+            &format!("mtu={}", WG_TUN_MTU),
+            "store=active",
+        ])
+        .status();
+
+    // Wait briefly until Windows TCP/IP stack finishes binding the new interface IPv4/IPv6 addresses
+    // so OpenRaft / Mesh / API listeners targeting the overlay IP succeed on the first bind!
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        let v4_ok = std::net::TcpListener::bind((ipv4, 0)).is_ok();
+        let v6_ok = std::net::TcpListener::bind((ipv6, 0)).is_ok();
+        if v4_ok && v6_ok {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    Ok((session, actual_name))
+}
+
+#[cfg(all(feature = "net-vpn", target_os = "windows"))]
+fn spawn_windows_pump_threads(
+    tunnel: &Arc<LiveWgTunnel>,
+    session: Arc<wintun_bindings::Session>,
+) {
+    // Thread 1: Wintun RX -> boringtun encapsulate -> UDP TX
+    let t1_eng = tunnel.engine.clone();
+    let t1_udp = tunnel.udp.clone();
+    let t1_stop = tunnel.shutdown.clone();
+    let t1_sess = session.clone();
+    let h1 = std::thread::Builder::new()
+        .name("nexus-wg-wintun-tx".into())
+        .spawn(move || {
+            let mut out_buf = [0u8; WG_SCRATCH_BUF_LEN];
+            while !t1_stop.load(Ordering::Relaxed) {
+                match t1_sess.receive_blocking() {
+                    Ok(pkt) => {
+                        let raw = pkt.bytes();
+                        if let Ok(mut eng) = t1_eng.lock() {
+                            if let engine::OutboundAction::SendUdp { dst, packet } =
+                                eng.encapsulate_outbound(raw, &mut out_buf)
+                            {
+                                let _ = t1_udp.send_to(packet, dst);
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        if t1_stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+            }
+        })
+        .ok();
+
+    // Thread 2: UDP RX -> boringtun decapsulate -> Wintun TX
+    let t2_eng = tunnel.engine.clone();
+    let t2_udp = tunnel.udp.clone();
+    let t2_stop = tunnel.shutdown.clone();
+    let t2_sess = session;
+    let h2 = std::thread::Builder::new()
+        .name("nexus-wg-udp-rx".into())
+        .spawn(move || {
+            let mut udp_buf = [0u8; WG_SCRATCH_BUF_LEN];
+            let mut out_buf = [0u8; WG_SCRATCH_BUF_LEN];
+            while !t2_stop.load(Ordering::Relaxed) {
+                let Ok((n, src)) = t2_udp.recv_from(&mut udp_buf) else {
+                    continue;
+                };
+                if let Ok(mut eng) = t2_eng.lock() {
+                    match eng.decapsulate_inbound(src, &udp_buf[..n], &mut out_buf) {
+                        engine::InboundAction::WriteToTun { packet } => {
+                            if let Ok(mut w_pkt) = t2_sess.allocate_send_packet(packet.len() as u16) {
+                                w_pkt.bytes_mut().copy_from_slice(packet);
+                                t2_sess.send_packet(w_pkt);
+                            }
+                        }
+                        engine::InboundAction::SendUdp { dst, packet } => {
+                            let _ = t2_udp.send_to(packet, dst);
+                        }
+                        engine::InboundAction::Drop => {}
+                    }
+                    while let Some((dst, pkt)) = eng.drain_queued_after_handshake(src, &mut out_buf) {
+                        let _ = t2_udp.send_to(pkt, dst);
+                    }
+                }
+            }
+        })
+        .ok();
+
+    // Thread 3: Timer ticker
+    let t3_eng = tunnel.engine.clone();
+    let t3_udp = tunnel.udp.clone();
+    let t3_stop = tunnel.shutdown.clone();
+    let h3 = std::thread::Builder::new()
+        .name("nexus-wg-timers".into())
+        .spawn(move || {
+            let mut pending = Vec::new();
+            while !t3_stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(250));
+                pending.clear();
+                if let Ok(mut eng) = t3_eng.lock() {
+                    eng.tick_timers(&mut pending);
+                }
+                for (dst, pkt) in pending.drain(..) {
+                    let _ = t3_udp.send_to(&pkt, dst);
+                }
+            }
+        })
+        .ok();
+
+    if let Ok(mut list) = tunnel.threads.lock() {
+        if let Some(h) = h1 { list.push(h); }
+        if let Some(h) = h2 { list.push(h); }
+        if let Some(h) = h3 { list.push(h); }
+    }
+}
+
+#[cfg(feature = "net-vpn")]
+fn install_os_peer_host_route(interface_name: &str, peer_ip: IpAddr) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let (family, cidr) = match peer_ip {
+            IpAddr::V4(v4) => ("-4", format!("{}/32", v4)),
+            IpAddr::V6(v6) => ("-6", format!("{}/128", v6)),
+        };
+        let status = std::process::Command::new("ip")
+            .args([family, "route", "replace", &cidr, "dev", interface_name])
+            .status()?;
+        if !status.success() {
+            anyhow::bail!("ip route replace {} failed", cidr);
+        }
+        return Ok(());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let (family, cidr, nexthop) = match peer_ip {
+            IpAddr::V4(v4) => ("ipv4", format!("{}/32", v4), "0.0.0.0"),
+            IpAddr::V6(v6) => ("ipv6", format!("{}/128", v6), "::"),
+        };
+        let status = std::process::Command::new("netsh")
+            .args([
+                "interface",
+                family,
+                "add",
+                "route",
+                &format!("prefix={}", cidr),
+                &format!("interface={}", interface_name),
+                &format!("nexthop={}", nexthop),
+                "store=active",
+            ])
+            .status()?;
+        if !status.success() {
+            let _ = std::process::Command::new("netsh")
+                .args([
+                    "interface",
+                    family,
+                    "set",
+                    "route",
+                    &format!("prefix={}", cidr),
+                    &format!("interface={}", interface_name),
+                    &format!("nexthop={}", nexthop),
+                    "store=active",
+                ])
+                .status();
+        }
+        return Ok(());
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        let _ = (interface_name, peer_ip);
+        Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "net-vpn"))]
+mod tests {
+    use super::engine::*;
+    use super::*;
+    use crate::security::KemAlgorithm;
+    use crate::storage::wireguard::{
+        derive_org_mesh_ipv6, generate_rfc4193_org_ula_prefix, x25519_basepoint,
+    };
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    fn make_ipv4_udp_test_pkt(src: Ipv4Addr, dst: Ipv4Addr, payload: &[u8]) -> Vec<u8> {
+        let total_len = (20 + payload.len()) as u16;
+        let mut pkt = vec![0u8; total_len as usize];
+        pkt[0] = 0x45; // IPv4, IHL=5
+        pkt[2..4].copy_from_slice(&total_len.to_be_bytes());
+        pkt[8] = 64; // TTL
+        pkt[9] = 17; // UDP
+        pkt[12..16].copy_from_slice(&src.octets());
+        pkt[16..20].copy_from_slice(&dst.octets());
+        pkt[20..].copy_from_slice(payload);
+        pkt
+    }
+
+    fn make_ipv6_udp_test_pkt(src: Ipv6Addr, dst: Ipv6Addr, payload: &[u8]) -> Vec<u8> {
+        let plen = payload.len() as u16;
+        let mut pkt = vec![0u8; 40 + payload.len()];
+        pkt[0] = 0x60; // IPv6
+        pkt[4..6].copy_from_slice(&plen.to_be_bytes());
+        pkt[6] = 17; // Next Header = UDP
+        pkt[7] = 64; // Hop Limit
+        pkt[8..24].copy_from_slice(&src.octets());
+        pkt[24..40].copy_from_slice(&dst.octets());
+        pkt[40..].copy_from_slice(payload);
+        pkt
+    }
+
+    fn run_handshake(
+        init: &mut WgPacketEngine,
+        init_node: &str,
+        init_addr: SocketAddr,
+        resp: &mut WgPacketEngine,
+        resp_node: &str,
+        resp_addr: SocketAddr,
+    ) {
+        let mut s1 = [0u8; WG_SCRATCH_BUF_LEN];
+        let mut s2 = [0u8; WG_SCRATCH_BUF_LEN];
+        let (_, hs_init) = init
+            .format_handshake_for_peer(resp_node, &mut s1)
+            .expect("format handshake init");
+        let hs_init_copy = hs_init.to_vec();
+
+        let hs_resp_copy = match resp.decapsulate_inbound(init_addr, &hs_init_copy, &mut s2) {
+            InboundAction::SendUdp { packet, .. } => packet.to_vec(),
+            _ => panic!("Responder must emit HandshakeResponse"),
+        };
+
+        // Initiator processes HandshakeResponse -> emits keepalive/data confirming session!
+        match init.decapsulate_inbound(resp_addr, &hs_resp_copy, &mut s1) {
+            InboundAction::SendUdp { packet, .. } => {
+                let ka = packet.to_vec();
+                let _ = resp.decapsulate_inbound(init_addr, &ka, &mut s2);
+            }
+            InboundAction::Drop => {}
+            _ => panic!("Unexpected initiator action on HandshakeResponse"),
+        }
+        let _ = init_node;
+    }
+
+    #[test]
+    fn boringtun_two_peer_ipv4_ipv6_encrypted_transfer_pq_rekey_spoof_and_revocation() {
+        let mut sk_a = [0u8; 32];
+        let mut sk_b = [0u8; 32];
+        sk_a[0] = 0x10;
+        sk_a[31] = 0x41;
+        sk_b[0] = 0x20;
+        sk_b[31] = 0x42;
+        let pk_a = x25519_basepoint(sk_a);
+        let pk_b = x25519_basepoint(sk_b);
+
+        let org_ula = generate_rfc4193_org_ula_prefix();
+        let ip6_a = derive_org_mesh_ipv6(&org_ula, "pool:test", "a");
+        let ip6_b = derive_org_mesh_ipv6(&org_ula, "pool:test", "b");
+        let ip4_a = Ipv4Addr::new(100, 64, 1, 10);
+        let ip4_b = Ipv4Addr::new(100, 64, 1, 20);
+        let addr_a: SocketAddr = "10.10.10.173:51820".parse().unwrap();
+        let addr_b: SocketAddr = "10.10.10.190:51820".parse().unwrap();
+
+        let mut eng_a = WgPacketEngine::new(sk_a, 100);
+        let mut eng_b = WgPacketEngine::new(sk_b, 100);
+
+        eng_a
+            .upsert_peer(WgPeerSpec {
+                node_id: "node-b".into(),
+                pubkey: pk_b,
+                allowed_ips: vec![IpAddr::V6(ip6_b), IpAddr::V4(ip4_b)],
+                endpoint: Some(addr_b),
+                preshared_key: None,
+                psk_epoch: 0,
+                kem_alg: None,
+                rotated_at_ms: 0,
+            })
+            .unwrap();
+        eng_b
+            .upsert_peer(WgPeerSpec {
+                node_id: "node-a".into(),
+                pubkey: pk_a,
+                allowed_ips: vec![IpAddr::V6(ip6_a), IpAddr::V4(ip4_a)],
+                endpoint: Some(addr_a),
+                preshared_key: None,
+                psk_epoch: 0,
+                kem_alg: None,
+                rotated_at_ms: 0,
+            })
+            .unwrap();
+
+        // 1. Classical Noise_IK handshake + encrypted IPv4 & IPv6 packet exchange
+        run_handshake(&mut eng_a, "node-a", addr_a, &mut eng_b, "node-b", addr_b);
+        assert_eq!(eng_a.peer_posture("node-b"), Some(WireGuardPqPosture::ClassicalOnly));
+
+        let mut s_tx = [0u8; WG_SCRATCH_BUF_LEN];
+        let mut s_rx = [0u8; WG_SCRATCH_BUF_LEN];
+
+        let pkt_v4 = make_ipv4_udp_test_pkt(ip4_a, ip4_b, b"NEXUS-IPV4-ENCRYPTED-OK");
+        let wire_v4 = match eng_a.encapsulate_outbound(&pkt_v4, &mut s_tx) {
+            OutboundAction::SendUdp { dst, packet } => {
+                assert_eq!(dst, addr_b);
+                assert_ne!(packet, pkt_v4.as_slice(), "Wire packet MUST be encrypted");
+                packet.to_vec()
+            }
+            OutboundAction::Drop => panic!("IPv4 encapsulate dropped"),
+        };
+        match eng_b.decapsulate_inbound(addr_a, &wire_v4, &mut s_rx) {
+            InboundAction::WriteToTun { packet } => assert_eq!(packet, pkt_v4.as_slice()),
+            _ => panic!("IPv4 decapsulate failed"),
+        }
+
+        let pkt_v6 = make_ipv6_udp_test_pkt(ip6_a, ip6_b, b"NEXUS-IPV6-ULA-ENCRYPTED-OK");
+        let wire_v6 = match eng_a.encapsulate_outbound(&pkt_v6, &mut s_tx) {
+            OutboundAction::SendUdp { packet, .. } => packet.to_vec(),
+            OutboundAction::Drop => panic!("IPv6 encapsulate dropped"),
+        };
+        match eng_b.decapsulate_inbound(addr_a, &wire_v6, &mut s_rx) {
+            InboundAction::WriteToTun { packet } => assert_eq!(packet, pkt_v6.as_slice()),
+            _ => panic!("IPv6 decapsulate failed"),
+        }
+
+        // 2. Cryptokey routing anti-spoofing: spoofed inner source IP MUST be dropped!
+        let spoof_v4 = make_ipv4_udp_test_pkt(Ipv4Addr::new(100, 64, 9, 99), ip4_b, b"SPOOF");
+        let wire_spoof = match eng_a.encapsulate_outbound(&spoof_v4, &mut s_tx) {
+            OutboundAction::SendUdp { packet, .. } => packet.to_vec(),
+            OutboundAction::Drop => panic!("encapsulate spoof"),
+        };
+        assert!(matches!(
+            eng_b.decapsulate_inbound(addr_a, &wire_spoof, &mut s_rx),
+            InboundAction::Drop
+        ));
+        assert_eq!(eng_b.spoofed_src_drops, 1);
+
+        // 3. Explicit PQ PSK rekey: posture MUST stay HybridPqPskPending BEFORE handshake,
+        //    and transition to HybridPqPsk ONLY AFTER live Noise_IKpsk2 handshake completes!
+        let psk = [0xABu8; 32];
+        assert!(eng_a
+            .upsert_peer(WgPeerSpec {
+                node_id: "node-b".into(),
+                pubkey: pk_b,
+                allowed_ips: vec![IpAddr::V6(ip6_b), IpAddr::V4(ip4_b)],
+                endpoint: Some(addr_b),
+                preshared_key: Some(psk),
+                psk_epoch: 1,
+                kem_alg: Some(KemAlgorithm::XWing768),
+                rotated_at_ms: 1000,
+            })
+            .unwrap());
+        assert!(matches!(
+            eng_a.peer_posture("node-b"),
+            Some(WireGuardPqPosture::HybridPqPskPending { psk_epoch: 1, .. })
+        ));
+        assert!(eng_b
+            .upsert_peer(WgPeerSpec {
+                node_id: "node-a".into(),
+                pubkey: pk_a,
+                allowed_ips: vec![IpAddr::V6(ip6_a), IpAddr::V4(ip4_a)],
+                endpoint: Some(addr_a),
+                preshared_key: Some(psk),
+                psk_epoch: 1,
+                kem_alg: Some(KemAlgorithm::XWing768),
+                rotated_at_ms: 1000,
+            })
+            .unwrap());
+        run_handshake(&mut eng_a, "node-a", addr_a, &mut eng_b, "node-b", addr_b);
+        assert!(matches!(
+            eng_a.peer_posture("node-b"),
+            Some(WireGuardPqPosture::HybridPqPsk { psk_epoch: 1, handshake_confirmed_at_ms, .. }) if handshake_confirmed_at_ms > 0
+        ));
+        assert!(matches!(
+            eng_b.peer_posture("node-a"),
+            Some(WireGuardPqPosture::HybridPqPsk { psk_epoch: 1, handshake_confirmed_at_ms, .. }) if handshake_confirmed_at_ms > 0
+        ));
+
+        // 4. Peer revocation immediately evicts slot & drops packets!
+        assert!(eng_b.remove_peer("node-a"));
+        let wire_after_rev = match eng_a.encapsulate_outbound(&pkt_v4, &mut s_tx) {
+            OutboundAction::SendUdp { packet, .. } => packet.to_vec(),
+            OutboundAction::Drop => panic!("encapsulate post-rev"),
+        };
+        assert!(matches!(
+            eng_b.decapsulate_inbound(addr_a, &wire_after_rev, &mut s_rx),
+            InboundAction::Drop
+        ));
+        assert!(eng_b.unknown_peer_drops >= 1);
+    }
+}

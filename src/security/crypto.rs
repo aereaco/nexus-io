@@ -1005,3 +1005,65 @@ pub fn build_rustls_provider_for_profile(profile: CryptoProfile) -> rustls::cryp
     };
     provider
 }
+
+#[cfg(test)]
+mod xwing_tests {
+    use super::*;
+
+    #[test]
+    fn cfrg_xwing_combiner_matches_reference_sha3_256_vector() {
+        // CFRG draft-connolly-cfrg-xwing-kem Section 5.2:
+        // XWingLabel = 0x5c2e2f2f5e5c ("\.//^\")
+        // Combiner(ss_M, ss_X, ct_X, pk_X) = SHA3-256(ss_M || ss_X || ct_X || pk_X || XWingLabel)
+        assert_eq!(XWING_LABEL, *b"\\.//^\\");
+        assert_eq!(XWING_PUBKEY_LEN, 1184 + 32);
+        assert_eq!(XWING_CT_LEN, 1088 + 32);
+
+        let ss_m: Vec<u8> = (0u8..32).collect();
+        let ss_x: Vec<u8> = (32u8..64).collect();
+        let ct_x: Vec<u8> = (64u8..96).collect();
+        let pk_x: Vec<u8> = (96u8..128).collect();
+        let got = xwing_combiner(&ss_m, &ss_x, &ct_x, &pk_x);
+        // Independently verified with Python hashlib.sha3_256(ss_m + ss_x + ct_x + pk_x + b"\x5c\x2e\x2f\x2f\x5e\x5c")
+        assert_eq!(
+            hex::encode(got),
+            "0acca09f2fb739bc89668dbcd01ae5aebf9b72c6fe013297e3baa96854468491"
+        );
+    }
+
+    #[test]
+    fn cfrg_xwing_roundtrip_and_negative_tamper_checks() {
+        let (sk, pk) = kem_generate_keypair(KemAlgorithm::XWing768).expect("xwing keygen");
+        assert_eq!(pk.len(), XWING_PUBKEY_LEN);
+        assert_eq!(sk.len(), XWING_SECRET_LEN);
+
+        let (ct, ss_enc) = kem_encapsulate(KemAlgorithm::XWing768, &pk).expect("xwing encap");
+        assert_eq!(ct.len(), XWING_CT_LEN);
+        let ss_dec = kem_decapsulate(KemAlgorithm::XWing768, &sk, &ct).expect("xwing decap");
+        assert_eq!(ss_enc, ss_dec, "X-Wing encap/decap shared secrets must match");
+
+        // Negative 1: 1-bit flip in ML-KEM-768 ciphertext portion MUST produce a different implicit-rejection secret
+        let mut ct_bad_ml = ct.clone();
+        ct_bad_ml[0] ^= 0x01;
+        let ss_bad_ml = kem_decapsulate(KemAlgorithm::XWing768, &sk, &ct_bad_ml).expect("implicit reject");
+        assert_ne!(ss_enc, ss_bad_ml);
+
+        // Negative 2: 1-bit flip in X25519 ephemeral ciphertext portion MUST produce a different combined secret
+        let mut ct_bad_x = ct.clone();
+        ct_bad_x[ML_KEM_768_CT_LEN] ^= 0x01;
+        let ss_bad_x = kem_decapsulate(KemAlgorithm::XWing768, &sk, &ct_bad_x).expect("x25519 tampered");
+        assert_ne!(ss_enc, ss_bad_x);
+
+        // Negative 3: Truncated key or ciphertext MUST be rejected
+        assert!(kem_encapsulate(KemAlgorithm::XWing768, &pk[..100]).is_err());
+        assert!(kem_decapsulate(KemAlgorithm::XWing768, &sk, &ct[..100]).is_err());
+
+        // Standalone ML-KEM-1024 is distinct from X-Wing768 (1568-byte pk vs 1216-byte pk)
+        let (sk1024, pk1024) = kem_generate_keypair(KemAlgorithm::MlKem1024).expect("mlkem1024 keygen");
+        assert_eq!(pk1024.len(), 1568);
+        assert!(kem_encapsulate(KemAlgorithm::XWing768, &pk1024).is_err());
+        let (ct1024, ss1) = kem_encapsulate(KemAlgorithm::MlKem1024, &pk1024).expect("mlkem1024 encap");
+        let ss2 = kem_decapsulate(KemAlgorithm::MlKem1024, &sk1024, &ct1024).expect("mlkem1024 decap");
+        assert_eq!(ss1, ss2);
+    }
+}

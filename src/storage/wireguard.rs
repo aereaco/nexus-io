@@ -11,17 +11,28 @@ use crate::security::crypto::{
 
 /// Honest post-quantum posture for a WireGuard overlay link.
 /// WireGuard's base Noise_IKpsk2 handshake uses classical X25519; PQ confidentiality requires an
-/// actively negotiated & injected 256-bit `preshared_key` derived from a FIPS 203 KEM (`X-Wing`
-/// or `ML-KEM-1024`). When no PSK is active, Nexus-IO reports `ClassicalOnly` honestly.
+/// actively negotiated 256-bit `preshared_key` (derived via CFRG X-Wing [X25519 + ML-KEM-768] or
+/// standalone FIPS 203 ML-KEM-768/1024) that is BOTH installed into the peer's live `boringtun::Tunn`
+/// AND confirmed by a subsequent completed Noise_IKpsk2 handshake.
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum WireGuardPqPosture {
     #[default]
     ClassicalOnly,
+    /// PSK has been negotiated and installed in `boringtun::Tunn`, awaiting live Noise_IKpsk2
+    /// WireGuard handshake completion before claiming active PQ confidentiality.
+    HybridPqPskPending {
+        kem_alg: KemAlgorithm,
+        psk_epoch: u64,
+        rotated_at_ms: u64,
+    },
+    /// PSK installed AND a subsequent WireGuard Noise_IKpsk2 handshake completed on the live tunnel.
     HybridPqPsk {
         kem_alg: KemAlgorithm,
         psk_epoch: u64,
         rotated_at_ms: u64,
+        #[serde(default)]
+        handshake_confirmed_at_ms: u64,
     },
 }
 
@@ -68,12 +79,26 @@ impl PeerConfig {
     }
 }
 
+/// Maximum allowed clock skew / freshness window for PQ PSK rotation offers (5 minutes).
+pub const WG_PQ_PSK_MAX_SKEW_MS: u64 = 300_000;
+
 /// Authenticated PQ KEM offer used to negotiate & rotate a 256-bit WireGuard `preshared_key`
-/// between two cluster peers without trusting the underlying classical transport alone.
+/// between two cluster peers. Transcript v2 binds `group_id`, both WireGuard static pubkeys,
+/// and the responder's KEM public key digest with unambiguous length-prefixed binary encoding.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PqPskOffer {
+    #[serde(default)]
+    pub protocol_version: u8,
+    #[serde(default)]
+    pub group_id: String,
     pub initiator_node_id: String,
     pub responder_node_id: String,
+    #[serde(default)]
+    pub initiator_wg_pubkey: String,
+    #[serde(default)]
+    pub responder_wg_pubkey: String,
+    #[serde(default)]
+    pub responder_kem_pubkey_digest: String,
     pub psk_epoch: u64,
     pub kem_alg: KemAlgorithm,
     pub kem_ciphertext_b64: String,
@@ -82,28 +107,75 @@ pub struct PqPskOffer {
     pub signature_b64: String,
 }
 
-fn canonical_psk_offer_bytes(
-    initiator_node_id: &str,
-    responder_node_id: &str,
-    psk_epoch: u64,
-    kem_alg: KemAlgorithm,
-    kem_ciphertext_b64: &str,
-    timestamp_ms: u64,
-) -> Vec<u8> {
-    format!(
-        "NEXUS-WG-PQ-PSK-v1|{}|{}|{}|{}|{}|{}",
-        initiator_node_id,
-        responder_node_id,
-        psk_epoch,
-        kem_alg.as_str(),
-        kem_ciphertext_b64,
-        timestamp_ms
-    )
-    .into_bytes()
+fn push_lp_bytes(buf: &mut Vec<u8>, bytes: &[u8]) {
+    buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    buf.extend_from_slice(bytes);
 }
 
-/// Deterministically derive the 256-bit WireGuard `preshared_key` from a PQ KEM shared secret.
-/// Sorts `(node_a, node_b)` lexicographically so initiator and responder derive identical bytes.
+/// Canonical digest (`blake3:<hex>`) of a responder's KEM encapsulation public key.
+pub fn kem_pubkey_digest(kem_pubkey: &[u8]) -> String {
+    format!("blake3:{}", blake3::hash(kem_pubkey).to_hex())
+}
+
+fn canonical_psk_offer_bytes_v2(
+    group_id: &str,
+    initiator_node_id: &str,
+    responder_node_id: &str,
+    initiator_wg_pubkey: &str,
+    responder_wg_pubkey: &str,
+    responder_kem_pubkey_digest: &str,
+    psk_epoch: u64,
+    kem_alg: KemAlgorithm,
+    kem_ciphertext: &[u8],
+    timestamp_ms: u64,
+) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(256 + kem_ciphertext.len());
+    buf.extend_from_slice(b"NEXUS-WG-PQ-PSK-OFFER-v2");
+    push_lp_bytes(&mut buf, group_id.as_bytes());
+    push_lp_bytes(&mut buf, initiator_node_id.as_bytes());
+    push_lp_bytes(&mut buf, responder_node_id.as_bytes());
+    push_lp_bytes(&mut buf, initiator_wg_pubkey.as_bytes());
+    push_lp_bytes(&mut buf, responder_wg_pubkey.as_bytes());
+    push_lp_bytes(&mut buf, responder_kem_pubkey_digest.as_bytes());
+    push_lp_bytes(&mut buf, kem_alg.as_str().as_bytes());
+    push_lp_bytes(&mut buf, kem_ciphertext);
+    buf.extend_from_slice(&psk_epoch.to_be_bytes());
+    buf.extend_from_slice(&timestamp_ms.to_be_bytes());
+    buf
+}
+
+/// Deterministically derive the 256-bit WireGuard `preshared_key` from a PQ KEM shared secret
+/// with full domain separation & peer/cluster/key context binding (RFC 5869 HKDF-SHA256).
+pub fn derive_wg_psk_256_bound(
+    shared_secret: &[u8; 32],
+    group_id: &str,
+    node_a: &str,
+    wg_pubkey_a: &str,
+    node_b: &str,
+    wg_pubkey_b: &str,
+    responder_kem_pubkey_digest: &str,
+    psk_epoch: u64,
+    kem_alg: KemAlgorithm,
+) -> Result<[u8; 32]> {
+    let ((n1, k1), (n2, k2)) = if node_a <= node_b {
+        ((node_a, wg_pubkey_a), (node_b, wg_pubkey_b))
+    } else {
+        ((node_b, wg_pubkey_b), (node_a, wg_pubkey_a))
+    };
+    let mut info = Vec::with_capacity(256);
+    info.extend_from_slice(b"NEXUS-WG-PQ-PSK-INFO-v2");
+    push_lp_bytes(&mut info, group_id.as_bytes());
+    push_lp_bytes(&mut info, n1.as_bytes());
+    push_lp_bytes(&mut info, k1.as_bytes());
+    push_lp_bytes(&mut info, n2.as_bytes());
+    push_lp_bytes(&mut info, k2.as_bytes());
+    push_lp_bytes(&mut info, responder_kem_pubkey_digest.as_bytes());
+    push_lp_bytes(&mut info, kem_alg.as_str().as_bytes());
+    info.extend_from_slice(&psk_epoch.to_be_bytes());
+    hkdf_sha256_derive_32(b"NEXUS-WG-PQ-PSK-DERIVE-v2", shared_secret, &info)
+}
+
+/// Legacy v1 helper retained for backward-compatible unit tests; delegates to bound v2 derivation.
 pub fn derive_wg_psk_256(
     shared_secret: &[u8; 32],
     node_a: &str,
@@ -111,64 +183,73 @@ pub fn derive_wg_psk_256(
     psk_epoch: u64,
     kem_alg: KemAlgorithm,
 ) -> Result<[u8; 32]> {
-    let (first, second) = if node_a <= node_b {
-        (node_a, node_b)
-    } else {
-        (node_b, node_a)
-    };
-    let info = format!(
-        "NEXUS-WG-PSK-256-v1|{}|{}|{}|{}",
-        first,
-        second,
-        psk_epoch,
-        kem_alg.as_str()
-    );
-    hkdf_sha256_derive_32(b"nexus-wg-pq-psk", shared_secret, info.as_bytes())
+    derive_wg_psk_256_bound(shared_secret, "", node_a, "", node_b, "", "", psk_epoch, kem_alg)
 }
 
 /// Non-secret confirmation digest proving both peers derived the exact same 256-bit WireGuard PSK.
 pub fn wg_psk_confirmation_digest(psk: &[u8; 32], psk_epoch: u64) -> String {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"NEXUS-WG-PSK-ACK-v1|");
+    hasher.update(b"NEXUS-WG-PQ-PSK-ACK-v2|");
     hasher.update(&psk_epoch.to_be_bytes());
     hasher.update(psk);
     format!("blake3:{}", hasher.finalize().to_hex())
 }
 
-/// Initiator side of an authenticated PQ WireGuard PSK rotation (`X-Wing` / `ML-KEM-1024`).
+/// Strict v2 initiator side of an authenticated PQ WireGuard PSK rotation
+/// (CFRG X-Wing [X25519 + ML-KEM-768] default, or standalone FIPS 203 ML-KEM-768/1024).
 #[allow(clippy::too_many_arguments)]
-pub fn initiate_authenticated_wg_psk_rotation(
+pub fn initiate_authenticated_wg_psk_rotation_v2(
+    group_id: &str,
     initiator_node_id: &str,
+    initiator_wg_pubkey: &str,
     initiator_sig_alg: SignatureAlgorithm,
     initiator_sk_b64: &str,
     responder_node_id: &str,
+    responder_wg_pubkey: &str,
     responder_kem_alg: KemAlgorithm,
     responder_kem_pubkey: &[u8],
     psk_epoch: u64,
     timestamp_ms: u64,
 ) -> Result<(PqPskOffer, [u8; 32])> {
+    if psk_epoch == 0 {
+        anyhow::bail!("PQ PSK epoch must be >= 1");
+    }
+    let resp_kem_digest = kem_pubkey_digest(responder_kem_pubkey);
     let (kem_ct, ss) = kem_encapsulate(responder_kem_alg, responder_kem_pubkey)?;
     let kem_ct_b64 = general_purpose::STANDARD.encode(&kem_ct);
-    let canonical = canonical_psk_offer_bytes(
+    let canonical = canonical_psk_offer_bytes_v2(
+        group_id,
         initiator_node_id,
         responder_node_id,
+        initiator_wg_pubkey,
+        responder_wg_pubkey,
+        &resp_kem_digest,
         psk_epoch,
         responder_kem_alg,
-        &kem_ct_b64,
+        &kem_ct,
         timestamp_ms,
     );
     let signature_b64 = sign_message(initiator_sig_alg, initiator_sk_b64, &canonical)?;
-    let psk = derive_wg_psk_256(
+    let psk = derive_wg_psk_256_bound(
         &ss,
+        group_id,
         initiator_node_id,
+        initiator_wg_pubkey,
         responder_node_id,
+        responder_wg_pubkey,
+        &resp_kem_digest,
         psk_epoch,
         responder_kem_alg,
     )?;
     Ok((
         PqPskOffer {
+            protocol_version: 2,
+            group_id: group_id.to_string(),
             initiator_node_id: initiator_node_id.to_string(),
             responder_node_id: responder_node_id.to_string(),
+            initiator_wg_pubkey: initiator_wg_pubkey.to_string(),
+            responder_wg_pubkey: responder_wg_pubkey.to_string(),
+            responder_kem_pubkey_digest: resp_kem_digest,
             psk_epoch,
             kem_alg: responder_kem_alg,
             kem_ciphertext_b64: kem_ct_b64,
@@ -180,35 +261,91 @@ pub fn initiate_authenticated_wg_psk_rotation(
     ))
 }
 
-/// Responder side of an authenticated PQ WireGuard PSK rotation.
-/// Verifies the initiator's cryptographic signature BEFORE decapsulating and installing the PSK.
-pub fn accept_authenticated_wg_psk_rotation(
+/// Strict v2 responder side: enforces group binding, responder node/WG/KEM key binding,
+/// algorithm downgrade prevention, monotonic epoch replay rejection, timestamp freshness,
+/// and cryptographic signature verification BEFORE decapsulating.
+#[allow(clippy::too_many_arguments)]
+pub fn accept_authenticated_wg_psk_rotation_v2(
     offer: &PqPskOffer,
+    expected_group_id: &str,
     expected_responder_node_id: &str,
+    expected_responder_wg_pubkey: &str,
+    expected_responder_kem_pubkey: &[u8],
+    expected_initiator_wg_pubkey: Option<&str>,
     initiator_pubkey_b64: &str,
     responder_kem_alg: KemAlgorithm,
     responder_kem_sk: &[u8],
+    last_accepted_epoch: u64,
+    now_ms: u64,
 ) -> Result<[u8; 32]> {
+    if offer.protocol_version != 2 {
+        anyhow::bail!(
+            "Unsupported PQ PSK offer protocol_version {} (expected 2)",
+            offer.protocol_version
+        );
+    }
+    if offer.group_id != expected_group_id {
+        anyhow::bail!(
+            "PQ PSK offer group_id mismatch: expected '{}', got '{}'",
+            expected_group_id,
+            offer.group_id
+        );
+    }
     if offer.responder_node_id != expected_responder_node_id {
-        return Err(anyhow!(
+        anyhow::bail!(
             "PQ PSK offer responder mismatch: expected '{}', got '{}'",
             expected_responder_node_id,
             offer.responder_node_id
-        ));
+        );
+    }
+    if offer.responder_wg_pubkey != expected_responder_wg_pubkey {
+        anyhow::bail!("PQ PSK offer responder WireGuard pubkey mismatch (stale or misdirected key)");
+    }
+    let expected_kem_digest = kem_pubkey_digest(expected_responder_kem_pubkey);
+    if offer.responder_kem_pubkey_digest != expected_kem_digest {
+        anyhow::bail!("PQ PSK offer responder KEM pubkey digest mismatch (stale key)");
+    }
+    if let Some(exp_init_wg) = expected_initiator_wg_pubkey {
+        if offer.initiator_wg_pubkey != exp_init_wg {
+            anyhow::bail!("PQ PSK offer initiator WireGuard pubkey mismatch");
+        }
     }
     if offer.kem_alg != responder_kem_alg {
-        return Err(anyhow!(
-            "PQ PSK offer KEM algorithm mismatch: expected {}, got {}",
+        anyhow::bail!(
+            "PQ PSK offer KEM algorithm mismatch/downgrade rejected: expected {}, got {}",
             responder_kem_alg.as_str(),
             offer.kem_alg.as_str()
-        ));
+        );
     }
-    let canonical = canonical_psk_offer_bytes(
+    if offer.psk_epoch == 0 || offer.psk_epoch <= last_accepted_epoch {
+        anyhow::bail!(
+            "PQ PSK offer replay/rollback rejected: epoch {} <= last_accepted {}",
+            offer.psk_epoch,
+            last_accepted_epoch
+        );
+    }
+    let skew = now_ms.abs_diff(offer.timestamp_ms);
+    if skew > WG_PQ_PSK_MAX_SKEW_MS {
+        anyhow::bail!(
+            "PQ PSK offer timestamp outside freshness window (skew={}ms > {}ms)",
+            skew,
+            WG_PQ_PSK_MAX_SKEW_MS
+        );
+    }
+
+    let kem_ct = general_purpose::STANDARD
+        .decode(&offer.kem_ciphertext_b64)
+        .map_err(|e| anyhow!("Invalid PQ PSK kem_ciphertext_b64: {}", e))?;
+    let canonical = canonical_psk_offer_bytes_v2(
+        &offer.group_id,
         &offer.initiator_node_id,
         &offer.responder_node_id,
+        &offer.initiator_wg_pubkey,
+        &offer.responder_wg_pubkey,
+        &offer.responder_kem_pubkey_digest,
         offer.psk_epoch,
         offer.kem_alg,
-        &offer.kem_ciphertext_b64,
+        &kem_ct,
         offer.timestamp_ms,
     );
     verify_message(
@@ -225,38 +362,471 @@ pub fn accept_authenticated_wg_psk_rotation(
             e
         )
     })?;
-    let kem_ct = general_purpose::STANDARD
-        .decode(&offer.kem_ciphertext_b64)
-        .map_err(|e| anyhow!("Invalid PQ PSK kem_ciphertext_b64: {}", e))?;
     let ss = kem_decapsulate(offer.kem_alg, responder_kem_sk, &kem_ct)?;
-    derive_wg_psk_256(
+    derive_wg_psk_256_bound(
         &ss,
+        &offer.group_id,
         &offer.initiator_node_id,
+        &offer.initiator_wg_pubkey,
         &offer.responder_node_id,
+        &offer.responder_wg_pubkey,
+        &offer.responder_kem_pubkey_digest,
         offer.psk_epoch,
         offer.kem_alg,
     )
 }
 
-/// Deterministically derive an RFC 6598 CGNAT IPv4 (`100.64.0.1` – `100.127.255.254`) from a WireGuard public key.
-pub fn derive_mesh_ipv4(pubkey: &str) -> String {
-    let h = blake3::hash(pubkey.as_bytes());
-    let b = h.as_bytes();
-    let octet2 = 64 + (b[0] & 0x3F); // 64..=127 (/10 mask)
-    let octet3 = b[1];
-    let octet4 = (b[2] % 254) + 1; // 1..=254 (avoid .0 and .255)
-    format!("100.{}.{}.{}", octet2, octet3, octet4)
+/// Compatibility wrapper for existing callers/tests without explicit group/wg binding.
+#[allow(clippy::too_many_arguments)]
+pub fn initiate_authenticated_wg_psk_rotation(
+    initiator_node_id: &str,
+    initiator_sig_alg: SignatureAlgorithm,
+    initiator_sk_b64: &str,
+    responder_node_id: &str,
+    responder_kem_alg: KemAlgorithm,
+    responder_kem_pubkey: &[u8],
+    psk_epoch: u64,
+    timestamp_ms: u64,
+) -> Result<(PqPskOffer, [u8; 32])> {
+    initiate_authenticated_wg_psk_rotation_v2(
+        "",
+        initiator_node_id,
+        "",
+        initiator_sig_alg,
+        initiator_sk_b64,
+        responder_node_id,
+        "",
+        responder_kem_alg,
+        responder_kem_pubkey,
+        psk_epoch,
+        timestamp_ms,
+    )
 }
 
-/// Deterministically derive an RFC 4193 IPv6 ULA (`fd00:6e78::/32`) from a WireGuard public key.
-pub fn derive_mesh_ipv6(pubkey: &str) -> String {
-    let h = blake3::hash(pubkey.as_bytes());
+/// Compatibility wrapper for existing tests; enforces protocol v2 signature & KEM checks.
+pub fn accept_authenticated_wg_psk_rotation(
+    offer: &PqPskOffer,
+    expected_responder_node_id: &str,
+    initiator_pubkey_b64: &str,
+    responder_kem_alg: KemAlgorithm,
+    responder_kem_sk: &[u8],
+) -> Result<[u8; 32]> {
+    if offer.protocol_version != 2 {
+        anyhow::bail!("Unsupported PQ PSK offer version {}", offer.protocol_version);
+    }
+    if offer.responder_node_id != expected_responder_node_id {
+        anyhow::bail!(
+            "PQ PSK offer responder mismatch: expected '{}', got '{}'",
+            expected_responder_node_id,
+            offer.responder_node_id
+        );
+    }
+    if offer.kem_alg != responder_kem_alg {
+        anyhow::bail!(
+            "PQ PSK offer KEM algorithm mismatch: expected {}, got {}",
+            responder_kem_alg.as_str(),
+            offer.kem_alg.as_str()
+        );
+    }
+    let kem_ct = general_purpose::STANDARD
+        .decode(&offer.kem_ciphertext_b64)
+        .map_err(|e| anyhow!("Invalid PQ PSK kem_ciphertext_b64: {}", e))?;
+    let canonical = canonical_psk_offer_bytes_v2(
+        &offer.group_id,
+        &offer.initiator_node_id,
+        &offer.responder_node_id,
+        &offer.initiator_wg_pubkey,
+        &offer.responder_wg_pubkey,
+        &offer.responder_kem_pubkey_digest,
+        offer.psk_epoch,
+        offer.kem_alg,
+        &kem_ct,
+        offer.timestamp_ms,
+    );
+    verify_message(
+        offer.sig_alg,
+        initiator_pubkey_b64,
+        &canonical,
+        &offer.signature_b64,
+    )
+    .map_err(|e| {
+        anyhow!(
+            "PQ PSK offer failed {} signature verification for initiator '{}': {}",
+            offer.sig_alg.as_str(),
+            offer.initiator_node_id,
+            e
+        )
+    })?;
+    let ss = kem_decapsulate(offer.kem_alg, responder_kem_sk, &kem_ct)?;
+    derive_wg_psk_256_bound(
+        &ss,
+        &offer.group_id,
+        &offer.initiator_node_id,
+        &offer.initiator_wg_pubkey,
+        &offer.responder_node_id,
+        &offer.responder_wg_pubkey,
+        &offer.responder_kem_pubkey_digest,
+        offer.psk_epoch,
+        offer.kem_alg,
+    )
+}
+
+// =============================================================================
+// RFC 4193 Organization-Level /48 IPv6 ULA & Collision-Safe IPv4 Allocation
+// =============================================================================
+
+/// Generate a fresh RFC 4193 Section 3.1 organization-level `/48` ULA prefix:
+/// `0xfd` followed by 40 cryptographically random Global ID bits (`fdXX:XXXX:XXXX::/48`).
+pub fn generate_rfc4193_org_ula_prefix() -> [u8; 6] {
+    let mut prefix = [0u8; 6];
+    prefix[0] = 0xfd;
+    rand::thread_rng().fill_bytes(&mut prefix[1..6]);
+    prefix
+}
+
+/// Deterministically derive a fallback RFC 4193 `/48` prefix for legacy configs that predate
+/// persisted `overlay_ula_prefix` (tagged with org_id + group_id for org isolation).
+pub fn fallback_org_ula_prefix(org_id: &str, group_id: &str) -> [u8; 6] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"NEXUS-RFC4193-ORG-ULA-v1|");
+    hasher.update(org_id.as_bytes());
+    hasher.update(b"|");
+    hasher.update(group_id.as_bytes());
+    let h = hasher.finalize();
     let b = h.as_bytes();
-    let g1 = u16::from_be_bytes([b[0], b[1]]);
-    let g2 = u16::from_be_bytes([b[2], b[3]]);
-    let g3 = u16::from_be_bytes([b[4], b[5]]);
-    let g4 = u16::from_be_bytes([b[6], b[7]]).max(1);
-    format!("fd00:6e78::{:04x}:{:04x}:{:04x}:{:04x}", g1, g2, g3, g4)
+    [0xfd, b[0], b[1], b[2], b[3], b[4]]
+}
+
+/// Format a 6-byte RFC 4193 `/48` prefix as canonical CIDR string (e.g. `"fd3a:91bc:04e2::/48"`).
+pub fn format_ula_prefix_48(prefix: &[u8; 6]) -> String {
+    let g0 = u16::from_be_bytes([prefix[0], prefix[1]]);
+    let g1 = u16::from_be_bytes([prefix[2], prefix[3]]);
+    let g2 = u16::from_be_bytes([prefix[4], prefix[5]]);
+    format!("{:04x}:{:04x}:{:04x}::/48", g0, g1, g2)
+}
+
+/// Parse a canonical RFC 4193 `/48` ULA prefix string (`"fdXX:XXXX:XXXX::/48"`).
+pub fn parse_ula_prefix_48(raw: &str) -> Result<[u8; 6]> {
+    let stripped = raw
+        .trim()
+        .strip_suffix("/48")
+        .ok_or_else(|| anyhow!("RFC 4193 org ULA prefix '{}' must end with /48", raw))?;
+    let addr: std::net::Ipv6Addr = stripped
+        .parse()
+        .map_err(|e| anyhow!("Invalid RFC 4193 ULA prefix '{}': {}", raw, e))?;
+    let octets = addr.octets();
+    if octets[0] != 0xfd {
+        anyhow::bail!("RFC 4193 ULA prefix '{}' must start with fd00::/8", raw);
+    }
+    if octets[6..16].iter().any(|&b| b != 0) {
+        anyhow::bail!("RFC 4193 /48 ULA prefix '{}' must have zero host/subnet bits", raw);
+    }
+    Ok([octets[0], octets[1], octets[2], octets[3], octets[4], octets[5]])
+}
+
+/// Derive a stable RFC 4193 node IPv6 address beneath an organization's persisted `/48` ULA prefix:
+/// `[0..6] = org_ula_48`, `[6..8] = 16-bit group Subnet ID`, `[8..16] = 64-bit node Interface ID`.
+pub fn derive_org_mesh_ipv6(
+    org_ula_prefix: &[u8; 6],
+    group_id: &str,
+    wg_pubkey: &str,
+) -> std::net::Ipv6Addr {
+    let mut sub_h = blake3::Hasher::new();
+    sub_h.update(b"NEXUS-ULA-SUBNET-v1|");
+    sub_h.update(group_id.as_bytes());
+    let sub_b = sub_h.finalize();
+
+    let mut iid_h = blake3::Hasher::new();
+    iid_h.update(b"NEXUS-ULA-IID-v1|");
+    iid_h.update(wg_pubkey.as_bytes());
+    let iid_b = iid_h.finalize();
+
+    let mut octets = [0u8; 16];
+    octets[0..6].copy_from_slice(org_ula_prefix);
+    octets[6] = sub_b.as_bytes()[0];
+    octets[7] = sub_b.as_bytes()[1];
+    octets[8..16].copy_from_slice(&iid_b.as_bytes()[0..8]);
+    if octets[8..16].iter().all(|&b| b == 0) {
+        octets[15] = 1;
+    }
+    std::net::Ipv6Addr::from(octets)
+}
+
+/// Deterministically derive a compatibility IPv4 address (`100.64.0.1`–`100.127.255.254`)
+/// with an explicit collision-resolution `nonce` (`nonce = 0` matches legacy `derive_mesh_ipv4`).
+pub fn derive_mesh_ipv4_with_nonce(pubkey: &str, nonce: u32) -> std::net::Ipv4Addr {
+    let h = if nonce == 0 {
+        blake3::hash(pubkey.as_bytes())
+    } else {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(pubkey.as_bytes());
+        hasher.update(b"|collision-nonce|");
+        hasher.update(&nonce.to_be_bytes());
+        hasher.finalize()
+    };
+    let b = h.as_bytes();
+    let octet2 = 64 + (b[0] & 0x3F);
+    let octet3 = b[1];
+    let octet4 = (b[2] % 254) + 1;
+    std::net::Ipv4Addr::new(100, octet2, octet3, octet4)
+}
+
+/// Check whether a candidate overlay IPv4 collides with any active physical host interface IP
+/// (e.g. mobile carrier CGNAT `100.64.x.y`). Returns the conflicting interface name if found.
+pub fn detect_host_ipv4_conflict(candidate: std::net::Ipv4Addr) -> Option<String> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if let Ok(ifaces) = get_if_addrs::get_if_addrs() {
+        for iface in ifaces {
+            if iface.name == "nexus0" || iface.name.starts_with("wg") {
+                continue;
+            }
+            if let std::net::IpAddr::V4(host_v4) = iface.addr.ip() {
+                if host_v4 == candidate {
+                    return Some(iface.name);
+                }
+            }
+        }
+    }
+    let _ = candidate;
+    None
+}
+
+/// Allocate a collision-free compatibility IPv4 avoiding both `occupied` peer IPs and local host IPs.
+pub fn allocate_collision_free_mesh_ipv4(
+    wg_pubkey: &str,
+    occupied: &std::collections::BTreeSet<std::net::Ipv4Addr>,
+) -> Result<std::net::Ipv4Addr> {
+    for nonce in 0..1024u32 {
+        let cand = derive_mesh_ipv4_with_nonce(wg_pubkey, nonce);
+        if !occupied.contains(&cand) && detect_host_ipv4_conflict(cand).is_none() {
+            return Ok(cand);
+        }
+    }
+    anyhow::bail!("Exhausted collision-free IPv4 overlay allocation attempts")
+}
+
+/// Deterministically derive a compatibility IPv4 (`100.64.0.1` – `100.127.255.254`) from a WireGuard pubkey.
+pub fn derive_mesh_ipv4(pubkey: &str) -> String {
+    derive_mesh_ipv4_with_nonce(pubkey, 0).to_string()
+}
+
+/// Legacy fallback ULA derivation (prefer `derive_org_mesh_ipv6` with persisted org `/48` ULA prefix).
+pub fn derive_mesh_ipv6(pubkey: &str) -> String {
+    let default_prefix = [0xfd, 0x00, 0x6e, 0x78, 0x00, 0x00];
+    derive_org_mesh_ipv6(&default_prefix, "default", pubkey).to_string()
+}
+
+// =============================================================================
+// Production-Safe Persistent Overlay Identity (`<data_dir>/overlay_identity.json`)
+// =============================================================================
+
+pub const OVERLAY_IDENTITY_FILE_NAME: &str = "overlay_identity.json";
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PersistedOverlayIdentity {
+    pub version: u32,
+    pub node_id: String,
+    pub org_id: String,
+    pub ed25519_pubkey_b64: String,
+    pub wg_privkey_b64: String,
+    pub wg_pubkey_b64: String,
+    pub pq_kem_alg: KemAlgorithm,
+    pub pq_kem_sk_b64: String,
+    pub pq_kem_pk_b64: String,
+    pub created_at_ms: u64,
+    pub rotation_generation: u64,
+}
+
+impl PersistedOverlayIdentity {
+    pub fn wg_privkey_bytes(&self) -> Result<[u8; 32]> {
+        let raw = general_purpose::STANDARD
+            .decode(&self.wg_privkey_b64)
+            .map_err(|e| anyhow!("Invalid wg_privkey_b64: {}", e))?;
+        raw.try_into()
+            .map_err(|_| anyhow!("wg_privkey_b64 must decode to exactly 32 bytes"))
+    }
+
+    pub fn wg_pubkey_bytes(&self) -> Result<[u8; 32]> {
+        let raw = general_purpose::STANDARD
+            .decode(&self.wg_pubkey_b64)
+            .map_err(|e| anyhow!("Invalid wg_pubkey_b64: {}", e))?;
+        raw.try_into()
+            .map_err(|_| anyhow!("wg_pubkey_b64 must decode to exactly 32 bytes"))
+    }
+
+    pub fn pq_kem_sk_bytes(&self) -> Result<Vec<u8>> {
+        general_purpose::STANDARD
+            .decode(&self.pq_kem_sk_b64)
+            .map_err(|e| anyhow!("Invalid pq_kem_sk_b64: {}", e))
+    }
+
+    pub fn pq_kem_pk_bytes(&self) -> Result<Vec<u8>> {
+        general_purpose::STANDARD
+            .decode(&self.pq_kem_pk_b64)
+            .map_err(|e| anyhow!("Invalid pq_kem_pk_b64: {}", e))
+    }
+}
+
+fn generate_fresh_overlay_identity(
+    node_id: &str,
+    org_id: &str,
+    ed25519_pubkey_b64: &str,
+    pq_kem_alg: KemAlgorithm,
+    rotation_generation: u64,
+) -> Result<PersistedOverlayIdentity> {
+    let mut privkey_bytes = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut privkey_bytes);
+    privkey_bytes[0] &= 248;
+    privkey_bytes[31] &= 127;
+    privkey_bytes[31] |= 64;
+    let pubkey_bytes = x25519_basepoint(privkey_bytes);
+    let (pq_sk, pq_pk) = crate::security::crypto::kem_generate_keypair(pq_kem_alg)?;
+    Ok(PersistedOverlayIdentity {
+        version: 1,
+        node_id: node_id.to_string(),
+        org_id: org_id.to_string(),
+        ed25519_pubkey_b64: ed25519_pubkey_b64.to_string(),
+        wg_privkey_b64: general_purpose::STANDARD.encode(privkey_bytes),
+        wg_pubkey_b64: general_purpose::STANDARD.encode(pubkey_bytes),
+        pq_kem_alg,
+        pq_kem_sk_b64: general_purpose::STANDARD.encode(pq_sk),
+        pq_kem_pk_b64: general_purpose::STANDARD.encode(pq_pk),
+        created_at_ms: crate::security::now_ms(),
+        rotation_generation,
+    })
+}
+
+fn write_overlay_identity_atomic(path: &std::path::Path, id: &PersistedOverlayIdentity) -> Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp_path = path.with_extension("json.tmp");
+    let bytes = serde_json::to_vec_pretty(id)?;
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp_path, path)?;
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        if let Ok(dir_f) = std::fs::File::open(parent) {
+            let _ = dir_f.sync_all();
+        }
+    }
+    Ok(())
+}
+
+/// Load and validate `<data_dir>/overlay_identity.json` with fail-closed semantics:
+/// - If the file exists, validates JSON integrity, node/org/Ed25519 binding, X25519 key derivation,
+///   and (when `expected_enrolled_wg_pubkey` is `Some`) exact match against cluster state.
+/// - If the file is missing AND `expected_enrolled_wg_pubkey` is `Some`, **FAILS CLOSED** rather
+///   than silently regenerating a new node identity/IP! Operator must restore from backup or execute
+///   explicit authenticated `nexus node rotate-overlay-key`.
+/// - Only creates a fresh identity atomically on virgin first boot (`expected_enrolled_wg_pubkey == None`).
+pub fn load_or_init_overlay_identity(
+    data_dir: &std::path::Path,
+    node_id: &str,
+    org_id: &str,
+    ed25519_pubkey_b64: &str,
+    expected_enrolled_wg_pubkey: Option<&str>,
+    default_kem_alg: KemAlgorithm,
+) -> Result<PersistedOverlayIdentity> {
+    let path = data_dir.join(OVERLAY_IDENTITY_FILE_NAME);
+    if path.exists() {
+        let raw = std::fs::read(&path).map_err(|e| {
+            anyhow!(
+                "Fail-closed: unable to read overlay identity '{}': {}",
+                path.display(),
+                e
+            )
+        })?;
+        let parsed: PersistedOverlayIdentity = serde_json::from_slice(&raw).map_err(|e| {
+            anyhow!(
+                "Fail-closed: corrupted overlay identity '{}' ({}); refusing silent regeneration. Restore from backup or run authenticated 'nexus node rotate-overlay-key'.",
+                path.display(),
+                e
+            )
+        })?;
+        if parsed.node_id != node_id || parsed.org_id != org_id {
+            anyhow::bail!(
+                "Fail-closed: overlay identity binding mismatch (file has {}@{}, expected {}@{})",
+                parsed.node_id,
+                parsed.org_id,
+                node_id,
+                org_id
+            );
+        }
+        if parsed.ed25519_pubkey_b64 != ed25519_pubkey_b64 {
+            anyhow::bail!(
+                "Fail-closed: overlay identity Ed25519 pubkey does not match node identity.json"
+            );
+        }
+        let sk = parsed.wg_privkey_bytes()?;
+        let derived_pk = general_purpose::STANDARD.encode(x25519_basepoint(sk));
+        if derived_pk != parsed.wg_pubkey_b64 {
+            anyhow::bail!("Fail-closed: overlay identity wg_privkey/wg_pubkey cryptographic mismatch");
+        }
+        if let Some(expected_wg) = expected_enrolled_wg_pubkey {
+            if parsed.wg_pubkey_b64 != expected_wg {
+                anyhow::bail!(
+                    "Fail-closed: local overlay_identity.json wg_pubkey '{}' does not match cluster-enrolled '{}'. Restore backup or run authenticated 'nexus node rotate-overlay-key'.",
+                    parsed.wg_pubkey_b64,
+                    expected_wg
+                );
+            }
+        }
+        return Ok(parsed);
+    }
+
+    if let Some(expected_wg) = expected_enrolled_wg_pubkey {
+        anyhow::bail!(
+            "Fail-closed: overlay identity '{}' is missing for already-enrolled node '{}' (expected wg_pubkey='{}'). Refusing to silently regenerate a new mesh identity/address. Restore overlay_identity.json from backup or run authenticated 'nexus node rotate-overlay-key'.",
+            path.display(),
+            node_id,
+            expected_wg
+        );
+    }
+
+    let fresh = generate_fresh_overlay_identity(node_id, org_id, ed25519_pubkey_b64, default_kem_alg, 1)?;
+    write_overlay_identity_atomic(&path, &fresh)?;
+    Ok(fresh)
+}
+
+/// Explicit authenticated recovery/rotation helper: atomically generates a new overlay identity
+/// with incremented `rotation_generation` and persists it to `<data_dir>/overlay_identity.json`.
+pub fn rotate_overlay_identity_atomic(
+    data_dir: &std::path::Path,
+    node_id: &str,
+    org_id: &str,
+    ed25519_pubkey_b64: &str,
+    pq_kem_alg: KemAlgorithm,
+) -> Result<PersistedOverlayIdentity> {
+    let path = data_dir.join(OVERLAY_IDENTITY_FILE_NAME);
+    let prev_gen = std::fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<PersistedOverlayIdentity>(&b).ok())
+        .map(|p| p.rotation_generation)
+        .unwrap_or(0);
+    let next = generate_fresh_overlay_identity(
+        node_id,
+        org_id,
+        ed25519_pubkey_b64,
+        pq_kem_alg,
+        prev_gen.saturating_add(1),
+    )?;
+    write_overlay_identity_atomic(&path, &next)?;
+    Ok(next)
 }
 
 /// WireGuardManager handles zero-trust VPN mesh networking
@@ -544,6 +1114,156 @@ mod tests {
             0xeb, 0xa4, 0xa9, 0x8e, 0xaa, 0x9b, 0x4e, 0x6a,
         ];
         assert_eq!(x25519_basepoint(alice_priv), expected_pub);
+    }
+
+    #[test]
+    fn rfc4193_org_ula_isolation_and_ipv4_collision_resolution() {
+        let org_a = generate_rfc4193_org_ula_prefix();
+        let org_b = generate_rfc4193_org_ula_prefix();
+        assert_eq!(org_a[0], 0xfd);
+        assert_eq!(org_b[0], 0xfd);
+        assert_ne!(org_a, org_b, "Distinct random 40-bit RFC 4193 Global IDs must isolate orgs");
+
+        let s = format_ula_prefix_48(&org_a);
+        assert_eq!(parse_ula_prefix_48(&s).unwrap(), org_a);
+        assert!(parse_ula_prefix_48("2001:db8:1234::/48").is_err(), "Non-fd00::/8 must be rejected");
+        assert!(parse_ula_prefix_48("fd00:1234:5678:0001::/48").is_err(), "Non-zero subnet bits must fail /48 parse");
+
+        let v6_a = derive_org_mesh_ipv6(&org_a, "pool:prod", "wg-pub-1");
+        let v6_b = derive_org_mesh_ipv6(&org_b, "pool:prod", "wg-pub-1");
+        assert_ne!(v6_a, v6_b);
+        assert_eq!(&v6_a.octets()[0..6], &org_a);
+
+        // IPv4 collision resolution skips occupied peer addresses deterministically
+        let base_v4 = derive_mesh_ipv4_with_nonce("wg-pub-1", 0);
+        let mut occupied = std::collections::BTreeSet::new();
+        occupied.insert(base_v4);
+        let resolved = allocate_collision_free_mesh_ipv4("wg-pub-1", &occupied).unwrap();
+        assert_ne!(resolved, base_v4);
+    }
+
+    #[test]
+    fn strict_v2_pq_psk_enforces_transcript_replay_freshness_and_downgrade() {
+        let (init_sk, init_pk) =
+            crate::security::crypto::generate_signing_keypair(SignatureAlgorithm::Ed25519).unwrap();
+        let (resp_kem_sk, resp_kem_pk) =
+            crate::security::crypto::kem_generate_keypair(KemAlgorithm::XWing768).unwrap();
+        let now = 1_797_200_000_000u64;
+
+        let (offer, psk_init) = initiate_authenticated_wg_psk_rotation_v2(
+            "pool:cloud",
+            "node-a",
+            "wg-pk-a",
+            SignatureAlgorithm::Ed25519,
+            &init_sk,
+            "node-b",
+            "wg-pk-b",
+            KemAlgorithm::XWing768,
+            &resp_kem_pk,
+            1,
+            now,
+        )
+        .unwrap();
+
+        let psk_resp = accept_authenticated_wg_psk_rotation_v2(
+            &offer,
+            "pool:cloud",
+            "node-b",
+            "wg-pk-b",
+            &resp_kem_pk,
+            Some("wg-pk-a"),
+            &init_pk,
+            KemAlgorithm::XWing768,
+            &resp_kem_sk,
+            0,
+            now + 500,
+        )
+        .unwrap();
+        assert_eq!(psk_init, psk_resp);
+
+        // Replay of epoch 1 when last_accepted_epoch=1 MUST fail
+        assert!(accept_authenticated_wg_psk_rotation_v2(
+            &offer, "pool:cloud", "node-b", "wg-pk-b", &resp_kem_pk, Some("wg-pk-a"),
+            &init_pk, KemAlgorithm::XWing768, &resp_kem_sk, 1, now + 500
+        ).is_err());
+
+        // Stale timestamp (> 300s skew) MUST fail
+        assert!(accept_authenticated_wg_psk_rotation_v2(
+            &offer, "pool:cloud", "node-b", "wg-pk-b", &resp_kem_pk, Some("wg-pk-a"),
+            &init_pk, KemAlgorithm::XWing768, &resp_kem_sk, 0, now + WG_PQ_PSK_MAX_SKEW_MS + 10
+        ).is_err());
+
+        // Cross-cluster group_id substitution MUST fail
+        assert!(accept_authenticated_wg_psk_rotation_v2(
+            &offer, "pool:other", "node-b", "wg-pk-b", &resp_kem_pk, Some("wg-pk-a"),
+            &init_pk, KemAlgorithm::XWing768, &resp_kem_sk, 0, now
+        ).is_err());
+
+        // Algorithm downgrade / mismatch MUST fail
+        assert!(accept_authenticated_wg_psk_rotation_v2(
+            &offer, "pool:cloud", "node-b", "wg-pk-b", &resp_kem_pk, Some("wg-pk-a"),
+            &init_pk, KemAlgorithm::MlKem1024, &resp_kem_sk, 0, now
+        ).is_err());
+
+        // Responder WG key substitution MUST fail
+        assert!(accept_authenticated_wg_psk_rotation_v2(
+            &offer, "pool:cloud", "node-b", "wg-pk-other", &resp_kem_pk, Some("wg-pk-a"),
+            &init_pk, KemAlgorithm::XWing768, &resp_kem_sk, 0, now
+        ).is_err());
+    }
+
+    #[test]
+    fn persistent_overlay_identity_survives_restart_fails_closed_when_missing_and_rotates_cleanly() {
+        let dir = std::env::temp_dir().join(format!("nexus-wg-id-test-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. First virgin boot creates and persists overlay_identity.json atomically
+        let id1 = load_or_init_overlay_identity(
+            &dir,
+            "node-1",
+            "org-aerea",
+            "ed-pk-1",
+            None,
+            KemAlgorithm::XWing768,
+        )
+        .unwrap();
+        // 2. Restart reloads identical WG pubkey & PQ KEM key
+        let id2 = load_or_init_overlay_identity(
+            &dir,
+            "node-1",
+            "org-aerea",
+            "ed-pk-1",
+            Some(&id1.wg_pubkey_b64),
+            KemAlgorithm::XWing768,
+        )
+        .unwrap();
+        assert_eq!(id1.wg_pubkey_b64, id2.wg_pubkey_b64);
+        assert_eq!(id1.pq_kem_pk_b64, id2.pq_kem_pk_b64);
+
+        // 3. Corrupted file MUST fail closed (never silently regenerate!)
+        let id_path = dir.join(OVERLAY_IDENTITY_FILE_NAME);
+        std::fs::write(&id_path, b"{corrupt-json").unwrap();
+        assert!(load_or_init_overlay_identity(
+            &dir, "node-1", "org-aerea", "ed-pk-1", Some(&id1.wg_pubkey_b64), KemAlgorithm::XWing768
+        ).is_err());
+
+        // 4. Missing file for already-enrolled node MUST fail closed!
+        std::fs::remove_file(&id_path).unwrap();
+        assert!(load_or_init_overlay_identity(
+            &dir, "node-1", "org-aerea", "ed-pk-1", Some(&id1.wg_pubkey_b64), KemAlgorithm::XWing768
+        ).is_err());
+
+        // 5. Explicit authenticated rotation recovers cleanly with generation=1 (or incremented)
+        let rotated = rotate_overlay_identity_atomic(
+            &dir, "node-1", "org-aerea", "ed-pk-1", KemAlgorithm::XWing768
+        ).unwrap();
+        assert_ne!(rotated.wg_pubkey_b64, id1.wg_pubkey_b64);
+        let reloaded = load_or_init_overlay_identity(
+            &dir, "node-1", "org-aerea", "ed-pk-1", Some(&rotated.wg_pubkey_b64), KemAlgorithm::XWing768
+        ).unwrap();
+        assert_eq!(reloaded.wg_pubkey_b64, rotated.wg_pubkey_b64);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

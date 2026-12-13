@@ -1957,6 +1957,10 @@ pub async fn api_cluster_join(req: &mut Request, depot: &mut Depot, res: &mut Re
         api_addr: payload.api_addr.clone(),
         ed25519_pubkey: payload.ed25519_pubkey.clone(),
         iroh_endpoint_id: payload.iroh_endpoint_id.clone(),
+        overlay_wg_pubkey: None,
+        overlay_wg_endpoint: None,
+        overlay_ipv6: None,
+        overlay_ipv4: None,
     };
     st.register_dynamic_node(bootstrap_entry.clone());
 

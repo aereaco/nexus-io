@@ -289,10 +289,27 @@ async fn workstream_4_pq_wireguard_overlay_stun_metadata_and_internal_mesh_dns()
         .as_str()
         .unwrap()
         .starts_with("100."));
-    assert!(ov0_init["local"]["mesh_ipv6"]
+    let org_ula_prefix = ov0_init["org_ula_prefix"]
+        .as_str()
+        .expect("org_ula_prefix must be present");
+    assert!(
+        org_ula_prefix.starts_with("fd") && org_ula_prefix.ends_with("::/48"),
+        "Expected RFC 4193 /48 org ULA prefix, got {}",
+        org_ula_prefix
+    );
+    let org_prefix_bytes = nexus_io::storage::wireguard::parse_ula_prefix_48(org_ula_prefix).unwrap();
+    let local_v6: std::net::Ipv6Addr = ov0_init["local"]["mesh_ipv6"]
         .as_str()
         .unwrap()
-        .starts_with("fd00:6e78::"));
+        .parse()
+        .unwrap();
+    assert_eq!(
+        &local_v6.octets()[0..6],
+        &org_prefix_bytes,
+        "Local mesh IPv6 {} must lie inside org RFC 4193 /48 {}",
+        local_v6,
+        org_ula_prefix
+    );
 
     // Verify PeerConfig::effective_pq_posture refuses to claim HybridPqPsk without non-zero PSK!
     let dishonest_peer = PeerConfig {
@@ -304,6 +321,7 @@ async fn workstream_4_pq_wireguard_overlay_stun_metadata_and_internal_mesh_dns()
             kem_alg: KemAlgorithm::XWing768,
             psk_epoch: 1,
             rotated_at_ms: now_ms(),
+            handshake_confirmed_at_ms: 0,
         },
     };
     assert_eq!(

@@ -287,8 +287,10 @@ pub async fn daemon_api_raw_bytes_tls(
     }
     req.push_str("\r\n");
 
-    let tcp = TcpStream::connect((host, port))
+    let io_timeout = std::time::Duration::from_secs(30);
+    let tcp = tokio::time::timeout(io_timeout, TcpStream::connect((host, port)))
         .await
+        .map_err(|_| anyhow!("Timed out connecting to HTTP endpoint {}:{}", host, port))?
         .with_context(|| format!("Failed connecting to HTTP endpoint {}:{}", host, port))?;
 
     if use_tls {
@@ -316,14 +318,24 @@ pub async fn daemon_api_raw_bytes_tls(
         let sni_host = tls_cfg.server_name.as_deref().unwrap_or(host);
         let server_name = rustls::pki_types::ServerName::try_from(sni_host.to_string())
             .map_err(|_| anyhow!("Invalid TLS SNI host '{}'", sni_host))?;
-        let mut tls_stream = connector
-            .connect(server_name, tcp)
+        let mut tls_stream = tokio::time::timeout(io_timeout, connector.connect(server_name, tcp))
             .await
+            .map_err(|_| anyhow!("TLS handshake timed out for {}:{}", host, port))?
             .context("TLS handshake failed")?;
-        exchange_http_bytes(&mut tls_stream, req.as_bytes(), body_bytes).await
+        tokio::time::timeout(
+            io_timeout,
+            exchange_http_bytes(&mut tls_stream, req.as_bytes(), body_bytes),
+        )
+        .await
+        .map_err(|_| anyhow!("HTTPS request to {} timed out after 30s", effective_path))?
     } else {
         let mut tcp = tcp;
-        exchange_http_bytes(&mut tcp, req.as_bytes(), body_bytes).await
+        tokio::time::timeout(
+            io_timeout,
+            exchange_http_bytes(&mut tcp, req.as_bytes(), body_bytes),
+        )
+        .await
+        .map_err(|_| anyhow!("HTTP request to {} timed out after 30s", effective_path))?
     }
 }
 

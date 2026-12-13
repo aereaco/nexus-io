@@ -700,6 +700,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     cfg.wire_require_auth =
                         args[3..].iter().any(|a| a == "--wire-require-auth");
                     cfg.overlay_wg = args[3..].iter().any(|a| a == "--overlay-wg");
+                    if let Some(p) = parse_flag_value(&args[3..], "", "--overlay-wg-port")
+                        .and_then(|v| v.parse::<u16>().ok())
+                    {
+                        cfg.overlay_wg_port = p;
+                    }
+                    if let Some(ifn) = parse_flag_value(&args[3..], "", "--overlay-wg-if") {
+                        cfg.overlay_wg_interface = ifn;
+                    }
+                    // Repeatable `--overlay-peer node_id=ip:port` for Stage 1 explicit known endpoints
+                    let mut idx_a = 3;
+                    while idx_a + 1 < args.len() {
+                        if args[idx_a] == "--overlay-peer" {
+                            if let Some((nid, ep)) = args[idx_a + 1].split_once('=') {
+                                cfg.overlay_static_peers
+                                    .insert(nid.trim().to_string(), ep.trim().to_string());
+                            }
+                            idx_a += 2;
+                        } else {
+                            idx_a += 1;
+                        }
+                    }
                     cfg.stun_endpoint = parse_flag_value(&args[3..], "", "--stun-endpoint");
                     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
                     rt.block_on(nexus_io::daemon::run_node_daemon(cfg))?;
@@ -707,6 +728,51 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 "join" => {
                     run_node_join_cli(&args[3..])?;
+                    return Ok(());
+                }
+                "rotate-overlay-key" => {
+                    let data_dir = parse_flag_value(&args[3..], "-d", "--data-dir").unwrap_or_else(|| {
+                        eprintln!("Usage: nexus node rotate-overlay-key --data-dir <dir> [--kem <x-wing-768|ml-kem-768|ml-kem-1024>] [--api <url> --operator-key <admin.key.json> --tls-ca <ca.pem>]");
+                        std::process::exit(2);
+                    });
+                    if let Some(api) = parse_flag_value(&args[3..], "", "--api") {
+                        let op = load_cli_operator_key(&args[3..])?;
+                        let (status, json) = cli_api_json_signed(
+                            "POST",
+                            &api,
+                            "/api/v1/mesh/overlay/rotate-identity",
+                            Some(&serde_json::json!({})),
+                            &op,
+                            &args[3..],
+                        )?;
+                        println!("{}", serde_json::to_string_pretty(&json)?);
+                        if status != 200 {
+                            std::process::exit(1);
+                        }
+                        return Ok(());
+                    }
+                    // Offline local recovery: read identity.json and atomically rotate overlay_identity.json
+                    let id_raw = std::fs::read_to_string(std::path::Path::new(&data_dir).join("identity.json"))?;
+                    let local_id: nexus_io::security::NodeLocalIdentity = serde_json::from_str(&id_raw)?;
+                    let kem_alg = parse_flag_value(&args[3..], "", "--kem")
+                        .map(|s| nexus_io::security::KemAlgorithm::parse(&s))
+                        .transpose()?
+                        .unwrap_or(nexus_io::security::KemAlgorithm::XWing768);
+                    let rotated = nexus_io::storage::wireguard::rotate_overlay_identity_atomic(
+                        std::path::Path::new(&data_dir),
+                        &local_id.node_id,
+                        &local_id.org_id,
+                        &local_id.ed25519_pubkey,
+                        kem_alg,
+                    )?;
+                    println!(
+                        "Rotated overlay identity for '{}' (gen={}, wg_pubkey={}, kem={}) -> {}/overlay_identity.json",
+                        rotated.node_id,
+                        rotated.rotation_generation,
+                        rotated.wg_pubkey_b64,
+                        rotated.pq_kem_alg.as_str(),
+                        data_dir
+                    );
                     return Ok(());
                 }
                 "capabilities" => {
@@ -899,21 +965,52 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Ok(());
         }
         "mesh" => {
-            if args.get(2).map(|s| s.as_str()) != Some("status") {
-                eprintln!("Usage: nexus mesh status --api <url> --operator-key <op.key.json>");
-                std::process::exit(2);
-            }
+            let sub = args.get(2).map(|s| s.as_str()).unwrap_or("");
             let api = parse_flag_value(&args[3..], "", "--api")
                 .unwrap_or_else(|| "http://127.0.0.1:8101".to_string());
             let op = load_cli_operator_key(&args[3..])?;
-            let (status, json) = cli_api_json_signed(
-                "GET",
-                &api,
-                "/api/v1/mesh/status",
-                None,
-                &op,
-                &args[3..],
-            )?;
+            let (status, json) = match sub {
+                "status" => cli_api_json_signed(
+                    "GET",
+                    &api,
+                    "/api/v1/mesh/status",
+                    None,
+                    &op,
+                    &args[3..],
+                )?,
+                "overlay" => cli_api_json_signed(
+                    "GET",
+                    &api,
+                    "/api/v1/mesh/overlay",
+                    None,
+                    &op,
+                    &args[3..],
+                )?,
+                "rotate-psk" => {
+                    let target = parse_flag_value(&args[3..], "", "--target");
+                    let body = serde_json::json!({ "target_node_id": target });
+                    cli_api_json_signed(
+                        "POST",
+                        &api,
+                        "/api/v1/mesh/overlay/rotate-psk",
+                        Some(&body),
+                        &op,
+                        &args[3..],
+                    )?
+                }
+                "dns" => {
+                    let name = parse_flag_value(&args[3..], "", "--name");
+                    let path = match name {
+                        Some(n) => format!("/api/v1/mesh/dns?name={}", n),
+                        None => "/api/v1/mesh/dns".to_string(),
+                    };
+                    cli_api_json_signed("GET", &api, &path, None, &op, &args[3..])?
+                }
+                _ => {
+                    eprintln!("Usage: nexus mesh <status|overlay|rotate-psk|dns> --api <url> --operator-key <op.key.json> [--tls-ca <ca.crt>]");
+                    std::process::exit(2);
+                }
+            };
             println!("{}", serde_json::to_string_pretty(&json)?);
             if status != 200 {
                 std::process::exit(1);

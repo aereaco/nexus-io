@@ -122,6 +122,19 @@ pub struct BootstrapNodeEntry {
     pub ed25519_pubkey: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub iroh_endpoint_id: Option<String>,
+    /// Optional public WireGuard X25519 key (base64) for pre-election bootstrap peer seeding
+    /// when `api_addr` / `mesh_addr` / `raft_addr` themselves run inside the `nexus0` overlay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay_wg_pubkey: Option<String>,
+    /// Optional public WireGuard UDP underlay endpoint (`ip:port`) for Stage 1 static peering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay_wg_endpoint: Option<String>,
+    /// Optional deterministic overlay IPv6 ULA (`fdXX:...`) for bootstrap route installation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay_ipv6: Option<String>,
+    /// Optional deterministic overlay IPv4 (`100.64.x.y`) for bootstrap route installation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay_ipv4: Option<String>,
 }
 
 /// Public-only cluster bootstrap metadata containing enrolled Node, Operator, and ArtifactSigner
@@ -139,6 +152,10 @@ pub struct ClusterBootstrapFile {
     pub operators: BTreeMap<String, OperatorPublicDescriptor>,
     #[serde(default)]
     pub artifact_signers: BTreeMap<String, ArtifactSignerPublicDescriptor>,
+    /// RFC 4193 §3.1 organization-level `/48` IPv6 ULA prefix (`fdXX:XXXX:XXXX::/48`) generated
+    /// once per org/cluster so node IPv6 overlay addresses are stable and org-isolated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay_ula_prefix: Option<String>,
 }
 
 fn derive_default_raft_addr(mesh_addr: &str) -> String {
@@ -205,6 +222,10 @@ pub fn init_cluster_bootstrap_from_public(
                 api_addr: np.api_addr.clone(),
                 ed25519_pubkey: np.ed25519_pubkey.clone(),
                 iroh_endpoint_id: np.iroh_endpoint_id.clone(),
+                overlay_wg_pubkey: None,
+                overlay_wg_endpoint: None,
+                overlay_ipv6: None,
+                overlay_ipv4: None,
             },
         );
     }
@@ -238,6 +259,7 @@ pub fn init_cluster_bootstrap_from_public(
         &signing_admin.ed25519_privkey,
     )?;
 
+    let org_ula = crate::storage::wireguard::generate_rfc4193_org_ula_prefix();
     let cfg = ClusterBootstrapFile {
         api_version: "nexus.io/v1".to_string(),
         group_id: group_id.to_string(),
@@ -248,6 +270,7 @@ pub fn init_cluster_bootstrap_from_public(
         nodes,
         operators,
         artifact_signers,
+        overlay_ula_prefix: Some(crate::storage::wireguard::format_ula_prefix_48(&org_ula)),
     };
 
     write_public_json_file(out_path, &cfg)?;
@@ -331,6 +354,12 @@ pub struct NodeDaemonConfig {
     pub wire_require_auth: bool,
     /// Workstream 4: Enable WireGuard PQ overlay management (`--overlay-wg`).
     pub overlay_wg: bool,
+    /// Stage 1: WireGuard UDP listen port (canonical default `51820`).
+    pub overlay_wg_port: u16,
+    /// Stage 1: WireGuard OS TUN interface name (canonical default `"nexus0"`).
+    pub overlay_wg_interface: String,
+    /// Stage 1: Explicit known peer UDP endpoints (`node_id -> ip:port`) before Stage 3 STUN/relay.
+    pub overlay_static_peers: BTreeMap<String, String>,
     /// Workstream 4: Optional external/STUN-discovered `ip:port` endpoint advertised in OpenRaft (`--stun-endpoint`).
     pub stun_endpoint: Option<String>,
     /// Workstream 4: Optional KEM algorithm for WireGuard PQ PSK rotation (defaults to `XWing768`).
@@ -374,6 +403,9 @@ impl NodeDaemonConfig {
             mysqlwire_addr: None,
             wire_require_auth: false,
             overlay_wg: false,
+            overlay_wg_port: crate::storage::wg_dataplane::WG_DEFAULT_UDP_PORT,
+            overlay_wg_interface: "nexus0".to_string(),
+            overlay_static_peers: BTreeMap::new(),
             stun_endpoint: None,
             overlay_pq_kem: crate::security::KemAlgorithm::XWing768,
             #[cfg(feature = "storage-p2p")]
@@ -648,8 +680,17 @@ pub struct DaemonState {
     pub health_probe_interval_ms: u64,
     pub node_dead_timeout_ms: u64,
     pub storage_replication_factor: usize,
-    /// Workstream 4: Node-local WireGuard PQ overlay state (X25519 + X-Wing/ML-KEM-1024 PSK rotation).
+    /// Node local persistent data directory (`identity.json`, `overlay_identity.json`, `state.db`).
+    pub data_dir: PathBuf,
+    /// Workstream 4: Node-local WireGuard PQ overlay state (X25519 + X-Wing/ML-KEM PSK rotation).
     pub overlay: Arc<RwLock<mesh_overlay::LocalOverlayState>>,
+    /// Observable overlay identity initialization state (`"loaded"` | `"failed_closed:..."`).
+    pub overlay_identity_state: Arc<RwLock<String>>,
+    /// Observable WireGuard OS interface readiness state (decoupled from consensus readiness!).
+    pub overlay_interface_state: Arc<RwLock<crate::storage::wg_dataplane::OverlayInterfaceState>>,
+    /// Live `boringtun` + OS TUN dataplane handle when `--overlay-wg` + `net-vpn` is active.
+    #[cfg(feature = "net-vpn")]
+    pub wg_tunnel: Arc<RwLock<Option<Arc<crate::storage::wg_dataplane::LiveWgTunnel>>>>,
     /// Per-node isolated HardwareRegistry (local physical peripherals + live OS consent provider).
     pub hardware: Arc<crate::hardware::HardwareRegistry>,
     /// Per-node ZCZS `NexusSharedArena`-backed binary device session manager.
@@ -689,6 +730,10 @@ impl DaemonState {
                         api_addr: n.api_addr.clone(),
                         ed25519_pubkey: n.ed25519_pubkey.clone(),
                         iroh_endpoint_id: n.iroh_endpoint_id.clone(),
+                        overlay_wg_pubkey: None,
+                        overlay_wg_endpoint: None,
+                        overlay_ipv6: None,
+                        overlay_ipv4: None,
                     },
                 );
             }
@@ -3342,6 +3387,12 @@ impl SpawnedDaemonHandle {
             let _ = tokio::time::timeout(Duration::from_millis(250), t).await;
         }
         self.overlay_task.abort();
+        #[cfg(feature = "net-vpn")]
+        if let Ok(mut g) = self.state.wg_tunnel.write() {
+            if let Some(t) = g.take() {
+                t.shutdown();
+            }
+        }
         self.health_task.abort();
         self.reconciler_task.abort();
         self.bootstrap_task.abort();
@@ -3436,6 +3487,10 @@ pub fn build_daemon_router(state: Arc<DaemonState>) -> Router {
         .push(
             Router::with_path("/api/v1/mesh/overlay/rotate-psk")
                 .post(mesh_overlay::api_mesh_overlay_rotate_psk),
+        )
+        .push(
+            Router::with_path("/api/v1/mesh/overlay/rotate-identity")
+                .post(mesh_overlay::api_mesh_overlay_rotate_identity),
         )
         .push(Router::with_path("/api/v1/mesh/dns").get(mesh_overlay::api_mesh_dns_query))
         .push(
@@ -3706,6 +3761,10 @@ pub fn build_daemon_router(state: Arc<DaemonState>) -> Router {
                 .get(device_fabric::api_devices_clock_sync),
         )
         .push(
+            Router::with_path("/mesh/v1/devices/publish")
+                .post(device_fabric::mesh_devices_publish),
+        )
+        .push(
             Router::with_path("/mesh/v1/devices/{device_id}/preflight")
                 .get(device_fabric::mesh_device_preflight),
         )
@@ -3901,6 +3960,203 @@ pub async fn spawn_node_daemon(cfg: NodeDaemonConfig) -> Result<SpawnedDaemonHan
     ensure_host_guard_tables(&state_db)?;
 
     let security = Arc::new(DurableSecurityStore::new(state_db.clone())?);
+
+    // Stage 1: Load or initialize persistent `<data_dir>/overlay_identity.json` BEFORE binding
+    // OpenRaft / Mesh / API sockets so `nexus0` can bring up its local IPv6 /128 + IPv4 /32
+    // addresses and seed bootstrap static peers when cluster traffic runs inside the overlay!
+    // Fail-closed if already enrolled in cluster state and missing/corrupted — never silently regenerate!
+    let prior_applied_for_overlay = crate::mesh::openraft_proto::RedbRaftStateMachine::new(
+        state_db.clone(),
+        Arc::new(RwLock::new(BTreeMap::new())),
+    )
+    .read_applied_state()
+    .ok()
+    .map(|(_, s)| s);
+    let expected_enrolled_wg = prior_applied_for_overlay
+        .as_ref()
+        .and_then(|s| s.overlay_peers.get(&node_entry.node_id))
+        .map(|m| m.wg_pubkey.as_str())
+        .or(node_entry.overlay_wg_pubkey.as_deref());
+    let occupied_v4: std::collections::BTreeSet<std::net::Ipv4Addr> = prior_applied_for_overlay
+        .as_ref()
+        .map(|s| {
+            s.overlay_peers
+                .values()
+                .filter(|p| p.node_id != node_entry.node_id)
+                .filter_map(|p| p.mesh_ipv4.parse().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let org_ula_prefix = cluster
+        .overlay_ula_prefix
+        .as_deref()
+        .and_then(|s| crate::storage::wireguard::parse_ula_prefix_48(s).ok())
+        .unwrap_or_else(|| {
+            crate::storage::wireguard::fallback_org_ula_prefix(&cluster.org_id, &cluster.group_id)
+        });
+
+    let persisted_overlay_id = crate::storage::wireguard::load_or_init_overlay_identity(
+        &cfg.data_dir,
+        &node_entry.node_id,
+        &cluster.org_id,
+        &node_entry.ed25519_pubkey,
+        expected_enrolled_wg,
+        cfg.overlay_pq_kem,
+    )?;
+    let local_wg_endpoint = node_entry.overlay_wg_endpoint.clone().or_else(|| {
+        let host_raw = node_entry
+            .mesh_addr
+            .rsplit_once(':')
+            .map(|(h, _)| h.trim_matches(|c| c == '[' || c == ']'))
+            .unwrap_or("127.0.0.1");
+        // Never advertise an overlay IP (`100.64.0.0/10` or org ULA) as the UDP underlay endpoint!
+        if let Ok(ip) = host_raw.parse::<std::net::IpAddr>() {
+            match ip {
+                std::net::IpAddr::V4(v4) if v4.octets()[0] == 100 && (v4.octets()[1] & 0xC0) == 64 => {
+                    return None;
+                }
+                std::net::IpAddr::V6(v6) if v6.octets()[0..6] == org_ula_prefix => {
+                    return None;
+                }
+                std::net::IpAddr::V6(v6) => return Some(format!("[{}]:{}", v6, cfg.overlay_wg_port)),
+                std::net::IpAddr::V4(v4) => return Some(format!("{}:{}", v4, cfg.overlay_wg_port)),
+            }
+        }
+        Some(format!("{}:{}", host_raw, cfg.overlay_wg_port))
+    });
+    let wg_priv_bytes = persisted_overlay_id.wg_privkey_bytes()?;
+    let local_overlay = mesh_overlay::LocalOverlayState::from_persisted(
+        persisted_overlay_id,
+        cluster.group_id.clone(),
+        org_ula_prefix,
+        &occupied_v4,
+        cfg.overlay_wg,
+        local_wg_endpoint,
+        cfg.stun_endpoint.clone(),
+        cfg.overlay_static_peers.clone(),
+    )?;
+    let overlay_v6: std::net::Ipv6Addr = local_overlay.mesh_ipv6.parse()?;
+    let overlay_v4: std::net::Ipv4Addr = local_overlay.mesh_ipv4.parse()?;
+
+    // Decoupled interface readiness: start live `boringtun` + OS TUN if `--overlay-wg` is enabled;
+    // any OS TUN / privilege error transitions ONLY `overlay_interface_state` to `Degraded`
+    // without regenerating identity, breaking diagnostics, or destabilizing OpenRaft!
+    #[cfg(feature = "net-vpn")]
+    let (wg_tunnel_opt, init_if_state) = if cfg.overlay_wg {
+        match crate::storage::wg_dataplane::LiveWgTunnel::start(
+            &cfg.overlay_wg_interface,
+            wg_priv_bytes,
+            overlay_v6,
+            overlay_v4,
+            cfg.overlay_wg_port,
+        ) {
+            Ok(t) => {
+                // Seed public bootstrap peers immediately so OpenRaft / Mesh / API traffic can
+                // run directly over the encrypted WireGuard overlay from packet #1!
+                use base64::{engine::general_purpose::STANDARD as B64_STD, Engine as _};
+                let prior_revoked = prior_applied_for_overlay
+                    .as_ref()
+                    .map(|s| &s.revoked_keys);
+                for (nid, bnode) in &cluster.nodes {
+                    if nid == &node_entry.node_id {
+                        continue;
+                    }
+                    if prior_revoked.is_some_and(|r| r.contains_key(nid)) {
+                        continue;
+                    }
+                    let wg_pk_opt = prior_applied_for_overlay
+                        .as_ref()
+                        .and_then(|s| s.overlay_peers.get(nid))
+                        .map(|m| m.wg_pubkey.as_str())
+                        .or(bnode.overlay_wg_pubkey.as_deref());
+                    let Some(wg_pk_b64) = wg_pk_opt else {
+                        continue;
+                    };
+                    let Ok(pk_vec) = B64_STD.decode(wg_pk_b64) else {
+                        continue;
+                    };
+                    let Ok(pubkey): Result<[u8; 32], _> = pk_vec.try_into() else {
+                        continue;
+                    };
+                    let mut allowed_ips = Vec::new();
+                    let v6_str = prior_applied_for_overlay
+                        .as_ref()
+                        .and_then(|s| s.overlay_peers.get(nid))
+                        .map(|m| m.mesh_ipv6.clone())
+                        .or_else(|| bnode.overlay_ipv6.clone())
+                        .unwrap_or_else(|| {
+                            crate::storage::wireguard::derive_org_mesh_ipv6(
+                                &org_ula_prefix,
+                                &cluster.group_id,
+                                wg_pk_b64,
+                            )
+                            .to_string()
+                        });
+                    if let Ok(v6) = v6_str.parse::<std::net::Ipv6Addr>() {
+                        allowed_ips.push(std::net::IpAddr::V6(v6));
+                    }
+                    let v4_str = prior_applied_for_overlay
+                        .as_ref()
+                        .and_then(|s| s.overlay_peers.get(nid))
+                        .map(|m| m.mesh_ipv4.clone())
+                        .or_else(|| bnode.overlay_ipv4.clone())
+                        .unwrap_or_else(|| {
+                            crate::storage::wireguard::derive_mesh_ipv4_with_nonce(wg_pk_b64, 0)
+                                .to_string()
+                        });
+                    if let Ok(v4) = v4_str.parse::<std::net::Ipv4Addr>() {
+                        allowed_ips.push(std::net::IpAddr::V4(v4));
+                    }
+                    let ep = cfg
+                        .overlay_static_peers
+                        .get(nid)
+                        .cloned()
+                        .or_else(|| bnode.overlay_wg_endpoint.clone())
+                        .and_then(|s| s.parse::<std::net::SocketAddr>().ok());
+                    let _ = t.sync_peer(crate::storage::wg_dataplane::engine::WgPeerSpec {
+                        node_id: nid.clone(),
+                        pubkey,
+                        allowed_ips,
+                        endpoint: ep,
+                        preshared_key: None,
+                        psk_epoch: 0,
+                        kem_alg: None,
+                        rotated_at_ms: 0,
+                    });
+                }
+                let st_snap = t.snapshot().interface_state;
+                (Some(t), st_snap)
+            }
+            Err(e) => {
+                eprintln!(
+                    "[nexus-daemon:{}] WireGuard overlay interface '{}' degraded (cluster diagnostics remain available): {}",
+                    node_entry.node_id, cfg.overlay_wg_interface, e
+                );
+                (
+                    None,
+                    crate::storage::wg_dataplane::OverlayInterfaceState::Degraded {
+                        reason: e.to_string(),
+                    },
+                )
+            }
+        }
+    } else {
+        (
+            None,
+            crate::storage::wg_dataplane::OverlayInterfaceState::Disabled,
+        )
+    };
+    #[cfg(not(feature = "net-vpn"))]
+    let init_if_state = {
+        let _ = (wg_priv_bytes, overlay_v6, overlay_v4);
+        if cfg.overlay_wg {
+            crate::storage::wg_dataplane::OverlayInterfaceState::Degraded {
+                reason: "Binary compiled without `--features net-vpn` (boringtun/wintun)".to_string(),
+            }
+        } else {
+            crate::storage::wg_dataplane::OverlayInterfaceState::Disabled
+        }
+    };
 
     // Build peer lookup tables for OpenRaft.
     let mut raft_members_by_id: BTreeMap<u64, BootstrapNodeEntry> = BTreeMap::new();
@@ -4257,13 +4513,12 @@ pub async fn spawn_node_daemon(cfg: NodeDaemonConfig) -> Result<SpawnedDaemonHan
         health_probe_interval_ms: cfg.health_probe_interval_ms.max(200),
         node_dead_timeout_ms: cfg.node_dead_timeout_ms.max(800),
         storage_replication_factor: cfg.storage_replication_factor.max(1),
-        overlay: Arc::new(RwLock::new(mesh_overlay::LocalOverlayState::generate(
-            node_entry.node_id.clone(),
-            cfg.overlay_wg,
-            Some(node_entry.mesh_addr.clone()),
-            cfg.stun_endpoint.clone(),
-            cfg.overlay_pq_kem,
-        )?)),
+        data_dir: cfg.data_dir.clone(),
+        overlay: Arc::new(RwLock::new(local_overlay)),
+        overlay_identity_state: Arc::new(RwLock::new("loaded".to_string())),
+        overlay_interface_state: Arc::new(RwLock::new(init_if_state)),
+        #[cfg(feature = "net-vpn")]
+        wg_tunnel: Arc::new(RwLock::new(wg_tunnel_opt)),
         hardware: Arc::new(crate::hardware::HardwareRegistry::new()),
         device_sessions: Arc::new(crate::hardware::fabric::LocalDeviceSessionManager::new()),
         shard_dbs: Arc::new(nexus_db_shards::ShardDbManager::new(
@@ -4308,14 +4563,15 @@ pub async fn spawn_node_daemon(cfg: NodeDaemonConfig) -> Result<SpawnedDaemonHan
         }
     }
 
-    // Best-effort background publication of local WireGuard PQ overlay metadata into OpenRaft
-    // once a leader is elected (holds a Weak ref AND handle is aborted on shutdown so `state.db`
-    // is never kept locked across fast restarts!).
+    // Continuous WireGuard overlay publication & peer reconciliation loop (holds a Weak ref and
+    // is aborted cleanly on shutdown; never cuts off after 10s so staggered multi-machine startup
+    // and dynamic peer joins/revocations always reconcile!).
     let overlay_task = {
         let st_ov_weak = Arc::downgrade(&state);
         tokio::spawn(async move {
-            for _ in 0..40 {
-                tokio::time::sleep(Duration::from_millis(250)).await;
+            let mut published_wg_pub: Option<String> = None;
+            loop {
+                tokio::time::sleep(Duration::from_millis(500)).await;
                 let Some(st_ov) = st_ov_weak.upgrade() else {
                     break;
                 };
@@ -4327,13 +4583,18 @@ pub async fn spawn_node_daemon(cfg: NodeDaemonConfig) -> Result<SpawnedDaemonHan
                     .current_leader
                     .is_some()
                 {
-                    if mesh_overlay::publish_local_overlay_metadata(&st_ov)
-                        .await
-                        .is_ok()
-                    {
-                        break;
+                    let cur_pub = st_ov.overlay.read().ok().map(|o| o.wg_pubkey.clone());
+                    if cur_pub.is_some() && cur_pub != published_wg_pub {
+                        if mesh_overlay::publish_local_overlay_metadata(&st_ov)
+                            .await
+                            .is_ok()
+                        {
+                            published_wg_pub = cur_pub;
+                        }
                     }
                 }
+                #[cfg(feature = "net-vpn")]
+                mesh_overlay::reconcile_live_wg_peers(&st_ov);
             }
         })
     };
@@ -4437,10 +4698,17 @@ pub async fn run_node_daemon(cfg: NodeDaemonConfig) -> Result<()> {
             .collect::<Vec<_>>()
     );
     let _ = handle.http_task.await;
+    handle.overlay_task.abort();
     handle.health_task.abort();
     handle.reconciler_task.abort();
     handle.bootstrap_task.abort();
     handle.mesh_task.abort();
+    #[cfg(feature = "net-vpn")]
+    if let Ok(mut g) = handle.state.wg_tunnel.write() {
+        if let Some(t) = g.take() {
+            t.shutdown();
+        }
+    }
     let _ = handle.state.openraft.raft.shutdown().await;
     Ok(())
 }

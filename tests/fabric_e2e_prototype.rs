@@ -1007,6 +1007,10 @@ async fn slice2_autonomous_healing_live_migration_and_dynamic_cluster_join() {
             api_addr: n4_api.clone(),
             ed25519_pubkey: n4_pub.ed25519_pubkey.clone(),
             iroh_endpoint_id: None,
+            overlay_wg_pubkey: None,
+            overlay_wg_endpoint: None,
+            overlay_ipv6: None,
+            overlay_ipv4: None,
         },
     );
     let n4_cluster_file = cluster.root_dir.join("cluster-n4.json");
@@ -1518,6 +1522,10 @@ async fn nexus_db_wal_recovery_leader_failover_and_dynamic_join_convergence() {
             api_addr: n4_api.clone(),
             ed25519_pubkey: n4_pub.ed25519_pubkey.clone(),
             iroh_endpoint_id: None,
+            overlay_wg_pubkey: None,
+            overlay_wg_endpoint: None,
+            overlay_ipv6: None,
+            overlay_ipv4: None,
         },
     );
     let n4_cluster_file = cluster.root_dir.join("cluster-n4-db.json");

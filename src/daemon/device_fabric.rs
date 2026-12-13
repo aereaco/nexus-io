@@ -103,18 +103,12 @@ pub struct AdvertisePeripheralsRequest {
     pub peripherals: Option<Vec<MeshPeripheralDescriptor>>,
 }
 
-/// `POST /api/v1/devices/advertise` — Publish local (or explicitly provided) peripherals into OpenRaft.
+/// `POST /api/v1/devices/advertise` — Probe THIS node's local physical peripherals FIRST, then
+/// commit them to OpenRaft (forwarding the populated payload via `/mesh/v1/devices/publish` if
+/// this node is a follower so follower hardware is never overwritten by the leader's hardware!).
 #[handler]
 pub async fn api_devices_advertise(req: &mut Request, depot: &mut Depot, res: &mut Response) {
     let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
-    match maybe_forward_mutation_to_leader(req, &st, res).await {
-        Ok(Some(())) => return,
-        Ok(None) => {}
-        Err(err) => {
-            render_auth_error(res, err);
-            return;
-        }
-    }
     let Some((_, raw_body)) =
         authenticate_operator(req, &st, OperatorRole::Deployer, true, res).await
     else {
@@ -137,12 +131,111 @@ pub async fn api_devices_advertise(req: &mut Request, depot: &mut Depot, res: &m
         .peripherals
         .unwrap_or_else(|| collect_local_mesh_peripherals(&st));
 
+    let metrics = st.openraft.raft.metrics().borrow().clone();
+    if metrics.state != openraft::ServerState::Leader {
+        let Some(leader_id) = metrics.current_leader else {
+            res.status_code(StatusCode::SERVICE_UNAVAILABLE);
+            res.render(Json(serde_json::json!({ "error": "No active OpenRaft leader" })));
+            return;
+        };
+        let Some(leader_entry) = st.find_node_by_raft_id(leader_id) else {
+            res.status_code(StatusCode::SERVICE_UNAVAILABLE);
+            res.render(Json(serde_json::json!({ "error": "Leader peer metadata unavailable" })));
+            return;
+        };
+        let leader_url = st.peer_api_url(&leader_entry.api_addr);
+        let body = serde_json::json!({
+            "node_id": node_id,
+            "peripherals": peripherals,
+        });
+        match client::daemon_api_json_signed_tls(
+            "POST",
+            &leader_url,
+            "/mesh/v1/devices/publish",
+            Some(&body),
+            &st.current_node_key_id(),
+            &st.current_privkey(),
+            st.tls_client.as_ref(),
+        )
+        .await
+        {
+            Ok((code, json)) => {
+                res.status_code(StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY));
+                res.render(Json(json));
+            }
+            Err(e) => {
+                res.status_code(StatusCode::BAD_GATEWAY);
+                res.render(Json(serde_json::json!({
+                    "error": format!("Failed forwarding device advertisement to leader: {}", e)
+                })));
+            }
+        }
+        return;
+    }
+
     match st
         .openraft
         .raft
         .client_write(NexusRaftCommand::PublishNodePeripherals {
             node_id: node_id.clone(),
             peripherals: peripherals.clone(),
+        })
+        .await
+    {
+        Ok(wr) => match wr.data {
+            NexusRaftResponse::PeripheralsPublished {
+                node_id,
+                count,
+                committed_index,
+            } => res.render(Json(serde_json::json!({
+                "ok": true,
+                "node_id": node_id,
+                "count": count,
+                "committed_index": committed_index,
+            }))),
+            other => {
+                res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+                res.render(Json(serde_json::json!({ "error": format!("{:?}", other) })));
+            }
+        },
+        Err(e) => {
+            res.status_code(StatusCode::SERVICE_UNAVAILABLE);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+        }
+    }
+}
+
+/// `POST /mesh/v1/devices/publish` — Node-authenticated leader RPC committing a peer node's
+/// locally probed physical peripherals into OpenRaft!
+#[handler]
+pub async fn mesh_devices_publish(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    let Some((caller_kid, raw_body)) = authenticate_node_peer(req, &st, true, res).await else {
+        return;
+    };
+    let payload: AdvertisePeripheralsRequest = match serde_json::from_slice(&raw_body) {
+        Ok(p) => p,
+        Err(e) => {
+            res.status_code(StatusCode::BAD_REQUEST);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+            return;
+        }
+    };
+    let node_id = payload.node_id.unwrap_or_else(|| caller_kid.clone());
+    if node_id != caller_kid {
+        res.status_code(StatusCode::FORBIDDEN);
+        res.render(Json(serde_json::json!({
+            "error": format!("Peer '{}' cannot publish peripherals for '{}'", caller_kid, node_id)
+        })));
+        return;
+    }
+    let peripherals = payload.peripherals.unwrap_or_default();
+    match st
+        .openraft
+        .raft
+        .client_write(NexusRaftCommand::PublishNodePeripherals {
+            node_id,
+            peripherals,
         })
         .await
     {
