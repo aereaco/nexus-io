@@ -1157,6 +1157,11 @@ pub fn probe_local_os_peripherals() -> Vec<HardwareDevice> {
         }
     }
 
+    #[cfg(feature = "hw-camera")]
+    {
+        out.extend(crate::hardware::drivers::camera::probe_local_cameras());
+    }
+
     let _ = (&os, &arch);
     out
 }

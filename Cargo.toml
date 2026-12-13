@@ -48,6 +48,7 @@ core = [
 full = [
     "core",
     "exec-wasm",
+    "exec-gpu",
     "exec-container",
     "exec-vm",
     "runtime-all",
@@ -67,6 +68,7 @@ iam-webauthn = ["dep:webauthn-rs"]
 # Domain 1: Execution Backends & Artifact Clients (ADR-001 / ADR-002 / ADR-003)
 # =============================================================================
 exec-wasm = ["runtime-wasm"]
+exec-gpu = ["dep:wgpu"]
 exec-container = []
 exec-vm = []
 runtime-wasm = ["dep:wasmtime", "dep:wasmtime-wasi"]
@@ -172,9 +174,10 @@ gui-all = ["gui-webview"]
 # unconditionally compiled in `core` and independent of these driver flags.
 # =============================================================================
 hw-audio = []
+hw-camera = []
 hw-embedded = []
 hw-bluetooth = []
-hw-all = ["hw-audio", "hw-embedded", "hw-bluetooth"]
+hw-all = ["hw-audio", "hw-camera", "hw-embedded", "hw-bluetooth"]
 
 [dependencies]
 # 1. The Mind (100% MIT-licensed embedded nexus-db — all features controlled strictly via `db-*` flags)
@@ -191,8 +194,10 @@ nu-parser = { version = "0.117.0", optional = true }
 nu-cmd-lang = { version = "0.117.0", optional = true }
 
 # 3. The Trampoline (Unified Wasmtime 51 / WASI Runtime — JS, TS, Python, SQLite, SurrealDB run as Wasm)
-wasmtime = { version = "51.0.0", optional = true, default-features = false, features = ["runtime"] }
+wasmtime = { version = "51.0.0", optional = true, default-features = false, features = ["runtime", "threads"] }
 wasmtime-wasi = { version = "51.0.0", optional = true }
+# 3b. Vendor-Neutral Cross-OS GPU Compute (Vulkan / DX12 / Metal — gated behind `exec-gpu`)
+wgpu = { version = "24", optional = true, default-features = false, features = ["wgsl", "dx12", "metal"] }
 
 # 4. The Cloud (Distributed Storage & Networking — gated behind `storage-*` / `net-vpn`)
 s3s = { version = "0.17.0", optional = true }
@@ -235,7 +240,7 @@ uuid = { version = "1.6", features = ["v4"] }
 toml = "0.8"
 
 [target.'cfg(not(target_os = "ios"))'.dependencies]
-wasmtime = { version = "51.0.0", optional = true, default-features = false, features = ["cranelift", "runtime", "wat"] }
+wasmtime = { version = "51.0.0", optional = true, default-features = false, features = ["cranelift", "runtime", "wat", "threads"] }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 get_if_addrs = "0.5.3"

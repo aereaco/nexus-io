@@ -1211,16 +1211,56 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let api = parse_flag_value(&args[3..], "", "--api")
                 .unwrap_or_else(|| "http://127.0.0.1:8101".to_string());
             let op = load_cli_operator_key(&args[3..])?;
-            let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
             let (status, json) = match sub {
-                "pool" => rt.block_on(nexus_io::daemon::client::daemon_api_json_signed(
+                "pool" => cli_api_json_signed("GET", &api, "/api/v1/compute/pool", None, &op, &args[3..])?,
+                "gpu-adapters" => cli_api_json_signed(
                     "GET",
                     &api,
-                    "/api/v1/compute/pool",
+                    "/api/v1/compute/gpu/adapters",
                     None,
-                    &op.key_id,
-                    &op.ed25519_privkey,
-                ))?,
+                    &op,
+                    &args[3..],
+                )?,
+                "gpu-run" => {
+                    let wgsl_path = parse_flag_value(&args[3..], "", "--wgsl").unwrap_or_else(|| {
+                        eprintln!("Missing required --wgsl <shader.wgsl>");
+                        std::process::exit(2);
+                    });
+                    let wgsl = std::fs::read_to_string(&wgsl_path)?;
+                    let entry = parse_flag_value(&args[3..], "", "--entry")
+                        .unwrap_or_else(|| "main".to_string());
+                    let input_hex = parse_flag_value(&args[3..], "", "--input-hex");
+                    let output_len: usize = parse_flag_value(&args[3..], "", "--output-len")
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(16);
+                    let wg_raw = parse_flag_value(&args[3..], "", "--workgroups")
+                        .unwrap_or_else(|| "1,1,1".to_string());
+                    let parts: Vec<u32> = wg_raw
+                        .split(',')
+                        .filter_map(|s| s.trim().parse::<u32>().ok())
+                        .collect();
+                    let workgroups = [
+                        parts.first().copied().unwrap_or(1).max(1),
+                        parts.get(1).copied().unwrap_or(1).max(1),
+                        parts.get(2).copied().unwrap_or(1).max(1),
+                    ];
+                    let body = serde_json::json!({
+                        "entry_point": entry,
+                        "wgsl": wgsl,
+                        "input_hex": input_hex,
+                        "output_len": output_len,
+                        "workgroups": workgroups,
+                        "allow_fallback_adapter": true,
+                    });
+                    cli_api_json_signed(
+                        "POST",
+                        &api,
+                        "/api/v1/compute/gpu/run",
+                        Some(&body),
+                        &op,
+                        &args[3..],
+                    )?
+                }
                 "infer" => {
                     let model = parse_flag_value(&args[3..], "", "--model")
                         .unwrap_or_else(|| "llama3".to_string());
@@ -1235,22 +1275,109 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "prompt": prompt,
                         "hardware_preference": hw
                     });
-                    rt.block_on(nexus_io::daemon::client::daemon_api_json_signed(
+                    cli_api_json_signed(
                         "POST",
                         &api,
                         "/api/v1/compute/jobs",
                         Some(&body),
-                        &op.key_id,
-                        &op.ed25519_privkey,
-                    ))?
+                        &op,
+                        &args[3..],
+                    )?
                 }
                 _ => {
-                    eprintln!("Usage: nexus compute <pool|infer> --api <url> --operator-key <op.key.json>");
+                    eprintln!("Usage: nexus compute <pool|infer|gpu-adapters|gpu-run> --api <url> --operator-key <op.key.json> [--tls-ca <ca.pem>]");
                     std::process::exit(2);
                 }
             };
             println!("{}", serde_json::to_string_pretty(&json)?);
             if status != 200 {
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+        "plugin" | "plugins" => {
+            let sub = args.get(2).map(|s| s.as_str()).unwrap_or("list");
+            let api = parse_flag_value(&args[3..], "", "--api")
+                .unwrap_or_else(|| "http://127.0.0.1:8101".to_string());
+            let op = load_cli_operator_key(&args[3..])?;
+            let (status, json) = match sub {
+                "list" | "ls" => cli_api_json_signed("GET", &api, "/api/v1/plugins", None, &op, &args[3..])?,
+                "install" => {
+                    let id = parse_flag_value(&args[3..], "", "--id").unwrap_or_else(|| {
+                        eprintln!("Missing required --id <plugin_id>");
+                        std::process::exit(2);
+                    });
+                    let version = parse_flag_value(&args[3..], "", "--version")
+                        .unwrap_or_else(|| "1.0.0".to_string());
+                    let wasm_path = parse_flag_value(&args[3..], "", "--wasm").unwrap_or_else(|| {
+                        eprintln!("Missing required --wasm <plugin.wasm|wat>");
+                        std::process::exit(2);
+                    });
+                    let entry = parse_flag_value(&args[3..], "", "--entry")
+                        .unwrap_or_else(|| "handle".to_string());
+                    let wasm_bytes = std::fs::read(&wasm_path)?;
+                    use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+                    let caps: Vec<String> = parse_flag_value(&args[3..], "", "--caps")
+                        .map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())
+                        .unwrap_or_default();
+                    let sig_val = if let Some(sp) = parse_flag_value(&args[3..], "", "--sig") {
+                        let s_txt = std::fs::read_to_string(&sp)?;
+                        Some(serde_json::from_str::<serde_json::Value>(&s_txt)?)
+                    } else {
+                        None
+                    };
+                    let body = serde_json::json!({
+                        "manifest": {
+                            "plugin_id": id,
+                            "version": version,
+                            "entrypoint": entry,
+                            "allowed_capabilities": caps,
+                        },
+                        "wasm_b64": B64.encode(&wasm_bytes),
+                        "signature": sig_val,
+                    });
+                    cli_api_json_signed("POST", &api, "/api/v1/plugins", Some(&body), &op, &args[3..])?
+                }
+                "invoke" => {
+                    let id = parse_flag_value(&args[3..], "", "--id").unwrap_or_else(|| {
+                        eprintln!("Missing required --id <plugin_id>");
+                        std::process::exit(2);
+                    });
+                    let body = serde_json::json!({
+                        "input_utf8": parse_flag_value(&args[3..], "", "--input-utf8"),
+                        "input_hex": parse_flag_value(&args[3..], "", "--input-hex"),
+                        "required_capability": parse_flag_value(&args[3..], "", "--cap"),
+                    });
+                    cli_api_json_signed(
+                        "POST",
+                        &api,
+                        &format!("/api/v1/plugins/{}/invoke", id),
+                        Some(&body),
+                        &op,
+                        &args[3..],
+                    )?
+                }
+                "remove" | "uninstall" => {
+                    let id = parse_flag_value(&args[3..], "", "--id").unwrap_or_else(|| {
+                        eprintln!("Missing required --id <plugin_id>");
+                        std::process::exit(2);
+                    });
+                    cli_api_json_signed(
+                        "DELETE",
+                        &api,
+                        &format!("/api/v1/plugins/{}", id),
+                        None,
+                        &op,
+                        &args[3..],
+                    )?
+                }
+                _ => {
+                    eprintln!("Usage: nexus plugin <list|install|invoke|remove> --api <url> --operator-key <op.key.json> [--tls-ca <ca.pem>]");
+                    std::process::exit(2);
+                }
+            };
+            println!("{}", serde_json::to_string_pretty(&json)?);
+            if status != 200 && status != 201 {
                 std::process::exit(1);
             }
             return Ok(());

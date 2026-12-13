@@ -1,4 +1,5 @@
 pub mod telemetry;
+pub mod gpu_compute;
 pub mod router;
 pub mod enforcement;
 #[cfg(feature = "ops-shell")]

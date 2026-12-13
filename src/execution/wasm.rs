@@ -13,7 +13,10 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::RwLock;
 use std::time::{SystemTime, UNIX_EPOCH};
-use wasmtime::{Config, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
+use wasmtime::{
+    Config, Engine, Linker, MemoryType, Module, SharedMemory, Store, StoreLimits,
+    StoreLimitsBuilder,
+};
 
 use super::{
     BackendKind, CellExecutionSpec, EnforcementLevel, EnforcementProfile, ExecutionAuthorization,
@@ -47,12 +50,180 @@ impl WasmtimeExecutionBackend {
     pub fn new() -> Result<Self> {
         let mut config = Config::new();
         config.consume_fuel(true);
+        config.wasm_threads(true);
+        config.shared_memory(true);
         let engine = Engine::new(&config).map_err(|e| anyhow!("Wasmtime engine init failed: {}", e))?;
         Ok(Self {
             engine,
             instances: RwLock::new(HashMap::new()),
         })
     }
+
+    /// Access the shared Wasmtime engine (threads + shared_memory + fuel enabled).
+    pub fn engine(&self) -> &Engine {
+        &self.engine
+    }
+}
+
+/// Outcome of a zero-copy `wasmtime::SharedMemory` guest execution.
+#[derive(Debug, Clone)]
+pub struct WasmSharedMemoryRunResult {
+    pub output_bytes: Vec<u8>,
+    pub transport_mode: &'static str,
+    pub fuel_consumed: u64,
+    pub shared_memory_bytes: usize,
+    pub elapsed_us: u64,
+}
+
+/// Execute a Wasm module directly over a genuine `wasmtime::SharedMemory` imported at
+/// `("env", "memory")`, writing input bytes straight into the shared linear memory cells and
+/// reading the guest's in-place output back without an intermediate host↔guest copy buffer!
+///
+/// Guest ABI:
+/// - Imports `(import "env" "memory" (memory <min> <max> shared))`
+/// - Exports `fn <entrypoint>(offset: i32, len: i32) -> i32` returning the number of output bytes
+///   written starting at `offset` (or negative error code).
+pub fn execute_wasm_shared_memory_zero_copy(
+    wasm_bytes: &[u8],
+    entrypoint: &str,
+    input: &[u8],
+    max_memory_mb: u32,
+    max_fuel: u64,
+) -> Result<WasmSharedMemoryRunResult> {
+    let started = std::time::Instant::now();
+    let mut config = Config::new();
+    config.consume_fuel(true);
+    config.wasm_threads(true);
+    config.shared_memory(true);
+    let engine = Engine::new(&config).map_err(|e| anyhow!("Wasmtime shm engine init failed: {}", e))?;
+    let module = Module::new(&engine, wasm_bytes)
+        .map_err(|e| anyhow!("Wasm shared-memory module compilation failed: {}", e))?;
+
+    // Compute required 64 KiB Wasm pages for input/output window within ceiling.
+    let max_pages = (max_memory_mb.max(1) * 16).max(4);
+    let needed_pages = (((input.len() + 4096) + 65535) / 65536).max(1) as u32;
+    if needed_pages > max_pages {
+        anyhow::bail!(
+            "Input payload ({} bytes) exceeds shared-memory ceiling ({} MiB)",
+            input.len(),
+            max_memory_mb
+        );
+    }
+
+    // Match imported shared memory's declared minimum/maximum if present, bounded by `max_pages`.
+    let (min_p, max_p) = module
+        .imports()
+        .find_map(|imp| {
+            if imp.module() == "env" && imp.name() == "memory" {
+                if let wasmtime::ExternType::Memory(mt) = imp.ty() {
+                    if mt.is_shared() {
+                        let min = (mt.minimum() as u32).max(needed_pages);
+                        let max = mt
+                            .maximum()
+                            .map(|m| (m as u32).min(max_pages).max(min))
+                            .unwrap_or(max_pages.max(min));
+                        return Some((min, max));
+                    }
+                }
+            }
+            None
+        })
+        .ok_or_else(|| {
+            anyhow!("Wasm module does not import shared memory at (\"env\", \"memory\")")
+        })?;
+
+    let mem_ty = MemoryType::shared(min_p, max_p)
+        .map_err(|e| anyhow!("Invalid SharedMemory MemoryType: {}", e))?;
+    let shared_mem = SharedMemory::new(&engine, mem_ty)
+        .map_err(|e| anyhow!("Failed to allocate Wasmtime SharedMemory: {}", e))?;
+    let mem_len = shared_mem.data_size();
+    if input.len() > mem_len {
+        anyhow::bail!(
+            "Input ({} bytes) exceeds allocated SharedMemory ({} bytes)",
+            input.len(),
+            mem_len
+        );
+    }
+
+    // Write input directly into SharedMemory cells (single host write; guest reads in-place with 0 copy!)
+    {
+        let cells = shared_mem.data();
+        for (i, &b) in input.iter().enumerate() {
+            // SAFETY: Single-owner phase before guest invocation; `UnsafeCell<u8>` is byte-aligned.
+            unsafe {
+                *cells[i].get() = b;
+            }
+        }
+    }
+
+    let limits = StoreLimitsBuilder::new()
+        .memory_size((max_p as usize).saturating_mul(65536))
+        .instances(4)
+        .build();
+    let mut store = Store::new(&engine, WasmInstanceState { limits });
+    store.limiter(|s| &mut s.limits);
+    let fuel_budget = max_fuel.max(10_000);
+    store
+        .set_fuel(fuel_budget)
+        .map_err(|e| anyhow!("set_fuel failed: {}", e))?;
+
+    let mut linker = Linker::new(&engine);
+    linker
+        .define(&store, "env", "memory", shared_mem.clone())
+        .map_err(|e| anyhow!("Failed to link SharedMemory into guest: {}", e))?;
+    let instance = linker
+        .instantiate(&mut store, &module)
+        .map_err(|e| anyhow!("Wasm shared-memory instantiation failed: {}", e))?;
+
+    let func = instance
+        .get_typed_func::<(i32, i32), i32>(&mut store, entrypoint)
+        .map_err(|e| {
+            anyhow!(
+                "Wasm module must export `(i32, i32) -> i32` entrypoint '{}': {}",
+                entrypoint,
+                e
+            )
+        })?;
+
+    let out_len_i32 = func
+        .call(&mut store, (0i32, input.len() as i32))
+        .map_err(|e| anyhow!("Wasm shared-memory entrypoint '{}' trapped: {}", entrypoint, e))?;
+    if out_len_i32 < 0 {
+        anyhow::bail!(
+            "Wasm shared-memory entrypoint '{}' returned error code {}",
+            entrypoint,
+            out_len_i32
+        );
+    }
+    let out_len = out_len_i32 as usize;
+    if out_len > mem_len {
+        anyhow::bail!(
+            "Wasm shared-memory output length {} exceeds shared memory bounds {}",
+            out_len,
+            mem_len
+        );
+    }
+
+    // Read guest's in-place output directly from SharedMemory cells (single boundary readback).
+    let mut output_bytes = vec![0u8; out_len];
+    {
+        let cells = shared_mem.data();
+        for (i, dst) in output_bytes.iter_mut().enumerate() {
+            // SAFETY: Guest invocation has completed; single-reader phase.
+            *dst = unsafe { *cells[i].get() };
+        }
+    }
+
+    let remaining_fuel = store.get_fuel().unwrap_or(0);
+    let fuel_consumed = fuel_budget.saturating_sub(remaining_fuel);
+
+    Ok(WasmSharedMemoryRunResult {
+        output_bytes,
+        transport_mode: "shared_memory_zero_copy",
+        fuel_consumed,
+        shared_memory_bytes: mem_len,
+        elapsed_us: started.elapsed().as_micros() as u64,
+    })
 }
 
 impl ExecutionBackend for WasmtimeExecutionBackend {

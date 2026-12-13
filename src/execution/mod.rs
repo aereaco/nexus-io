@@ -14,6 +14,8 @@
 
 #[cfg(feature = "runtime-wasm")]
 pub mod wasm;
+#[cfg(feature = "runtime-wasm")]
+pub mod plugins;
 #[cfg(feature = "exec-container")]
 pub mod container;
 #[cfg(feature = "exec-vm")]

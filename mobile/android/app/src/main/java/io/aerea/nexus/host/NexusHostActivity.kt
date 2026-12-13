@@ -17,8 +17,12 @@
 package io.aerea.nexus.host
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.app.DatePickerDialog
 import android.app.TimePickerDialog
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -26,6 +30,8 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
+import android.os.VibrationEffect
+import android.os.Vibrator
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -372,7 +378,10 @@ class NexusHostActivity : Activity() {
         if (op == "ui.present") {
             val req = try { JSONObject(String(payload, Charsets.UTF_8)) } catch (_: Exception) { JSONObject() }
             val cap = req.optString("capability", "")
-            if (cap == "date-picker" || cap == "time-picker" || cap == "share-sheet") {
+            if (cap == "date-picker" || cap == "time-picker" || cap == "share-sheet"
+                || cap == "alert-dialog" || cap == "confirm-dialog"
+                || cap == "clipboard-write" || cap == "clipboard-read" || cap == "haptics"
+            ) {
                 return JSONObject()
                     .put("deferred_async", true)
                     .put("capability", cap)
@@ -433,6 +442,41 @@ class NexusHostActivity : Activity() {
                     }
                     startActivity(Intent.createChooser(sendIntent, params.optString("title", "Share")))
                     onResult(JSONObject().put("dispatched", true).put("cancelled", false))
+                }
+                "alert-dialog", "confirm-dialog" -> {
+                    val params = try { JSONObject(paramsJson) } catch (_: Exception) { JSONObject() }
+                    val builder = AlertDialog.Builder(this)
+                        .setTitle(params.optString("title", "Nexus"))
+                        .setMessage(params.optString("message", ""))
+                        .setPositiveButton("OK") { _, _ ->
+                            onResult(JSONObject().put("confirmed", true).put("cancelled", false))
+                        }
+                        .setOnCancelListener {
+                            onResult(JSONObject().put("confirmed", false).put("cancelled", true))
+                        }
+                    if (capability == "confirm-dialog") {
+                        builder.setNegativeButton("Cancel") { _, _ ->
+                            onResult(JSONObject().put("confirmed", false).put("cancelled", true))
+                        }
+                    }
+                    builder.show()
+                }
+                "clipboard-write" -> {
+                    val params = try { JSONObject(paramsJson) } catch (_: Exception) { JSONObject() }
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    cm?.setPrimaryClip(ClipData.newPlainText("nexus", params.optString("text", "")))
+                    onResult(JSONObject().put("written", cm != null).put("cancelled", false))
+                }
+                "clipboard-read" -> {
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    val text = cm?.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString() ?: ""
+                    onResult(JSONObject().put("text", text).put("cancelled", false))
+                }
+                "haptics" -> {
+                    @Suppress("DEPRECATION")
+                    val vib = getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+                    vib?.vibrate(VibrationEffect.createOneShot(25L, VibrationEffect.DEFAULT_AMPLITUDE))
+                    onResult(JSONObject().put("impact", vib != null).put("cancelled", false))
                 }
                 else -> onResult(JSONObject().put("unsupported", true).put("cancelled", true))
             }

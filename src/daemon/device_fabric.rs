@@ -661,7 +661,7 @@ pub async fn api_device_session_pop_frame(
                 HeaderName::from_static("content-type"),
                 HeaderValue::from_static("application/octet-stream"),
             );
-            res.write_body(frame.to_vec()).ok();
+            res.write_body(frame).ok();
         } else {
             res.status_code(StatusCode::NO_CONTENT);
         }

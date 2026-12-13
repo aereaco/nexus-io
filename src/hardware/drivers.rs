@@ -1455,6 +1455,21 @@ pub mod windows_audio {
         fn waveOutUnprepareHeader(hwo: *mut c_void, pwh: *mut WaveHdr, cbwh: u32) -> u32;
         fn waveOutReset(hwo: *mut c_void) -> u32;
         fn waveOutClose(hwo: *mut c_void) -> u32;
+        fn waveInOpen(
+            phwi: *mut *mut c_void,
+            u_device_id: u32,
+            pwfx: *const WaveFormatEx,
+            dw_callback: usize,
+            dw_instance: usize,
+            fdw_open: u32,
+        ) -> u32;
+        fn waveInPrepareHeader(hwi: *mut c_void, pwh: *mut WaveHdr, cbwh: u32) -> u32;
+        fn waveInAddBuffer(hwi: *mut c_void, pwh: *mut WaveHdr, cbwh: u32) -> u32;
+        fn waveInStart(hwi: *mut c_void) -> u32;
+        fn waveInStop(hwi: *mut c_void) -> u32;
+        fn waveInReset(hwi: *mut c_void) -> u32;
+        fn waveInUnprepareHeader(hwi: *mut c_void, pwh: *mut WaveHdr, cbwh: u32) -> u32;
+        fn waveInClose(hwi: *mut c_void) -> u32;
     }
 
     fn utf16_nul_to_string(buf: &[u16]) -> String {
@@ -1753,6 +1768,1025 @@ pub mod windows_audio {
     impl Drop for WindowsWaveOutDriver {
         fn drop(&mut self) {
             self.close();
+        }
+    }
+
+    struct WaveInInner {
+        hwi: usize,
+        buffers: VecDeque<InFlightWaveBuffer>,
+    }
+
+    /// Real Windows WinMM PCM audio capture driver (`waveInOpen` / `waveInAddBuffer` / `waveInStart`)
+    /// with heap-pinned owned capture ring buffers and completion-verified teardown (zero UAF).
+    pub struct WindowsWaveInDriver {
+        device_id: String,
+        inner: Mutex<WaveInInner>,
+    }
+
+    impl WindowsWaveInDriver {
+        pub fn open(
+            device_id: impl Into<String>,
+            winmm_dev_id: u32,
+            sample_rate: u32,
+            channels: u16,
+            bits_per_sample: u16,
+        ) -> Result<Self, String> {
+            const CAPTURE_RING_SLOTS: usize = 6;
+            const CAPTURE_SLOT_BYTES: usize = 4096;
+
+            let block_align = channels * (bits_per_sample / 8);
+            let fmt = WaveFormatEx {
+                w_format_tag: 1, // WAVE_FORMAT_PCM
+                n_channels: channels,
+                n_samples_per_sec: sample_rate,
+                n_avg_bytes_per_sec: sample_rate * (block_align as u32),
+                n_block_align: block_align,
+                w_bits_per_sample: bits_per_sample,
+                cb_size: 0,
+            };
+            let mut hwi: *mut c_void = std::ptr::null_mut();
+            let rc = unsafe { waveInOpen(&mut hwi, winmm_dev_id, &fmt, 0, 0, 0) };
+            if rc != MMSYSERR_NOERROR || hwi.is_null() {
+                return Err(format!(
+                    "waveInOpen(dev={}) failed (mmresult={})",
+                    winmm_dev_id, rc
+                ));
+            }
+            let hdr_sz = std::mem::size_of::<WaveHdr>() as u32;
+            let mut buffers: VecDeque<InFlightWaveBuffer> =
+                VecDeque::with_capacity(CAPTURE_RING_SLOTS);
+            for _ in 0..CAPTURE_RING_SLOTS {
+                let mut pcm = vec![0u8; CAPTURE_SLOT_BYTES].into_boxed_slice();
+                let mut hdr = Box::new(WaveHdr {
+                    lp_data: pcm.as_mut_ptr(),
+                    dw_buffer_length: pcm.len() as u32,
+                    dw_bytes_recorded: 0,
+                    dw_user: 0,
+                    dw_flags: 0,
+                    dw_loops: 0,
+                    lp_next: std::ptr::null_mut(),
+                    reserved: 0,
+                });
+                let rc_prep =
+                    unsafe { waveInPrepareHeader(hwi, &mut *hdr as *mut WaveHdr, hdr_sz) };
+                if rc_prep != MMSYSERR_NOERROR {
+                    let _ = unsafe { waveInReset(hwi) };
+                    for mut b in buffers.drain(..) {
+                        let _ = unsafe {
+                            waveInUnprepareHeader(hwi, &mut *b.hdr as *mut WaveHdr, hdr_sz)
+                        };
+                    }
+                    let _ = unsafe { waveInClose(hwi) };
+                    return Err(format!(
+                        "waveInPrepareHeader failed (mmresult={})",
+                        rc_prep
+                    ));
+                }
+                let rc_add = unsafe { waveInAddBuffer(hwi, &mut *hdr as *mut WaveHdr, hdr_sz) };
+                if rc_add != MMSYSERR_NOERROR {
+                    let _ = unsafe {
+                        waveInUnprepareHeader(hwi, &mut *hdr as *mut WaveHdr, hdr_sz)
+                    };
+                    let _ = unsafe { waveInReset(hwi) };
+                    for mut b in buffers.drain(..) {
+                        let _ = unsafe {
+                            waveInUnprepareHeader(hwi, &mut *b.hdr as *mut WaveHdr, hdr_sz)
+                        };
+                    }
+                    let _ = unsafe { waveInClose(hwi) };
+                    return Err(format!("waveInAddBuffer failed (mmresult={})", rc_add));
+                }
+                buffers.push_back(InFlightWaveBuffer { _pcm: pcm, hdr });
+            }
+            let rc_start = unsafe { waveInStart(hwi) };
+            if rc_start != MMSYSERR_NOERROR {
+                let _ = unsafe { waveInReset(hwi) };
+                for mut b in buffers.drain(..) {
+                    let _ =
+                        unsafe { waveInUnprepareHeader(hwi, &mut *b.hdr as *mut WaveHdr, hdr_sz) };
+                }
+                let _ = unsafe { waveInClose(hwi) };
+                return Err(format!("waveInStart failed (mmresult={})", rc_start));
+            }
+            Ok(Self {
+                device_id: device_id.into(),
+                inner: Mutex::new(WaveInInner {
+                    hwi: hwi as usize,
+                    buffers,
+                }),
+            })
+        }
+
+        pub fn queued_buffer_count(&self) -> usize {
+            self.inner.lock().map(|g| g.buffers.len()).unwrap_or(0)
+        }
+    }
+
+    impl PhysicalDeviceSession for WindowsWaveInDriver {
+        fn device_id(&self) -> &str {
+            &self.device_id
+        }
+        fn driver_name(&self) -> &'static str {
+            "windows-winmm-wavein"
+        }
+        fn write_frame(
+            &self,
+            _kind: DeviceFrameKind,
+            _payload: &[u8],
+        ) -> Result<usize, DriverWriteError> {
+            Err(DriverWriteError::PreWrite(
+                "Cannot write_frame to capture-only WindowsWaveInDriver".into(),
+            ))
+        }
+        fn read_frame(&self, dst: &mut [u8]) -> Result<usize, String> {
+            if dst.is_empty() {
+                return Ok(0);
+            }
+            let mut inner = self
+                .inner
+                .lock()
+                .map_err(|_| "WinMM waveIn lock poisoned".to_string())?;
+            let hwi = inner.hwi as *mut c_void;
+            if hwi.is_null() {
+                return Err("WinMM waveIn handle closed".into());
+            }
+            let hdr_sz = std::mem::size_of::<WaveHdr>() as u32;
+            let ready = inner
+                .buffers
+                .front()
+                .map(|b| (unsafe { std::ptr::read_volatile(&b.hdr.dw_flags) } & WHDR_DONE) != 0)
+                .unwrap_or(false);
+            if !ready {
+                return Ok(0);
+            }
+            let mut buf = inner.buffers.pop_front().unwrap();
+            let recorded =
+                (unsafe { std::ptr::read_volatile(&buf.hdr.dw_bytes_recorded) } as usize)
+                    .min(buf._pcm.len());
+            let copy_len = recorded.min(dst.len());
+            if copy_len > 0 {
+                dst[..copy_len].copy_from_slice(&buf._pcm[..copy_len]);
+            }
+            // Re-submit the pinned buffer cleanly back to WinMM capture ring!
+            buf.hdr.dw_bytes_recorded = 0;
+            buf.hdr.dw_flags &= !WHDR_DONE;
+            let rc_add = unsafe { waveInAddBuffer(hwi, &mut *buf.hdr as *mut WaveHdr, hdr_sz) };
+            inner.buffers.push_back(buf);
+            if rc_add != MMSYSERR_NOERROR {
+                return Err(format!("waveInAddBuffer requeue failed (mmresult={})", rc_add));
+            }
+            Ok(copy_len)
+        }
+        fn close(&self) {
+            if let Ok(mut inner) = self.inner.lock() {
+                let hwi = inner.hwi as *mut c_void;
+                if hwi.is_null() {
+                    return;
+                }
+                let hdr_sz = std::mem::size_of::<WaveHdr>() as u32;
+                let _ = unsafe { waveInStop(hwi) };
+                let _ = unsafe { waveInReset(hwi) };
+                for _ in 0..200 {
+                    let mut remaining = VecDeque::with_capacity(inner.buffers.len());
+                    while let Some(mut buf) = inner.buffers.pop_front() {
+                        let flags = unsafe { std::ptr::read_volatile(&buf.hdr.dw_flags) };
+                        if (flags & WHDR_DONE) != 0 {
+                            let rc = unsafe {
+                                waveInUnprepareHeader(hwi, &mut *buf.hdr as *mut WaveHdr, hdr_sz)
+                            };
+                            if rc == MMSYSERR_NOERROR {
+                                drop(buf);
+                                continue;
+                            }
+                        }
+                        remaining.push_back(buf);
+                    }
+                    inner.buffers = remaining;
+                    if inner.buffers.is_empty() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                if inner.buffers.is_empty() {
+                    let rc = unsafe { waveInClose(hwi) };
+                    if rc == MMSYSERR_NOERROR {
+                        inner.hwi = 0;
+                    }
+                } else {
+                    // Soundness invariant: never UAF a driver-owned capture buffer.
+                    while let Some(leaked) = inner.buffers.pop_front() {
+                        std::mem::forget(leaked);
+                    }
+                    inner.hwi = 0;
+                }
+            }
+        }
+    }
+
+    impl Drop for WindowsWaveInDriver {
+        fn drop(&mut self) {
+            self.close();
+        }
+    }
+}
+
+// =============================================================================
+// 3. Cross-Platform Camera Discovery & Capture (Windows Win32 + Linux V4L2 MMAP)
+// =============================================================================
+
+#[cfg(feature = "hw-camera")]
+pub mod camera {
+    use crate::hardware::{HardwareClass, HardwareDevice};
+    use std::collections::BTreeMap;
+
+    #[cfg(target_os = "windows")]
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryA(lp_lib_file_name: *const u8) -> *mut std::ffi::c_void;
+        fn GetProcAddress(
+            h_module: *mut std::ffi::c_void,
+            lp_proc_name: *const u8,
+        ) -> *const std::ffi::c_void;
+        fn FreeLibrary(h_lib_module: *mut std::ffi::c_void) -> i32;
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn probe_local_cameras() -> Vec<HardwareDevice> {
+        type CapGetDriverDescFn = unsafe extern "system" fn(u16, *mut u16, i32, *mut u16, i32) -> i32;
+        let mut out = Vec::new();
+        let arch = std::env::consts::ARCH.to_string();
+        let hmod = unsafe { LoadLibraryA(b"avicap32.dll\0".as_ptr()) };
+        if hmod.is_null() {
+            return out;
+        }
+        let proc = unsafe { GetProcAddress(hmod, b"capGetDriverDescriptionW\0".as_ptr()) };
+        if !proc.is_null() {
+            let cap_fn: CapGetDriverDescFn = unsafe { std::mem::transmute(proc) };
+            for idx in 0u16..10 {
+                let mut name_buf = [0u16; 128];
+                let mut ver_buf = [0u16; 128];
+                let ok = unsafe {
+                    cap_fn(
+                        idx,
+                        name_buf.as_mut_ptr(),
+                        name_buf.len() as i32,
+                        ver_buf.as_mut_ptr(),
+                        ver_buf.len() as i32,
+                    )
+                };
+                if ok != 0 {
+                    let nlen = name_buf.iter().position(|&c| c == 0).unwrap_or(name_buf.len());
+                    let vlen = ver_buf.iter().position(|&c| c == 0).unwrap_or(ver_buf.len());
+                    let name = String::from_utf16_lossy(&name_buf[..nlen]);
+                    let ver = String::from_utf16_lossy(&ver_buf[..vlen]);
+                    out.push(HardwareDevice {
+                        id: format!("camera:win32:{}", idx),
+                        class: HardwareClass::Camera,
+                        name,
+                        vendor: "windows-avicap32".into(),
+                        os: "windows".into(),
+                        arch: arch.clone(),
+                        available: true,
+                        capabilities: vec!["camera.capture".into(), "video.stream".into()],
+                        metadata: BTreeMap::from([
+                            ("access_mode".into(), serde_json::json!("exclusive")),
+                            ("driver_version".into(), serde_json::json!(ver)),
+                            ("index".into(), serde_json::json!(idx)),
+                        ]),
+                    });
+                }
+            }
+        }
+        unsafe {
+            FreeLibrary(hmod);
+        }
+        out
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn probe_local_cameras() -> Vec<HardwareDevice> {
+        let mut out = Vec::new();
+        let arch = std::env::consts::ARCH.to_string();
+        if let Ok(entries) = std::fs::read_dir("/dev") {
+            for ent in entries.flatten() {
+                let fname = ent.file_name().to_string_lossy().to_string();
+                if let Some(num) = fname.strip_prefix("video") {
+                    if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
+                        let sys_name = std::fs::read_to_string(format!(
+                            "/sys/class/video4linux/{}/name",
+                            fname
+                        ))
+                        .map(|s| s.trim().to_string())
+                        .unwrap_or_else(|_| format!("V4L2 Camera ({})", fname));
+                        out.push(HardwareDevice {
+                            id: format!("camera:v4l2:{}", num),
+                            class: HardwareClass::Camera,
+                            name: sys_name,
+                            vendor: "linux-v4l2".into(),
+                            os: "linux".into(),
+                            arch: arch.clone(),
+                            available: true,
+                            capabilities: vec!["camera.capture".into(), "video.stream".into()],
+                            metadata: BTreeMap::from([
+                                ("device_path".into(), serde_json::json!(format!("/dev/{}", fname))),
+                                ("access_mode".into(), serde_json::json!("exclusive")),
+                            ]),
+                        });
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    pub fn probe_local_cameras() -> Vec<HardwareDevice> {
+        Vec::new()
+    }
+
+    /// Real Linux V4L2 zero-copy kernel `mmap` video capture driver (`VIDIOC_QUERYCAP` /
+    /// `VIDIOC_S_FMT` / `VIDIOC_REQBUFS` / `VIDIOC_QBUF` / `VIDIOC_DQBUF` / `VIDIOC_STREAMON`).
+    #[cfg(target_os = "linux")]
+    pub struct LinuxV4l2CameraDriver {
+        device_id: String,
+        fd: std::sync::atomic::AtomicI32,
+        mapped: std::sync::Mutex<Vec<(*mut std::ffi::c_void, usize)>>,
+    }
+
+    #[cfg(target_os = "linux")]
+    unsafe impl Send for LinuxV4l2CameraDriver {}
+    #[cfg(target_os = "linux")]
+    unsafe impl Sync for LinuxV4l2CameraDriver {}
+
+    #[cfg(target_os = "linux")]
+    impl LinuxV4l2CameraDriver {
+        pub fn open(
+            device_id: impl Into<String>,
+            video_path: &str,
+            width: u32,
+            height: u32,
+        ) -> Result<Self, String> {
+            use std::ffi::{c_int, c_ulong, c_void, CString};
+            const O_RDWR: c_int = 2;
+            const O_NONBLOCK: c_int = 0x800;
+            const O_CLOEXEC: c_int = 0x80000;
+            const PROT_READ: c_int = 1;
+            const PROT_WRITE: c_int = 2;
+            const MAP_SHARED: c_int = 1;
+            const V4L2_BUF_TYPE_VIDEO_CAPTURE: u32 = 1;
+            const V4L2_MEMORY_MMAP: u32 = 1;
+            const V4L2_PIX_FMT_YUYV: u32 = u32::from_le_bytes(*b"YUYV");
+            const VIDIOC_S_FMT: c_ulong = 0xC0D0_5605;
+            const VIDIOC_REQBUFS: c_ulong = 0xC014_5608;
+            const VIDIOC_QUERYBUF: c_ulong = 0xC058_5609;
+            const VIDIOC_QBUF: c_ulong = 0xC058_560F;
+            const VIDIOC_STREAMON: c_ulong = 0x4004_5612;
+
+            #[repr(C)]
+            struct V4l2PixFormat {
+                width: u32,
+                height: u32,
+                pixelformat: u32,
+                field: u32,
+                bytesperline: u32,
+                sizeimage: u32,
+                colorspace: u32,
+                priv_: u32,
+                flags: u32,
+                encoding: u32,
+                quantization: u32,
+                xfer_func: u32,
+            }
+            #[repr(C)]
+            struct V4l2Format {
+                type_: u32,
+                _pad: u32,
+                fmt: V4l2PixFormat,
+                _rest: [u8; 152],
+            }
+            #[repr(C)]
+            struct V4l2RequestBuffers {
+                count: u32,
+                type_: u32,
+                memory: u32,
+                capabilities: u32,
+                flags: u8,
+                reserved: [u8; 3],
+            }
+            #[repr(C)]
+            struct V4l2Buffer {
+                index: u32,
+                type_: u32,
+                bytesused: u32,
+                flags: u32,
+                field: u32,
+                _pad0: u32,
+                timestamp_sec: i64,
+                timestamp_usec: i64,
+                timecode: [u32; 4],
+                sequence: u32,
+                memory: u32,
+                m_offset: u64,
+                length: u32,
+                reserved2: u32,
+                request_fd: i32,
+                _pad1: u32,
+            }
+            extern "C" {
+                fn open(path: *const i8, oflag: c_int, ...) -> c_int;
+                fn close(fd: c_int) -> c_int;
+                fn ioctl(fd: c_int, req: c_ulong, ...) -> c_int;
+                fn mmap(
+                    addr: *mut c_void,
+                    len: usize,
+                    prot: c_int,
+                    flags: c_int,
+                    fd: c_int,
+                    offset: i64,
+                ) -> *mut c_void;
+                fn munmap(addr: *mut c_void, len: usize) -> c_int;
+            }
+
+            let cpath = CString::new(video_path).map_err(|_| "Invalid V4L2 path".to_string())?;
+            let fd = unsafe { open(cpath.as_ptr(), O_RDWR | O_NONBLOCK | O_CLOEXEC) };
+            if fd < 0 {
+                return Err(format!("open('{}') failed", video_path));
+            }
+            let mut fmt: V4l2Format = unsafe { std::mem::zeroed() };
+            fmt.type_ = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+            fmt.fmt.width = width.max(160);
+            fmt.fmt.height = height.max(120);
+            fmt.fmt.pixelformat = V4L2_PIX_FMT_YUYV;
+            fmt.fmt.field = 1; // V4L2_FIELD_NONE
+            if unsafe { ioctl(fd, VIDIOC_S_FMT, &mut fmt as *mut _) } < 0 {
+                unsafe { close(fd) };
+                return Err(format!("VIDIOC_S_FMT failed on '{}'", video_path));
+            }
+            let mut req: V4l2RequestBuffers = unsafe { std::mem::zeroed() };
+            req.count = 4;
+            req.type_ = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+            req.memory = V4L2_MEMORY_MMAP;
+            if unsafe { ioctl(fd, VIDIOC_REQBUFS, &mut req as *mut _) } < 0 || req.count == 0 {
+                unsafe { close(fd) };
+                return Err(format!("VIDIOC_REQBUFS failed on '{}'", video_path));
+            }
+            let mut mapped = Vec::with_capacity(req.count as usize);
+            for i in 0..req.count {
+                let mut buf: V4l2Buffer = unsafe { std::mem::zeroed() };
+                buf.type_ = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+                buf.memory = V4L2_MEMORY_MMAP;
+                buf.index = i;
+                if unsafe { ioctl(fd, VIDIOC_QUERYBUF, &mut buf as *mut _) } < 0 {
+                    for (p, l) in mapped {
+                        unsafe { munmap(p, l) };
+                    }
+                    unsafe { close(fd) };
+                    return Err("VIDIOC_QUERYBUF failed".into());
+                }
+                let ptr = unsafe {
+                    mmap(
+                        std::ptr::null_mut(),
+                        buf.length as usize,
+                        PROT_READ | PROT_WRITE,
+                        MAP_SHARED,
+                        fd,
+                        buf.m_offset as i64,
+                    )
+                };
+                if ptr == (-1isize as *mut c_void) {
+                    for (p, l) in mapped {
+                        unsafe { munmap(p, l) };
+                    }
+                    unsafe { close(fd) };
+                    return Err("V4L2 mmap failed".into());
+                }
+                mapped.push((ptr, buf.length as usize));
+                if unsafe { ioctl(fd, VIDIOC_QBUF, &mut buf as *mut _) } < 0 {
+                    for (p, l) in mapped {
+                        unsafe { munmap(p, l) };
+                    }
+                    unsafe { close(fd) };
+                    return Err("VIDIOC_QBUF failed".into());
+                }
+            }
+            let mut btype = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+            if unsafe { ioctl(fd, VIDIOC_STREAMON, &mut btype as *mut _) } < 0 {
+                for (p, l) in mapped {
+                    unsafe { munmap(p, l) };
+                }
+                unsafe { close(fd) };
+                return Err("VIDIOC_STREAMON failed".into());
+            }
+            Ok(Self {
+                device_id: device_id.into(),
+                fd: std::sync::atomic::AtomicI32::new(fd),
+                mapped: std::sync::Mutex::new(mapped),
+            })
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl super::PhysicalDeviceSession for LinuxV4l2CameraDriver {
+        fn device_id(&self) -> &str {
+            &self.device_id
+        }
+        fn driver_name(&self) -> &'static str {
+            "linux-v4l2-mmap"
+        }
+        fn write_frame(
+            &self,
+            _kind: crate::hardware::fabric::DeviceFrameKind,
+            _payload: &[u8],
+        ) -> Result<usize, super::DriverWriteError> {
+            Err(super::DriverWriteError::PreWrite(
+                "V4L2 camera driver is capture-only".into(),
+            ))
+        }
+        fn read_frame(&self, dst: &mut [u8]) -> Result<usize, String> {
+            use std::ffi::{c_int, c_ulong};
+            use std::sync::atomic::Ordering;
+            const V4L2_BUF_TYPE_VIDEO_CAPTURE: u32 = 1;
+            const V4L2_MEMORY_MMAP: u32 = 1;
+            const VIDIOC_QBUF: c_ulong = 0xC058_560F;
+            const VIDIOC_DQBUF: c_ulong = 0xC058_5611;
+
+            #[repr(C)]
+            struct V4l2Buffer {
+                index: u32,
+                type_: u32,
+                bytesused: u32,
+                flags: u32,
+                field: u32,
+                _pad0: u32,
+                timestamp_sec: i64,
+                timestamp_usec: i64,
+                timecode: [u32; 4],
+                sequence: u32,
+                memory: u32,
+                m_offset: u64,
+                length: u32,
+                reserved2: u32,
+                request_fd: i32,
+                _pad1: u32,
+            }
+            extern "C" {
+                fn ioctl(fd: c_int, req: c_ulong, ...) -> c_int;
+            }
+            let fd = self.fd.load(Ordering::Acquire);
+            if fd < 0 {
+                return Err("V4L2 camera closed".into());
+            }
+            let mut buf: V4l2Buffer = unsafe { std::mem::zeroed() };
+            buf.type_ = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+            buf.memory = V4L2_MEMORY_MMAP;
+            if unsafe { ioctl(fd, VIDIOC_DQBUF, &mut buf as *mut _) } < 0 {
+                return Ok(0); // EAGAIN non-blocking frame not ready
+            }
+            let mapped = self.mapped.lock().map_err(|_| "V4L2 lock poisoned")?;
+            let copied = if let Some(&(ptr, len)) = mapped.get(buf.index as usize) {
+                let avail = (buf.bytesused as usize).min(len).min(dst.len());
+                if avail > 0 {
+                    let src = unsafe { std::slice::from_raw_parts(ptr as *const u8, avail) };
+                    dst[..avail].copy_from_slice(src);
+                }
+                avail
+            } else {
+                0
+            };
+            drop(mapped);
+            let _ = unsafe { ioctl(fd, VIDIOC_QBUF, &mut buf as *mut _) };
+            Ok(copied)
+        }
+        fn close(&self) {
+            use std::ffi::{c_int, c_ulong, c_void};
+            use std::sync::atomic::Ordering;
+            const V4L2_BUF_TYPE_VIDEO_CAPTURE: u32 = 1;
+            const VIDIOC_STREAMOFF: c_ulong = 0x4004_5613;
+            extern "C" {
+                fn ioctl(fd: c_int, req: c_ulong, ...) -> c_int;
+                fn munmap(addr: *mut c_void, len: usize) -> c_int;
+                fn close(fd: c_int) -> c_int;
+            }
+            let fd = self.fd.swap(-1, Ordering::AcqRel);
+            if fd >= 0 {
+                let mut btype = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+                let _ = unsafe { ioctl(fd, VIDIOC_STREAMOFF, &mut btype as *mut _) };
+                if let Ok(mut mapped) = self.mapped.lock() {
+                    for (p, l) in mapped.drain(..) {
+                        unsafe { munmap(p, l) };
+                    }
+                }
+                unsafe { close(fd) };
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for LinuxV4l2CameraDriver {
+        fn drop(&mut self) {
+            use super::PhysicalDeviceSession;
+            self.close();
+        }
+    }
+}
+
+// =============================================================================
+// 4. Bluetooth Low Energy (BLE) GATT / ATT Binary Protocol & Linux L2CAP Driver
+// =============================================================================
+
+pub mod ble_gatt {
+    //! Bluetooth Core Specification Attribute Protocol (ATT / GATT) zero-crate binary codec
+    //! (works across all OSes) + Linux kernel `AF_BLUETOOTH`/`BTPROTO_L2CAP` ATT channel driver.
+
+    pub const ATT_OP_ERROR_RSP: u8 = 0x01;
+    pub const ATT_OP_EXCHANGE_MTU_REQ: u8 = 0x02;
+    pub const ATT_OP_EXCHANGE_MTU_RSP: u8 = 0x03;
+    pub const ATT_OP_READ_BY_TYPE_REQ: u8 = 0x08;
+    pub const ATT_OP_READ_BY_TYPE_RSP: u8 = 0x09;
+    pub const ATT_OP_READ_REQ: u8 = 0x0A;
+    pub const ATT_OP_READ_RSP: u8 = 0x0B;
+    pub const ATT_OP_READ_BY_GROUP_TYPE_REQ: u8 = 0x10;
+    pub const ATT_OP_READ_BY_GROUP_TYPE_RSP: u8 = 0x11;
+    pub const ATT_OP_WRITE_REQ: u8 = 0x12;
+    pub const ATT_OP_WRITE_RSP: u8 = 0x13;
+    pub const ATT_OP_HANDLE_VALUE_NTF: u8 = 0x1B;
+    pub const ATT_OP_WRITE_CMD: u8 = 0x52;
+
+    pub const GATT_PRIMARY_SERVICE_UUID: u16 = 0x2800;
+    pub const GATT_CHARACTERISTIC_UUID: u16 = 0x2803;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum AttPdu {
+        ErrorResponse {
+            req_opcode: u8,
+            handle: u16,
+            error_code: u8,
+        },
+        ExchangeMtuRequest {
+            client_rx_mtu: u16,
+        },
+        ExchangeMtuResponse {
+            server_rx_mtu: u16,
+        },
+        DiscoverPrimaryServicesRequest {
+            start_handle: u16,
+            end_handle: u16,
+        },
+        DiscoverCharacteristicsRequest {
+            start_handle: u16,
+            end_handle: u16,
+        },
+        ReadCharacteristicRequest {
+            handle: u16,
+        },
+        ReadCharacteristicResponse {
+            value: Vec<u8>,
+        },
+        WriteCharacteristicRequest {
+            handle: u16,
+            value: Vec<u8>,
+            without_response: bool,
+        },
+        WriteCharacteristicResponse,
+        HandleValueNotification {
+            handle: u16,
+            value: Vec<u8>,
+        },
+    }
+
+    impl AttPdu {
+        pub fn encode(&self) -> Vec<u8> {
+            match self {
+                Self::ErrorResponse {
+                    req_opcode,
+                    handle,
+                    error_code,
+                } => {
+                    let h = handle.to_le_bytes();
+                    vec![ATT_OP_ERROR_RSP, *req_opcode, h[0], h[1], *error_code]
+                }
+                Self::ExchangeMtuRequest { client_rx_mtu } => {
+                    let m = client_rx_mtu.to_le_bytes();
+                    vec![ATT_OP_EXCHANGE_MTU_REQ, m[0], m[1]]
+                }
+                Self::ExchangeMtuResponse { server_rx_mtu } => {
+                    let m = server_rx_mtu.to_le_bytes();
+                    vec![ATT_OP_EXCHANGE_MTU_RSP, m[0], m[1]]
+                }
+                Self::DiscoverPrimaryServicesRequest {
+                    start_handle,
+                    end_handle,
+                } => {
+                    let s = start_handle.to_le_bytes();
+                    let e = end_handle.to_le_bytes();
+                    let u = GATT_PRIMARY_SERVICE_UUID.to_le_bytes();
+                    vec![ATT_OP_READ_BY_GROUP_TYPE_REQ, s[0], s[1], e[0], e[1], u[0], u[1]]
+                }
+                Self::DiscoverCharacteristicsRequest {
+                    start_handle,
+                    end_handle,
+                } => {
+                    let s = start_handle.to_le_bytes();
+                    let e = end_handle.to_le_bytes();
+                    let u = GATT_CHARACTERISTIC_UUID.to_le_bytes();
+                    vec![ATT_OP_READ_BY_TYPE_REQ, s[0], s[1], e[0], e[1], u[0], u[1]]
+                }
+                Self::ReadCharacteristicRequest { handle } => {
+                    let h = handle.to_le_bytes();
+                    vec![ATT_OP_READ_REQ, h[0], h[1]]
+                }
+                Self::ReadCharacteristicResponse { value } => {
+                    let mut out = Vec::with_capacity(1 + value.len());
+                    out.push(ATT_OP_READ_RSP);
+                    out.extend_from_slice(value);
+                    out
+                }
+                Self::WriteCharacteristicRequest {
+                    handle,
+                    value,
+                    without_response,
+                } => {
+                    let h = handle.to_le_bytes();
+                    let mut out = Vec::with_capacity(3 + value.len());
+                    out.push(if *without_response {
+                        ATT_OP_WRITE_CMD
+                    } else {
+                        ATT_OP_WRITE_REQ
+                    });
+                    out.extend_from_slice(&h);
+                    out.extend_from_slice(value);
+                    out
+                }
+                Self::WriteCharacteristicResponse => vec![ATT_OP_WRITE_RSP],
+                Self::HandleValueNotification { handle, value } => {
+                    let h = handle.to_le_bytes();
+                    let mut out = Vec::with_capacity(3 + value.len());
+                    out.push(ATT_OP_HANDLE_VALUE_NTF);
+                    out.extend_from_slice(&h);
+                    out.extend_from_slice(value);
+                    out
+                }
+            }
+        }
+
+        pub fn decode(raw: &[u8]) -> Result<Self, String> {
+            if raw.is_empty() {
+                return Err("Empty ATT PDU".into());
+            }
+            match raw[0] {
+                ATT_OP_ERROR_RSP if raw.len() >= 5 => Ok(Self::ErrorResponse {
+                    req_opcode: raw[1],
+                    handle: u16::from_le_bytes([raw[2], raw[3]]),
+                    error_code: raw[4],
+                }),
+                ATT_OP_EXCHANGE_MTU_REQ if raw.len() == 3 => Ok(Self::ExchangeMtuRequest {
+                    client_rx_mtu: u16::from_le_bytes([raw[1], raw[2]]),
+                }),
+                ATT_OP_EXCHANGE_MTU_RSP if raw.len() == 3 => Ok(Self::ExchangeMtuResponse {
+                    server_rx_mtu: u16::from_le_bytes([raw[1], raw[2]]),
+                }),
+                ATT_OP_READ_BY_GROUP_TYPE_REQ if raw.len() >= 7 => {
+                    Ok(Self::DiscoverPrimaryServicesRequest {
+                        start_handle: u16::from_le_bytes([raw[1], raw[2]]),
+                        end_handle: u16::from_le_bytes([raw[3], raw[4]]),
+                    })
+                }
+                ATT_OP_READ_BY_TYPE_REQ if raw.len() >= 7 => {
+                    Ok(Self::DiscoverCharacteristicsRequest {
+                        start_handle: u16::from_le_bytes([raw[1], raw[2]]),
+                        end_handle: u16::from_le_bytes([raw[3], raw[4]]),
+                    })
+                }
+                ATT_OP_READ_REQ if raw.len() == 3 => Ok(Self::ReadCharacteristicRequest {
+                    handle: u16::from_le_bytes([raw[1], raw[2]]),
+                }),
+                ATT_OP_READ_RSP => Ok(Self::ReadCharacteristicResponse {
+                    value: raw[1..].to_vec(),
+                }),
+                ATT_OP_WRITE_REQ if raw.len() >= 3 => Ok(Self::WriteCharacteristicRequest {
+                    handle: u16::from_le_bytes([raw[1], raw[2]]),
+                    value: raw[3..].to_vec(),
+                    without_response: false,
+                }),
+                ATT_OP_WRITE_CMD if raw.len() >= 3 => Ok(Self::WriteCharacteristicRequest {
+                    handle: u16::from_le_bytes([raw[1], raw[2]]),
+                    value: raw[3..].to_vec(),
+                    without_response: true,
+                }),
+                ATT_OP_WRITE_RSP => Ok(Self::WriteCharacteristicResponse),
+                ATT_OP_HANDLE_VALUE_NTF if raw.len() >= 3 => Ok(Self::HandleValueNotification {
+                    handle: u16::from_le_bytes([raw[1], raw[2]]),
+                    value: raw[3..].to_vec(),
+                }),
+                other => Err(format!("Unsupported/malformed ATT opcode 0x{:02x}", other)),
+            }
+        }
+    }
+
+    /// Real Linux kernel BLE L2CAP ATT channel (`AF_BLUETOOTH`, `BTPROTO_L2CAP`, CID `0x0004`)
+    /// driver for direct BLE GATT peripheral communication over `PhysicalDeviceSession`.
+    #[cfg(all(target_os = "linux", feature = "hw-bluetooth"))]
+    pub struct LinuxBleGattDriver {
+        device_id: String,
+        fd: std::sync::atomic::AtomicI32,
+    }
+
+    #[cfg(all(target_os = "linux", feature = "hw-bluetooth"))]
+    impl LinuxBleGattDriver {
+        pub fn connect(
+            device_id: impl Into<String>,
+            peer_mac_le: [u8; 6],
+            random_addr: bool,
+        ) -> Result<Self, String> {
+            use std::ffi::c_int;
+            const AF_BLUETOOTH: c_int = 31;
+            const SOCK_SEQPACKET: c_int = 5;
+            const SOCK_NONBLOCK: c_int = 0x800;
+            const SOCK_CLOEXEC: c_int = 0x80000;
+            const BTPROTO_L2CAP: c_int = 0;
+            const L2CAP_CID_ATT: u16 = 0x0004;
+            const BDADDR_LE_PUBLIC: u8 = 1;
+            const BDADDR_LE_RANDOM: u8 = 2;
+
+            #[repr(C)]
+            struct SockAddrL2 {
+                l2_family: u16,
+                l2_psm: u16,
+                l2_bdaddr: [u8; 6],
+                l2_cid: u16,
+                l2_bdaddr_type: u8,
+            }
+            extern "C" {
+                fn socket(domain: c_int, ty: c_int, proto: c_int) -> c_int;
+                fn connect(fd: c_int, addr: *const SockAddrL2, len: u32) -> c_int;
+                fn close(fd: c_int) -> c_int;
+            }
+            let fd = unsafe {
+                socket(
+                    AF_BLUETOOTH,
+                    SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC,
+                    BTPROTO_L2CAP,
+                )
+            };
+            if fd < 0 {
+                return Err("socket(AF_BLUETOOTH, BTPROTO_L2CAP) failed".into());
+            }
+            let addr = SockAddrL2 {
+                l2_family: AF_BLUETOOTH as u16,
+                l2_psm: 0,
+                l2_bdaddr: peer_mac_le,
+                l2_cid: L2CAP_CID_ATT.to_le(),
+                l2_bdaddr_type: if random_addr {
+                    BDADDR_LE_RANDOM
+                } else {
+                    BDADDR_LE_PUBLIC
+                },
+            };
+            let rc = unsafe {
+                connect(
+                    fd,
+                    &addr as *const SockAddrL2,
+                    std::mem::size_of::<SockAddrL2>() as u32,
+                )
+            };
+            // EINPROGRESS (115) is valid on SOCK_NONBLOCK connect
+            if rc < 0 {
+                let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if err != 115 {
+                    unsafe { close(fd) };
+                    return Err(format!("L2CAP ATT connect failed (errno={})", err));
+                }
+            }
+            Ok(Self {
+                device_id: device_id.into(),
+                fd: std::sync::atomic::AtomicI32::new(fd),
+            })
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "hw-bluetooth"))]
+    impl super::PhysicalDeviceSession for LinuxBleGattDriver {
+        fn device_id(&self) -> &str {
+            &self.device_id
+        }
+        fn driver_name(&self) -> &'static str {
+            "linux-bluez-ble-gatt"
+        }
+        fn write_frame(
+            &self,
+            _kind: crate::hardware::fabric::DeviceFrameKind,
+            payload: &[u8],
+        ) -> Result<usize, super::DriverWriteError> {
+            use std::ffi::{c_int, c_void};
+            use std::sync::atomic::Ordering;
+            extern "C" {
+                fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
+            }
+            let fd = self.fd.load(Ordering::Acquire);
+            if fd < 0 {
+                return Err(super::DriverWriteError::PreWrite("BLE GATT socket closed".into()));
+            }
+            let n = unsafe { write(fd, payload.as_ptr() as *const c_void, payload.len()) };
+            if n < 0 {
+                let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if e == 11 {
+                    return Err(super::DriverWriteError::WouldBlock("BLE GATT EAGAIN".into()));
+                }
+                return Err(super::DriverWriteError::Ambiguous(format!(
+                    "BLE GATT write failed (errno={})",
+                    e
+                )));
+            }
+            Ok(n as usize)
+        }
+        fn read_frame(&self, dst: &mut [u8]) -> Result<usize, String> {
+            use std::ffi::{c_int, c_void};
+            use std::sync::atomic::Ordering;
+            extern "C" {
+                fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
+            }
+            let fd = self.fd.load(Ordering::Acquire);
+            if fd < 0 {
+                return Err("BLE GATT socket closed".into());
+            }
+            let n = unsafe { read(fd, dst.as_mut_ptr() as *mut c_void, dst.len()) };
+            if n < 0 {
+                let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if e == 11 {
+                    return Ok(0);
+                }
+                return Err(format!("BLE GATT read failed (errno={})", e));
+            }
+            Ok(n as usize)
+        }
+        fn close(&self) {
+            use std::ffi::c_int;
+            use std::sync::atomic::Ordering;
+            extern "C" {
+                fn close(fd: c_int) -> c_int;
+            }
+            let fd = self.fd.swap(-1, Ordering::AcqRel);
+            if fd >= 0 {
+                unsafe { close(fd) };
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "hw-bluetooth"))]
+    impl Drop for LinuxBleGattDriver {
+        fn drop(&mut self) {
+            use super::PhysicalDeviceSession;
+            self.close();
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn ble_gatt_att_pdu_roundtrip_all_core_ops() {
+            let cases = vec![
+                AttPdu::ExchangeMtuRequest { client_rx_mtu: 247 },
+                AttPdu::ExchangeMtuResponse { server_rx_mtu: 247 },
+                AttPdu::DiscoverPrimaryServicesRequest {
+                    start_handle: 0x0001,
+                    end_handle: 0xFFFF,
+                },
+                AttPdu::DiscoverCharacteristicsRequest {
+                    start_handle: 0x0010,
+                    end_handle: 0x0020,
+                },
+                AttPdu::ReadCharacteristicRequest { handle: 0x0012 },
+                AttPdu::ReadCharacteristicResponse {
+                    value: b"Nexus-Sensor-42".to_vec(),
+                },
+                AttPdu::WriteCharacteristicRequest {
+                    handle: 0x0015,
+                    value: vec![0x01, 0x00],
+                    without_response: false,
+                },
+                AttPdu::WriteCharacteristicRequest {
+                    handle: 0x0016,
+                    value: vec![0xDE, 0xAD],
+                    without_response: true,
+                },
+                AttPdu::WriteCharacteristicResponse,
+                AttPdu::HandleValueNotification {
+                    handle: 0x0018,
+                    value: vec![0x11, 0x22, 0x33],
+                },
+                AttPdu::ErrorResponse {
+                    req_opcode: ATT_OP_READ_REQ,
+                    handle: 0x0012,
+                    error_code: 0x05,
+                },
+            ];
+            for pdu in cases {
+                let enc = pdu.encode();
+                let dec = AttPdu::decode(&enc).expect("ATT PDU decode failed");
+                assert_eq!(dec, pdu);
+            }
         }
     }
 }

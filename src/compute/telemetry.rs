@@ -49,7 +49,8 @@ impl NodeResources {
             storage_free = storage_free.saturating_add(d.available_space());
         }
 
-        // 3. GPU Telemetry (NVML when `ops-gpu` enabled, plus safe `nvidia-smi` CLI fallback in `core`!)
+        // 3. GPU Telemetry: NVML (`ops-gpu`) -> vendor-neutral `wgpu` (`exec-gpu`: Vulkan/DX12/Metal
+        //    covering NVIDIA, AMD, Intel, Apple Silicon) -> `nvidia-smi` fallback in `core`.
         #[allow(unused_mut)]
         let mut gpus = vec![];
         #[cfg(all(feature = "ops-gpu", not(any(target_os = "android", target_os = "ios"))))]
@@ -68,6 +69,10 @@ impl NodeResources {
                     }
                 }
             }
+        }
+        #[cfg(feature = "exec-gpu")]
+        if gpus.is_empty() {
+            gpus.extend(crate::compute::gpu_compute::discover_wgpu_gpu_info());
         }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         if gpus.is_empty() {

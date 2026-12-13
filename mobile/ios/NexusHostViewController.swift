@@ -25,10 +25,12 @@ private final class ActiveSchemeTask {
     private var finished = false
     private let task: WKURLSchemeTask
     private let url: URL
+    private let allowedOrigin: String
 
-    init(task: WKURLSchemeTask, url: URL) {
+    init(task: WKURLSchemeTask, url: URL, allowedOrigin: String) {
         self.task = task
         self.url = url
+        self.allowedOrigin = allowedOrigin
     }
 
     func complete(data: Data) {
@@ -47,7 +49,8 @@ private final class ActiveSchemeTask {
                 httpVersion: "HTTP/1.1",
                 headerFields: [
                     "Content-Type": "application/octet-stream",
-                    "Access-Control-Allow-Origin": "*",
+                    "Access-Control-Allow-Origin": self.allowedOrigin,
+                    "Vary": "Origin",
                     "Cache-Control": "no-store"
                 ]
             )!
@@ -287,7 +290,15 @@ public final class NexusHostViewController: UIViewController, WKURLSchemeHandler
             return
         }
         let taskId = ObjectIdentifier(urlSchemeTask as AnyObject)
-        let active = ActiveSchemeTask(task: urlSchemeTask, url: url)
+        let origin = Self.canonicalOrigin(of: initialURL)
+        // Defense-in-depth: reject requests from any untrusted Origin header!
+        if let reqOrigin = urlSchemeTask.request.value(forHTTPHeaderField: "Origin"),
+           reqOrigin != origin
+        {
+            urlSchemeTask.didFailWithError(NSError(domain: "NexusHost", code: 403, userInfo: [NSLocalizedDescriptionKey: "Untrusted origin rejected"]))
+            return
+        }
+        let active = ActiveSchemeTask(task: urlSchemeTask, url: url, allowedOrigin: origin)
         tasksLock.lock()
         activeTasks[taskId] = active
         tasksLock.unlock()
@@ -451,10 +462,39 @@ public final class NexusHostViewController: UIViewController, WKURLSchemeHandler
                     completion(res)
                 }
                 self.present(vc, animated: true)
+            } else if capability == "alert-dialog" || capability == "confirm-dialog" {
+                let title = params["title"] as? String ?? "Nexus"
+                let message = params["message"] as? String ?? ""
+                let alert = UIAlertController(title: title, message: message, preferredStyle: .alert)
+                if capability == "confirm-dialog" {
+                    alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in
+                        completion(["confirmed": false, "cancelled": true])
+                    })
+                }
+                alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in
+                    completion(["confirmed": true, "cancelled": false])
+                })
+                self.present(alert, animated: true)
+            } else if capability == "clipboard-write" {
+                let text = params["text"] as? String ?? ""
+                UIPasteboard.general.string = text
+                completion(["written": true, "cancelled": false])
+            } else if capability == "clipboard-read" {
+                let text = UIPasteboard.general.string ?? ""
+                completion(["text": text, "cancelled": false])
             } else {
                 completion(["unsupported": true, "cancelled": true])
             }
         }
+    }
+
+    private static func canonicalOrigin(of url: URL) -> String {
+        let scheme = (url.scheme ?? "https").lowercased()
+        let host = (url.host ?? "127.0.0.1").lowercased()
+        if let port = url.port, port != 443 {
+            return "\(scheme)://\(host):\(port)"
+        }
+        return "\(scheme)://\(host)"
     }
 
     /// Non-blocking immediate OS callbacks from Rust C-ABI after Rust enforces authorization.
@@ -463,7 +503,9 @@ public final class NexusHostViewController: UIViewController, WKURLSchemeHandler
         let obj = (try? JSONSerialization.jsonObject(with: payloadData) as? [String: Any]) ?? [:]
         if op == "ui.present" {
             let cap = obj["capability"] as? String ?? ""
-            if cap == "date-picker" || cap == "share-sheet" {
+            if cap == "date-picker" || cap == "share-sheet" || cap == "alert-dialog"
+                || cap == "confirm-dialog" || cap == "clipboard-write" || cap == "clipboard-read"
+            {
                 return "{\"deferred_async\":true,\"capability\":\"\(cap)\"}"
             }
             if cap == "haptics" {

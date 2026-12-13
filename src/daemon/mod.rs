@@ -656,6 +656,9 @@ pub struct DaemonState {
     pub device_sessions: Arc<crate::hardware::fabric::LocalDeviceSessionManager>,
     /// Per-node multi-shard `NexusDb` manager (`<data_dir>/shards/<shard_id>/nexus.db`).
     pub shard_dbs: Arc<nexus_db_shards::ShardDbManager>,
+    /// Live hot-loadable signed WASM plugin registry (portable third-party extensions).
+    #[cfg(feature = "runtime-wasm")]
+    pub plugins: Arc<crate::execution::plugins::WasmPluginRegistry>,
 }
 
 impl DaemonState {
@@ -3546,6 +3549,31 @@ pub fn build_daemon_router(state: Arc<DaemonState>) -> Router {
         .push(Router::with_path("/api/v1/compute/pool").get(compute_econ::api_compute_pool))
         .push(Router::with_path("/api/v1/compute/jobs").post(compute_econ::api_compute_jobs))
         .push(
+            Router::with_path("/api/v1/compute/gpu/adapters")
+                .get(compute_econ::api_compute_gpu_adapters),
+        )
+        .push(
+            Router::with_path("/api/v1/compute/gpu/run")
+                .post(compute_econ::api_compute_gpu_run),
+        )
+        .push(
+            Router::with_path("/api/v1/compute/wasm/shm-run")
+                .post(compute_econ::api_compute_wasm_shm_run),
+        )
+        .push(
+            Router::with_path("/api/v1/plugins")
+                .get(compute_econ::api_plugins_list)
+                .post(compute_econ::api_plugins_install),
+        )
+        .push(
+            Router::with_path("/api/v1/plugins/{plugin_id}")
+                .delete(compute_econ::api_plugins_uninstall),
+        )
+        .push(
+            Router::with_path("/api/v1/plugins/{plugin_id}/invoke")
+                .post(compute_econ::api_plugins_invoke),
+        )
+        .push(
             Router::with_path("/api/v1/compute/enforcement")
                 .get(compute_econ::api_compute_enforcement),
         )
@@ -3630,6 +3658,10 @@ pub fn build_daemon_router(state: Arc<DaemonState>) -> Router {
                 .post(compute_econ::mesh_compute_run_stage),
         )
         .push(Router::with_path("/mesh/v1/compute/infer").post(compute_econ::mesh_compute_infer))
+        .push(
+            Router::with_path("/mesh/v1/compute/gpu/run")
+                .post(compute_econ::mesh_compute_gpu_run),
+        )
         .push(Router::with_path("/mesh/v1/workloads/hold").post(mesh_workload_hold))
         .push(Router::with_path("/mesh/v1/workloads/launch").post(mesh_workload_launch))
         .push(
@@ -4227,6 +4259,8 @@ pub async fn spawn_node_daemon(cfg: NodeDaemonConfig) -> Result<SpawnedDaemonHan
         shard_dbs: Arc::new(nexus_db_shards::ShardDbManager::new(
             cfg.data_dir.join("shards"),
         )),
+        #[cfg(feature = "runtime-wasm")]
+        plugins: Arc::new(crate::execution::plugins::WasmPluginRegistry::new()),
     });
 
     // Best-effort background publication of local WireGuard PQ overlay metadata into OpenRaft

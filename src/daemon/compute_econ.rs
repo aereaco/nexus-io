@@ -1965,3 +1965,723 @@ async fn handle_parallel_infer_batch(
         "results": items,
     })));
 }
+
+// =============================================================================
+// 6. Real Vendor-Neutral Distributed GPU Compute (WGSL via `wgpu` + ZCZS `NXGP` v1)
+// =============================================================================
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ApiGpuComputeRunRequest {
+    #[serde(default)]
+    pub job_id: Option<String>,
+    #[serde(default = "default_gpu_entry")]
+    pub entry_point: String,
+    pub wgsl: String,
+    /// Hex-encoded or base64-encoded binary input buffer (`input_hex` takes precedence).
+    #[serde(default)]
+    pub input_hex: Option<String>,
+    #[serde(default)]
+    pub input_b64: Option<String>,
+    pub output_len: usize,
+    #[serde(default = "default_gpu_workgroups")]
+    pub workgroups: [u32; 3],
+    #[serde(default)]
+    pub min_vram_mb: u64,
+    #[serde(default = "default_allow_fallback_gpu")]
+    pub allow_fallback_adapter: bool,
+    #[serde(default)]
+    pub developer_id: Option<String>,
+}
+
+fn default_gpu_entry() -> String {
+    "main".to_string()
+}
+
+fn default_gpu_workgroups() -> [u32; 3] {
+    [1, 1, 1]
+}
+
+fn default_allow_fallback_gpu() -> bool {
+    true
+}
+
+/// `GET /api/v1/compute/gpu/adapters` — Inspect real vendor-neutral GPU compute adapters on this node
+/// plus aggregated cluster GPU telemetry.
+#[handler]
+pub async fn api_compute_gpu_adapters(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    if authenticate_operator(req, &st, OperatorRole::ReadOnly, false, res)
+        .await
+        .is_none()
+    {
+        return;
+    }
+    let local_adapters = crate::compute::gpu_compute::enumerate_gpu_adapters();
+    res.render(Json(serde_json::json!({
+        "ok": true,
+        "node_id": st.node_id,
+        "exec_gpu_compiled": cfg!(feature = "exec-gpu"),
+        "local_adapters": local_adapters,
+    })));
+}
+
+/// `POST /mesh/v1/compute/gpu/run` — Node-authenticated ZCZS raw binary `NXGP` v1 GPU compute
+/// execution endpoint (ZERO Base64/JSON on the mesh data plane!).
+#[handler]
+pub async fn mesh_compute_gpu_run(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    let Some((_, raw_body)) = authenticate_node_peer(req, &st, true, res).await else {
+        return;
+    };
+    let dispatch = match crate::compute::gpu_compute::decode_nxgp_request(Bytes::from(raw_body)) {
+        Ok(d) => d,
+        Err(e) => {
+            res.status_code(StatusCode::BAD_REQUEST);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+            return;
+        }
+    };
+    match crate::compute::gpu_compute::execute_wgsl_compute(dispatch).await {
+        Ok(result) => {
+            let encoded = crate::compute::gpu_compute::encode_nxgp_response(&result);
+            res.headers_mut().insert(
+                salvo::http::header::CONTENT_TYPE,
+                salvo::http::header::HeaderValue::from_static("application/octet-stream"),
+            );
+            res.status_code(StatusCode::OK);
+            let _ = res.write_body(encoded);
+        }
+        Err(e) => {
+            res.status_code(StatusCode::SERVICE_UNAVAILABLE);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+        }
+    }
+}
+
+/// `POST /api/v1/compute/gpu/run` — Operator-authenticated distributed GPU compute execution:
+/// ranks cluster nodes via 4D GPU placement, forwards raw binary `NXGP` v1 frames over
+/// `/mesh/v1/compute/gpu/run` with automatic failover across GPU nodes, and meters the completed
+/// execution into the OpenRaft micro-ZA economic ledger!
+#[handler]
+pub async fn api_compute_gpu_run(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    match maybe_forward_mutation_to_leader(req, &st, res).await {
+        Ok(Some(())) => return,
+        Ok(None) => {}
+        Err(err) => {
+            render_auth_error(res, err);
+            return;
+        }
+    }
+    let Some((auth, raw_body)) =
+        authenticate_operator(req, &st, OperatorRole::Deployer, true, res).await
+    else {
+        return;
+    };
+
+    let payload: ApiGpuComputeRunRequest = match serde_json::from_slice(&raw_body) {
+        Ok(p) => p,
+        Err(e) => {
+            res.status_code(StatusCode::BAD_REQUEST);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+            return;
+        }
+    };
+    let input_bytes = if let Some(ref hx) = payload.input_hex {
+        match hex::decode(hx.trim()) {
+            Ok(b) => Bytes::from(b),
+            Err(e) => {
+                res.status_code(StatusCode::BAD_REQUEST);
+                res.render(Json(serde_json::json!({ "error": format!("Invalid input_hex: {}", e) })));
+                return;
+            }
+        }
+    } else if let Some(ref b64) = payload.input_b64 {
+        match B64.decode(b64.trim()) {
+            Ok(b) => Bytes::from(b),
+            Err(e) => {
+                res.status_code(StatusCode::BAD_REQUEST);
+                res.render(Json(serde_json::json!({ "error": format!("Invalid input_b64: {}", e) })));
+                return;
+            }
+        }
+    } else {
+        Bytes::new()
+    };
+
+    let job_id = payload
+        .job_id
+        .unwrap_or_else(|| format!("gpu-job-{}", now_ms()));
+    let dev_id = payload
+        .developer_id
+        .unwrap_or_else(|| auth.key_id.clone());
+
+    let dispatch = crate::compute::gpu_compute::GpuComputeDispatch {
+        entry_point: payload.entry_point.clone(),
+        wgsl_source: payload.wgsl.clone(),
+        input_bytes,
+        output_len: payload.output_len,
+        workgroups: payload.workgroups,
+        allow_fallback_adapter: payload.allow_fallback_adapter,
+    };
+    let nxgp_req_bytes = match crate::compute::gpu_compute::encode_nxgp_request(&dispatch) {
+        Ok(b) => b,
+        Err(e) => {
+            res.status_code(StatusCode::BAD_REQUEST);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+            return;
+        }
+    };
+
+    // 1. 4D GPU-aware node ranking across the live cluster!
+    let mut ranked = select_ranked_nodes_4d(
+        &st,
+        &PlacementQuery {
+            min_vram_mb: payload.min_vram_mb,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_or_default();
+
+    // Sort GPU-advertising nodes ahead of non-GPU nodes while preserving 4D score order.
+    ranked.sort_by(|a, b| {
+        let a_gpu = a.1.resources.as_ref().map(|r| !r.gpus.is_empty()).unwrap_or(false);
+        let b_gpu = b.1.resources.as_ref().map(|r| !r.gpus.is_empty()).unwrap_or(false);
+        b_gpu
+            .cmp(&a_gpu)
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.0.node_id.cmp(&b.0.node_id))
+    });
+
+    let node_kid = st.current_node_key_id();
+    let node_sk = st.current_privkey();
+    let mut last_err = String::from("No eligible GPU compute node available");
+    let mut executed_outcome: Option<(
+        String,
+        Option<NodeCapabilitiesResponse>,
+        crate::compute::gpu_compute::GpuComputeResult,
+    )> = None;
+
+    for (entry, cap, _) in &ranked {
+        if entry.node_id == st.node_id {
+            match crate::compute::gpu_compute::execute_wgsl_compute(dispatch.clone()).await {
+                Ok(r) => {
+                    executed_outcome = Some((st.node_id.clone(), Some(cap.clone()), r));
+                    break;
+                }
+                Err(e) => {
+                    last_err = format!("local {} error: {}", st.node_id, e);
+                }
+            }
+        } else {
+            let url = st.peer_api_url(&entry.api_addr);
+            match client::daemon_api_bytes_signed_tls(
+                "POST",
+                &url,
+                "/mesh/v1/compute/gpu/run",
+                Some("application/octet-stream"),
+                &nxgp_req_bytes,
+                &[],
+                &node_kid,
+                &node_sk,
+                st.tls_client.as_ref(),
+            )
+            .await
+            {
+                Ok((200, _, raw_resp)) => {
+                    match crate::compute::gpu_compute::decode_nxgp_response(raw_resp) {
+                        Ok(r) => {
+                            executed_outcome = Some((entry.node_id.clone(), Some(cap.clone()), r));
+                            break;
+                        }
+                        Err(e) => {
+                            last_err = format!("{} decode error: {}", entry.node_id, e);
+                        }
+                    }
+                }
+                Ok((code, _, body)) => {
+                    last_err = format!(
+                        "{} HTTP {}: {}",
+                        entry.node_id,
+                        code,
+                        String::from_utf8_lossy(&body)
+                    );
+                }
+                Err(e) => {
+                    last_err = format!("{} transport error: {}", entry.node_id, e);
+                }
+            }
+        }
+    }
+
+    // Fallback to local execution if cluster ranking returned empty (e.g. single-node cold start)
+    if executed_outcome.is_none() && ranked.is_empty() {
+        match crate::compute::gpu_compute::execute_wgsl_compute(dispatch).await {
+            Ok(r) => {
+                executed_outcome = Some((st.node_id.clone(), None, r));
+            }
+            Err(e) => {
+                last_err = format!("local {} error: {}", st.node_id, e);
+            }
+        }
+    }
+
+    let Some((executed_on, cap_opt, result)) = executed_outcome else {
+        res.status_code(StatusCode::SERVICE_UNAVAILABLE);
+        res.render(Json(serde_json::json!({
+            "ok": false,
+            "error": last_err,
+        })));
+        return;
+    };
+
+    // 2. Automatically meter real GPU execution into OpenRaft's micro-ZA economic ledger!
+    let gpu_vram_mb = cap_opt
+        .as_ref()
+        .and_then(|c| c.resources.as_ref())
+        .map(|r| r.total_vram_total_mb())
+        .unwrap_or(1024)
+        .max(256);
+    let gpu_count = cap_opt
+        .as_ref()
+        .and_then(|c| c.resources.as_ref())
+        .map(|r| r.gpus.len() as u32)
+        .unwrap_or(1)
+        .max(1);
+    let duration_ms = (result.elapsed_us / 1000).max(1);
+    let econ_tx_id = format!("econ-gpu-{}", job_id);
+    let ledger_recorded = commit_economic_usage_event(
+        &st,
+        EconomicMeterInput {
+            tx_id: econ_tx_id.clone(),
+            job_id: job_id.clone(),
+            event_kind: EconomicEventKind::GpuComputeJob,
+            node_id: executed_on.clone(),
+            developer_id: dev_id,
+            user_id: auth.key_id.clone(),
+            cpu_cores: cap_opt.as_ref().map(|c| c.cpu_cores).unwrap_or(1).max(1),
+            gpu_vram_mb,
+            gpu_count,
+            storage_bytes: 0,
+            duration_ms,
+            tokens_processed: ((payload.workgroups[0] as u64)
+                .saturating_mul(payload.workgroups[1] as u64)
+                .saturating_mul(payload.workgroups[2] as u64))
+            .max(1),
+        },
+    )
+    .await
+    .is_ok();
+
+    res.render(Json(serde_json::json!({
+        "ok": true,
+        "job_id": job_id,
+        "executed_on": executed_on,
+        "adapter_name": result.adapter_name,
+        "backend": result.backend,
+        "elapsed_us": result.elapsed_us,
+        "output_len": result.output_bytes.len(),
+        "output_hex": hex::encode(&result.output_bytes),
+        "output_b64": B64.encode(&result.output_bytes),
+        "ledger_tx_id": econ_tx_id,
+        "ledger_recorded": ledger_recorded,
+    })));
+}
+
+// =============================================================================
+// 7. Wasmtime Shared-Memory ZCZS Execution & Signed Hot-Loadable WASM Plugins
+// =============================================================================
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ApiWasmShmRunRequest {
+    #[serde(default = "default_shm_entrypoint")]
+    pub entrypoint: String,
+    pub wasm_b64: String,
+    #[serde(default)]
+    pub input_hex: Option<String>,
+    #[serde(default)]
+    pub input_b64: Option<String>,
+    #[serde(default = "default_shm_max_mem_mb")]
+    pub max_memory_mb: u32,
+    #[serde(default = "default_shm_max_fuel")]
+    pub max_fuel: u64,
+}
+
+fn default_shm_entrypoint() -> String {
+    "handle".to_string()
+}
+
+fn default_shm_max_mem_mb() -> u32 {
+    16
+}
+
+fn default_shm_max_fuel() -> u64 {
+    5_000_000
+}
+
+/// `POST /api/v1/compute/wasm/shm-run` — Execute a Wasm module directly over genuine
+/// `wasmtime::SharedMemory` zero-copy transport (`shared_memory_zero_copy`).
+#[handler]
+pub async fn api_compute_wasm_shm_run(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    let Some((_auth, raw_body)) =
+        authenticate_operator(req, &st, OperatorRole::Deployer, true, res).await
+    else {
+        return;
+    };
+    #[cfg(not(feature = "runtime-wasm"))]
+    {
+        let _ = raw_body;
+        res.status_code(StatusCode::NOT_IMPLEMENTED);
+        res.render(Json(serde_json::json!({
+            "error": "Wasm shared-memory execution requires `--features exec-wasm`"
+        })));
+        return;
+    }
+    #[cfg(feature = "runtime-wasm")]
+    {
+        let payload: ApiWasmShmRunRequest = match serde_json::from_slice(&raw_body) {
+            Ok(p) => p,
+            Err(e) => {
+                res.status_code(StatusCode::BAD_REQUEST);
+                res.render(Json(serde_json::json!({ "error": e.to_string() })));
+                return;
+            }
+        };
+        let wasm_bytes = match B64.decode(payload.wasm_b64.trim()) {
+            Ok(b) => b,
+            Err(e) => {
+                res.status_code(StatusCode::BAD_REQUEST);
+                res.render(Json(serde_json::json!({ "error": format!("Invalid wasm_b64: {}", e) })));
+                return;
+            }
+        };
+        let input_bytes = if let Some(ref hx) = payload.input_hex {
+            match hex::decode(hx.trim()) {
+                Ok(b) => b,
+                Err(e) => {
+                    res.status_code(StatusCode::BAD_REQUEST);
+                    res.render(Json(serde_json::json!({ "error": format!("Invalid input_hex: {}", e) })));
+                    return;
+                }
+            }
+        } else if let Some(ref b64) = payload.input_b64 {
+            match B64.decode(b64.trim()) {
+                Ok(b) => b,
+                Err(e) => {
+                    res.status_code(StatusCode::BAD_REQUEST);
+                    res.render(Json(serde_json::json!({ "error": format!("Invalid input_b64: {}", e) })));
+                    return;
+                }
+            }
+        } else {
+            Vec::new()
+        };
+
+        match crate::execution::wasm::execute_wasm_shared_memory_zero_copy(
+            &wasm_bytes,
+            &payload.entrypoint,
+            &input_bytes,
+            payload.max_memory_mb,
+            payload.max_fuel,
+        ) {
+            Ok(r) => res.render(Json(serde_json::json!({
+                "ok": true,
+                "node_id": st.node_id,
+                "transport_mode": r.transport_mode,
+                "fuel_consumed": r.fuel_consumed,
+                "shared_memory_bytes": r.shared_memory_bytes,
+                "elapsed_us": r.elapsed_us,
+                "output_len": r.output_bytes.len(),
+                "output_hex": hex::encode(&r.output_bytes),
+                "output_b64": B64.encode(&r.output_bytes),
+            }))),
+            Err(e) => {
+                res.status_code(StatusCode::BAD_REQUEST);
+                res.render(Json(serde_json::json!({ "error": e.to_string() })));
+            }
+        }
+    }
+}
+
+#[cfg(feature = "runtime-wasm")]
+#[derive(Debug, Clone, Deserialize)]
+pub struct ApiPluginInstallRequest {
+    pub manifest: crate::execution::plugins::WasmPluginManifest,
+    pub wasm_b64: String,
+    #[serde(default)]
+    pub signature: Option<crate::artifact::ArtifactSignatureEnvelope>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ApiPluginInvokeRequest {
+    #[serde(default)]
+    pub input_hex: Option<String>,
+    #[serde(default)]
+    pub input_b64: Option<String>,
+    #[serde(default)]
+    pub input_utf8: Option<String>,
+    #[serde(default)]
+    pub required_capability: Option<String>,
+}
+
+/// `GET /api/v1/plugins` — List all live installed signed WASM plugins on this node.
+#[handler]
+pub async fn api_plugins_list(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    if authenticate_operator(req, &st, OperatorRole::ReadOnly, false, res)
+        .await
+        .is_none()
+    {
+        return;
+    }
+    #[cfg(feature = "runtime-wasm")]
+    {
+        let list = st.plugins.list();
+        res.render(Json(serde_json::json!({
+            "ok": true,
+            "node_id": st.node_id,
+            "count": list.len(),
+            "plugins": list,
+        })));
+    }
+    #[cfg(not(feature = "runtime-wasm"))]
+    {
+        res.render(Json(serde_json::json!({
+            "ok": true,
+            "node_id": st.node_id,
+            "count": 0,
+            "plugins": [],
+            "runtime_wasm_enabled": false,
+        })));
+    }
+}
+
+/// `POST /api/v1/plugins` — Cryptographically verify against OpenRaft `SYS_KEY_REGISTRY` and
+/// hot-install (or upgrade) a portable WASM plugin without restarting the daemon.
+#[handler]
+pub async fn api_plugins_install(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    let Some((_auth, raw_body)) =
+        authenticate_operator(req, &st, OperatorRole::Deployer, true, res).await
+    else {
+        return;
+    };
+    #[cfg(not(feature = "runtime-wasm"))]
+    {
+        let _ = raw_body;
+        res.status_code(StatusCode::NOT_IMPLEMENTED);
+        res.render(Json(serde_json::json!({
+            "error": "Signed WASM plugins require `--features exec-wasm`"
+        })));
+        return;
+    }
+    #[cfg(feature = "runtime-wasm")]
+    {
+        let payload: ApiPluginInstallRequest = match serde_json::from_slice(&raw_body) {
+            Ok(p) => p,
+            Err(e) => {
+                res.status_code(StatusCode::BAD_REQUEST);
+                res.render(Json(serde_json::json!({ "error": e.to_string() })));
+                return;
+            }
+        };
+        let wasm_bytes = match B64.decode(payload.wasm_b64.trim()) {
+            Ok(b) => b,
+            Err(e) => {
+                res.status_code(StatusCode::BAD_REQUEST);
+                res.render(Json(serde_json::json!({ "error": format!("Invalid wasm_b64: {}", e) })));
+                return;
+            }
+        };
+        let policy = match st.live_artifact_policy().await {
+            Ok(p) => p,
+            Err(e) => {
+                res.status_code(StatusCode::SERVICE_UNAVAILABLE);
+                res.render(Json(serde_json::json!({ "error": e.to_string() })));
+                return;
+            }
+        };
+        let cas_bytes = Bytes::from(wasm_bytes.clone());
+        match st.plugins.install_signed(
+            payload.manifest,
+            wasm_bytes,
+            payload.signature.as_ref(),
+            &policy,
+            st.dev_allow_unsigned_artifacts,
+        ) {
+            Ok(info) => {
+                // Persist verified plugin binary into node's BLAKE3 CasStore!
+                let _ = st.cas.put_verified_blob("plugins", "blobs/", cas_bytes).await;
+                res.status_code(StatusCode::CREATED);
+                res.render(Json(serde_json::json!({
+                    "ok": true,
+                    "node_id": st.node_id,
+                    "plugin": info,
+                })));
+            }
+            Err(e) => {
+                res.status_code(StatusCode::FORBIDDEN);
+                res.render(Json(serde_json::json!({ "ok": false, "error": e.to_string() })));
+            }
+        }
+    }
+}
+
+/// `POST /api/v1/plugins/{plugin_id}/invoke` — Invoke an installed signed WASM plugin with
+/// capability fencing, fuel/memory enforcement, and automatic OpenRaft micro-ZA metering!
+#[handler]
+pub async fn api_plugins_invoke(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    let Some((auth, raw_body)) =
+        authenticate_operator(req, &st, OperatorRole::Deployer, true, res).await
+    else {
+        return;
+    };
+    let plugin_id = req.param::<String>("plugin_id").unwrap_or_default();
+    #[cfg(not(feature = "runtime-wasm"))]
+    {
+        let _ = (auth, raw_body, plugin_id);
+        res.status_code(StatusCode::NOT_IMPLEMENTED);
+        res.render(Json(serde_json::json!({
+            "error": "Signed WASM plugins require `--features exec-wasm`"
+        })));
+        return;
+    }
+    #[cfg(feature = "runtime-wasm")]
+    {
+        let payload: ApiPluginInvokeRequest = if raw_body.is_empty() {
+            ApiPluginInvokeRequest {
+                input_hex: None,
+                input_b64: None,
+                input_utf8: None,
+                required_capability: None,
+            }
+        } else {
+            match serde_json::from_slice(&raw_body) {
+                Ok(p) => p,
+                Err(e) => {
+                    res.status_code(StatusCode::BAD_REQUEST);
+                    res.render(Json(serde_json::json!({ "error": e.to_string() })));
+                    return;
+                }
+            }
+        };
+        let input_bytes = if let Some(ref hx) = payload.input_hex {
+            match hex::decode(hx.trim()) {
+                Ok(b) => b,
+                Err(e) => {
+                    res.status_code(StatusCode::BAD_REQUEST);
+                    res.render(Json(serde_json::json!({ "error": format!("Invalid input_hex: {}", e) })));
+                    return;
+                }
+            }
+        } else if let Some(ref b64) = payload.input_b64 {
+            match B64.decode(b64.trim()) {
+                Ok(b) => b,
+                Err(e) => {
+                    res.status_code(StatusCode::BAD_REQUEST);
+                    res.render(Json(serde_json::json!({ "error": format!("Invalid input_b64: {}", e) })));
+                    return;
+                }
+            }
+        } else if let Some(ref s) = payload.input_utf8 {
+            s.as_bytes().to_vec()
+        } else {
+            Vec::new()
+        };
+
+        match st.plugins.invoke(
+            &plugin_id,
+            &input_bytes,
+            payload.required_capability.as_deref(),
+        ) {
+            Ok(out) => {
+                // Best-effort economic metering into OpenRaft micro-ZA ledger when running as leader
+                let econ_tx_id = format!("econ-plugin-{}-{}", plugin_id, now_ms());
+                let ledger_recorded = commit_economic_usage_event(
+                    &st,
+                    EconomicMeterInput {
+                        tx_id: econ_tx_id.clone(),
+                        job_id: format!("plugin:{}", plugin_id),
+                        event_kind: EconomicEventKind::CpuComputeJob,
+                        node_id: st.node_id.clone(),
+                        developer_id: auth.key_id.clone(),
+                        user_id: auth.key_id.clone(),
+                        cpu_cores: 1,
+                        gpu_vram_mb: 0,
+                        gpu_count: 0,
+                        storage_bytes: 0,
+                        duration_ms: (out.elapsed_us / 1000).max(1),
+                        tokens_processed: out.fuel_consumed.max(1),
+                    },
+                )
+                .await
+                .is_ok();
+                res.render(Json(serde_json::json!({
+                    "ok": true,
+                    "node_id": st.node_id,
+                    "plugin_id": out.plugin_id,
+                    "version": out.version,
+                    "cid_blake3": out.cid_blake3,
+                    "transport_mode": out.transport_mode,
+                    "fuel_consumed": out.fuel_consumed,
+                    "elapsed_us": out.elapsed_us,
+                    "output_len": out.output_bytes.len(),
+                    "output_hex": hex::encode(&out.output_bytes),
+                    "output_b64": B64.encode(&out.output_bytes),
+                    "output_utf8": String::from_utf8(out.output_bytes).ok(),
+                    "ledger_tx_id": econ_tx_id,
+                    "ledger_recorded": ledger_recorded,
+                })));
+            }
+            Err(e) => {
+                let code = if e.to_string().contains("not authorized for capability") {
+                    StatusCode::FORBIDDEN
+                } else if e.to_string().contains("not installed") {
+                    StatusCode::NOT_FOUND
+                } else {
+                    StatusCode::BAD_REQUEST
+                };
+                res.status_code(code);
+                res.render(Json(serde_json::json!({ "ok": false, "error": e.to_string() })));
+            }
+        }
+    }
+}
+
+/// `DELETE /api/v1/plugins/{plugin_id}` — Hot-unload a signed WASM plugin without restarting daemon.
+#[handler]
+pub async fn api_plugins_uninstall(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    if authenticate_operator(req, &st, OperatorRole::Deployer, true, res)
+        .await
+        .is_none()
+    {
+        return;
+    }
+    let plugin_id = req.param::<String>("plugin_id").unwrap_or_default();
+    #[cfg(feature = "runtime-wasm")]
+    {
+        match st.plugins.uninstall(&plugin_id) {
+            Ok(removed) => res.render(Json(serde_json::json!({
+                "ok": true,
+                "node_id": st.node_id,
+                "uninstalled": removed,
+            }))),
+            Err(e) => {
+                res.status_code(StatusCode::NOT_FOUND);
+                res.render(Json(serde_json::json!({ "ok": false, "error": e.to_string() })));
+            }
+        }
+    }
+    #[cfg(not(feature = "runtime-wasm"))]
+    {
+        let _ = plugin_id;
+        res.status_code(StatusCode::NOT_IMPLEMENTED);
+        res.render(Json(serde_json::json!({
+            "error": "Signed WASM plugins require `--features exec-wasm`"
+        })));
+    }
+}

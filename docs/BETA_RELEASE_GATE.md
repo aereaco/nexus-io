@@ -33,7 +33,7 @@
 | :--- | :--- | :--- |
 | **Linux x86-64 core fabric** | **Beta-Verified** | Full OpenRaft CFT control plane, `NexusDb`, CAS, Wasmtime, OS shared memory, JVM JNI, and CI acceptance. |
 | **Windows x86-64 core fabric** | **Beta-Verified** | Full OpenRaft CFT control plane, `NexusDb`, CAS, Wasmtime, OS shared memory (`CreateFileMappingW`), JVM JNI, and CI acceptance. |
-| **Linux Wasm execution (`exec-wasm`)** | **Beta-Verified** | Wasmtime 51 runtime with capacity enforcement and `PortableCopy` host-guest transfer (direct imported Wasm OS shared-memory rings remain `UnsupportedTransport`). |
+| **Linux Wasm execution (`exec-wasm`) & Shared-Memory ZCZS** | **Beta-Verified** | Wasmtime 51 runtime with `SharedMemory` zero-copy host↔guest transport (`shared_memory_zero_copy` via `/api/v1/compute/wasm/shm-run`) and hot-loadable cryptographically signed WASM plugins (`/api/v1/plugins/*`). |
 | **Linux OCI containers (`exec-container`) & QEMU/KVM (`exec-vm`)** | **Beta-Host-Dependent** | Real host backends via `crun`/`runc`/Docker/Podman and QEMU/KVM (`real_host_runtimes_linux.rs`). Checkpoint/restore and live VM migration require host support and fail explicitly when absent. |
 | **Windows container / VM execution** | **Experimental** | Host-specific runtime acceptance not yet complete. |
 | **macOS desktop (`aarch64-apple-darwin`)** | **Beta-Core-Verified / GUI Experimental** | Core runtime, `shm_open` cross-process ring, LibreSSL TLS mesh, and JVM JNI **passed hosted `macos-15` CI**; desktop `WKWebView`/AppKit UI runtime acceptance remains Experimental. |
@@ -50,19 +50,20 @@
 | **Cryptography (Ed25519, ML-DSA-65/87, X25519, ML-KEM-768/1024, X-Wing 768, Argon2id, XChaCha20-Poly1305, AES-256-GCM)** | **Beta-Verified (Unaudited)** | Standardized NIST FIPS 203/204 + RFC primitives with versioned envelopes and downgrade protection. **Not yet externally audited.** |
 | **SLH-DSA (FIPS 205)** | **Reserved / Not Implemented** | Policy identifiers exist; signing returns explicit unsupported error pending `crypto-slh-dsa` implementation. |
 | **CPU Compute Mesh** | **Beta-Verified** | Real telemetry (with capped free-RAM overrides), 4D placement, Wasm execution, and parallel fan-out. |
-| **GPU Compute Mesh** | **Experimental** | NVML/`nvidia-smi` discovery, VRAM-aware placement, and inference endpoint routing exist; general distributed GPU kernel execution across heterogeneous vendors (AMD/Intel) is not yet verified on physical hardware. |
-| **Economic Kernel (`VPR`/`RLP`/`GCI`)** | **Experimental Foundation** | Metering and replicated ledger exist; not a production financial settlement system. |
-| **Extension / Module Model** | **Compile-Time Profiles (Beta)** | Beta modularity is delivered via Cargo feature profiles (`core`, `full`, `hw-*`, `exec-*`, `gui-*`) plus deployable Wasm/OCI/VM cells. **Runtime dynamic `.so`/`.dll` third-party module loading is Post-Beta** unless explicitly promoted before release. |
+| **GPU Compute Mesh (`exec-gpu`)** | **Beta-Verified (Vulkan/DX12/Metal)** | Vendor-neutral `wgpu` WGSL compute shader execution (`Intel`, `AMD`, `NVIDIA`, `Apple Metal`, `Vulkan`) wired into 4D placement, raw binary `NXGP` v1 `/mesh/v1/compute/gpu/run`, CLI `nexus compute gpu-run`, and automatic OpenRaft `GpuComputeJob` ledger metering. Verified live on `Intel(R) Iris(R) Plus Graphics` (Vulkan) across a 3-node TLS 1.3 cluster (`beta_product_e2e`). |
+| **Economic Kernel (`VPR`/`RLP`/`GCI` + Settlement)** | **Beta-Verified (Operational Metering & Signed Settlement)** | Live OpenRaft micro-ZA ledger metering for CPU/GPU/WASM/plugin/storage events, randomized CSPRNG storage Proof-of-Possession, reversible escrow disputes, and PQ-agile signed `EpochSettlementReceipt` verified in `beta_product_e2e` and `econ_ops`. |
+| **Extension / Module Model** | **Beta-Verified (Signed Portable WASM Plugins + Profiles)** | Cryptographically signed, capability-fenced, fuel/memory-bounded portable WASM plugins hot-installed/invoked/unloaded without restart (`/api/v1/plugins/*`, `nexus plugin ...`) + compile-time Cargo feature profiles (`core`, `full`, `exec-gpu`, `hw-*`, `exec-*`). Native dynamic loading remains strictly restricted to trusted platform-level `NXHB` v1 adapters. |
 
 ### Physical Peripheral Drivers
 | Driver / Class | Beta Classification | Verification Evidence |
 | :--- | :--- | :--- |
 | **Linux Serial (`termios` + `writev`)** | **Beta-Verified** | Live kernel PTY bidirectional `NXDF` v1 + `termios` error-propagation tests on Linux. |
 | **Windows WinMM Audio Playback** | **Beta-Verified** | Live endpoint enumeration + owned-buffer async playback & `WHDR_DONE` reclamation on Windows. |
-| **Windows WinMM Audio Capture (`waveIn`)** | **Not Implemented** | Enumeration only; capture driver not yet implemented. |
+| **Windows WinMM Audio Capture (`waveIn`)** | **Beta-Verified** | Real `WindowsWaveInDriver` (`waveInOpen`/`waveInAddBuffer`/`waveInStart`/owned ring reclamation) verified live on Windows in `beta_product_e2e`. |
+| **Camera Discovery & Capture (`hw-camera`)** | **Beta-Discovery / Linux V4L2 Implemented** | Windows Win32 `avicap32` dynamic camera discovery + Linux `/dev/video*` V4L2 zero-copy `mmap` capture driver (`LinuxV4l2CameraDriver`) compiled on Linux/Windows; physical V4L2 webcam capture pending physical Linux camera hardware. |
 | **Linux GPIO v2, I²C, SPI, ALSA PCM** | **Experimental** | Kernel UAPI/ioctls implemented; **not yet verified on physical SBC/Raspberry Pi hardware**. |
-| **Linux BlueZ Raw HCI** | **Experimental** | Raw HCI socket + `writev` implemented; full BLE GATT/pairing stack is **Post-Beta**. |
-| **Camera, NFC, Biometrics, Mobile Hardware Drivers** | **Post-Beta / Capability Model Only** | Authorization & capability contracts implemented; OS drivers pending. |
+| **Bluetooth HCI + BLE GATT (`hw-bluetooth`)** | **Beta-ATT Codec / Linux L2CAP Implemented** | Complete cross-OS Bluetooth Core ATT/GATT binary codec (`ble_gatt::AttPdu`, verified) + Linux `AF_BLUETOOTH`/`BTPROTO_L2CAP` ATT channel driver (`LinuxBleGattDriver`) + raw HCI socket; physical BLE peripheral pairing/GATT test pending physical hardware. |
+| **NFC, Biometrics, Mobile Hardware Drivers** | **Post-Beta / Capability Model Only** | Authorization & capability contracts + Android/iOS OS consent & native UI adapters (`alert`/`confirm`/`clipboard`/`haptics`/`date-picker`/`share-sheet`, strict origin enforcement on both Android & iOS) implemented; physical mobile handset lifecycle acceptance pending device attachment. |
 
 ---
 
