@@ -3986,8 +3986,9 @@ pub async fn spawn_node_daemon(cfg: NodeDaemonConfig) -> Result<SpawnedDaemonHan
     let boot_keys = bootstrap_keys.clone();
     let bootstrap_task = tokio::spawn(async move {
         if boot_node_id == min_raft_id {
-            // Wait briefly for peer nodes to bind their Raft listeners on multi-node startup.
-            for _ in 0..60 {
+            // Wait until initialized (aborted cleanly on daemon shutdown) so staggered physical
+            // multi-machine deployments never give up before human operators start peer hosts.
+            loop {
                 if boot_raft.is_initialized().await.unwrap_or(false) {
                     break;
                 }
@@ -3998,7 +3999,8 @@ pub async fn spawn_node_daemon(cfg: NodeDaemonConfig) -> Result<SpawnedDaemonHan
             }
         }
         // Whichever node becomes leader commits any missing bootstrap keys into OpenRaft!
-        for _ in 0..150 {
+        // Never time out after 15s: in real multi-machine deployments peers may come online minutes apart.
+        loop {
             let existing = boot_sm
                 .read_applied_state()
                 .map(|(_, s)| s.key_registry.len())
@@ -4029,7 +4031,7 @@ pub async fn spawn_node_daemon(cfg: NodeDaemonConfig) -> Result<SpawnedDaemonHan
                     break;
                 }
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(Duration::from_millis(150)).await;
         }
     });
 

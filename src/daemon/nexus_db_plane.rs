@@ -495,18 +495,22 @@ pub async fn replicate_wal_frame_to_quorum(st: &Arc<DaemonState>, frame: Bytes) 
         });
     }
 
+    let mut peer_errors = Vec::new();
     while let Some(joined) = join_set.join_next().await {
-        if matches!(joined, Ok(Ok(_))) {
-            acks += 1;
+        match joined {
+            Ok(Ok(_)) => acks += 1,
+            Ok(Err(e)) => peer_errors.push(e.to_string()),
+            Err(e) => peer_errors.push(format!("join error: {}", e)),
         }
     }
 
     if acks < required_acks {
         anyhow::bail!(
-            "Nexus-DB replication quorum not reached: acks={} < required={} (total_nodes={})",
+            "Nexus-DB replication quorum not reached: acks={} < required={} (total_nodes={}); peer_errors=[{}]",
             acks,
             required_acks,
-            total_nodes
+            total_nodes,
+            peer_errors.join("; ")
         );
     }
     Ok(acks)
