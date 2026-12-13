@@ -207,10 +207,18 @@ fn pick_free_port(used: &mut std::collections::HashSet<u16>) -> u16 {
 fn generate_test_tls_chain(dir: &Path) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     let ca_key = dir.join("mob-ca.key");
     let ca_cert = dir.join("mob-ca.crt");
+    let ca_cnf = dir.join("mob-ca.cnf");
     let srv_key = dir.join("mob-srv.key");
     let srv_csr = dir.join("mob-srv.csr");
     let srv_cert = dir.join("mob-srv.crt");
     let ext_file = dir.join("mob-srv.ext");
+
+    // Standard OpenSSL 1.1/3.x AND macOS LibreSSL compatible X.509 v3 CA config
+    std::fs::write(
+        &ca_cnf,
+        "[req]\ndistinguished_name = dn\nx509_extensions = v3_ca\nprompt = no\n\n[dn]\nCN = Nexus-Mobile-Test-CA\n\n[v3_ca]\nbasicConstraints = critical, CA:TRUE\nkeyUsage = critical, keyCertSign, cRLSign\nsubjectKeyIdentifier = hash\n",
+    )
+    .unwrap();
 
     assert!(Command::new("openssl")
         .args([
@@ -225,12 +233,10 @@ fn generate_test_tls_chain(dir: &Path) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
             ca_cert.to_str().unwrap(),
             "-days",
             "1",
-            "-subj",
-            "/CN=Nexus-Mobile-Test-CA",
-            "-addext",
-            "basicConstraints=critical,CA:TRUE",
-            "-addext",
-            "keyUsage=critical,keyCertSign,cRLSign",
+            "-config",
+            ca_cnf.to_str().unwrap(),
+            "-extensions",
+            "v3_ca",
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
