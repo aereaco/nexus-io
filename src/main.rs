@@ -721,6 +721,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             idx_a += 1;
                         }
                     }
+                    cfg.overlay_relay = args[3..].iter().any(|a| a == "--overlay-relay");
+                    cfg.overlay_relay_peer =
+                        parse_flag_value(&args[3..], "", "--overlay-relay-peer");
+                    cfg.stun_server = parse_flag_value(&args[3..], "", "--stun-server");
                     cfg.stun_endpoint = parse_flag_value(&args[3..], "", "--stun-endpoint");
                     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
                     rt.block_on(nexus_io::daemon::run_node_daemon(cfg))?;

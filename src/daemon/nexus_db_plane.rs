@@ -450,6 +450,11 @@ pub async fn replicate_wal_frame_to_quorum(st: &Arc<DaemonState>, frame: Bytes) 
         return Ok(acks);
     }
 
+    // Ensure genesis bootstrap keys are durably committed in OpenRaft `key_registry` before
+    // sending signed `/mesh/v1/db/wal` RPCs to followers (fixes virgin-cluster startup race
+    // without weakening follower committed-key_registry enforcement!).
+    crate::daemon::ensure_leader_bootstrap_keys_committed(st).await?;
+
     let node_kid = st.current_node_key_id();
     let node_sk = st.current_privkey();
     let mut join_set = tokio::task::JoinSet::new();

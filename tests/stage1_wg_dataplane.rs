@@ -17,7 +17,7 @@ use nexus_io::storage::wg_dataplane::engine::{
 use nexus_io::storage::wg_dataplane::WG_SCRATCH_BUF_LEN;
 use nexus_io::storage::wireguard::{
     rotate_overlay_identity_atomic, x25519_basepoint, WireGuardPqPosture,
-    OVERLAY_IDENTITY_FILE_NAME,
+    OVERLAY_IDENTITY_FILE_NAME, OVERLAY_PSKS_FILE_NAME,
 };
 
 // =============================================================================
@@ -492,9 +492,62 @@ async fn stage1_persistent_identity_fail_closed_rotation_and_decoupled_interface
     assert_eq!(ov2_after["local"]["mesh_ipv6"].as_str().unwrap(), n2_v6_before);
     assert_eq!(ov2_after["local"]["mesh_ipv4"].as_str().unwrap(), n2_v4_before);
 
-    // 3. Delete node-2's `overlay_identity.json` while enrolled -> MUST FAIL CLOSED!
+    // 3. Inject PSK persistence failure on node-2 (directory blocking `overlay_psks.json` rename):
+    //    `rotate-psk` MUST report an explicit persistence error (`ok == false`) and preserve working state!
+    let psk_block_path = n2_dir.join(OVERLAY_PSKS_FILE_NAME);
+    std::fs::create_dir_all(&psk_block_path).unwrap();
+    let (fail_rot_code, fail_rot_json) = daemon_api_json_signed_tls(
+        "POST",
+        &h1.api_url,
+        "/api/v1/mesh/overlay/rotate-psk",
+        Some(&serde_json::json!({ "target_node_id": "node-2" })),
+        &admin_local.key_id,
+        &admin_local.ed25519_privkey,
+        Some(&tls_client),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fail_rot_code, 200);
+    assert_eq!(
+        fail_rot_json["ok"], false,
+        "Failed PSK persistence on responder MUST NOT be reported as durable rotation: {}",
+        fail_rot_json
+    );
+    assert!(
+        !fail_rot_json["errors"].as_array().unwrap().is_empty(),
+        "Expected explicit persistence error in rotate-psk response: {}",
+        fail_rot_json
+    );
+    std::fs::remove_dir_all(&psk_block_path).unwrap();
+
+    // 4. Clean PQ PSK rotation -> persists durable `overlay_psks.json`, then corrupting it MUST
+    //    make node-2 FAIL CLOSED on restart (never silently skip corrupted PSKs)!
+    let (ok_rot_code, ok_rot_json) = daemon_api_json_signed_tls(
+        "POST",
+        &h1.api_url,
+        "/api/v1/mesh/overlay/rotate-psk",
+        Some(&serde_json::json!({ "target_node_id": "node-2" })),
+        &admin_local.key_id,
+        &admin_local.ed25519_privkey,
+        Some(&tls_client),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok_rot_code, 200);
+    assert_eq!(ok_rot_json["ok"], true, "Expected clean rotation after unblocking: {}", ok_rot_json);
+    assert!(n2_dir.join(OVERLAY_PSKS_FILE_NAME).exists());
+
     h2_restarted.shutdown().await;
     tokio::time::sleep(Duration::from_millis(350)).await;
+    std::fs::write(n2_dir.join(OVERLAY_PSKS_FILE_NAME), b"{corrupt-psk-store").unwrap();
+    let fail_corrupt_psk = spawn_node_daemon(make_cfg("node-2", n2_dir.clone(), free_port())).await;
+    assert!(
+        fail_corrupt_psk.is_err(),
+        "Daemon MUST fail closed when overlay_psks.json is corrupted!"
+    );
+    std::fs::remove_file(n2_dir.join(OVERLAY_PSKS_FILE_NAME)).unwrap();
+
+    // 5. Delete node-2's `overlay_identity.json` while enrolled -> MUST FAIL CLOSED!
     std::fs::remove_file(n2_dir.join(OVERLAY_IDENTITY_FILE_NAME)).unwrap();
     let fail_closed = spawn_node_daemon(make_cfg("node-2", n2_dir.clone(), free_port())).await;
     assert!(
@@ -502,7 +555,7 @@ async fn stage1_persistent_identity_fail_closed_rotation_and_decoupled_interface
         "Enrolled node MUST fail closed when overlay_identity.json is deleted!"
     );
 
-    // 4. Explicit offline recovery via `rotate_overlay_identity_atomic` -> writes valid new identity!
+    // 6. Explicit offline recovery via `rotate_overlay_identity_atomic` -> writes valid new identity!
     let recovered = rotate_overlay_identity_atomic(
         &n2_dir,
         "node-2",

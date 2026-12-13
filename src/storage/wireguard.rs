@@ -696,35 +696,70 @@ fn generate_fresh_overlay_identity(
     })
 }
 
-fn write_overlay_identity_atomic(path: &std::path::Path, id: &PersistedOverlayIdentity) -> Result<()> {
-    use std::io::Write;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp_path = path.with_extension("json.tmp");
-    let bytes = serde_json::to_vec_pretty(id)?;
-    {
+fn write_secret_bytes_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow!("Secret file path '{}' has no parent directory", path.display()))?;
+    std::fs::create_dir_all(parent)?;
+    // Use a unique temporary file so concurrent writers never clobber each other
+    let nonce: u64 = rand::random();
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("secret.json");
+    let tmp_path = parent.join(format!(".{}.{}.tmp", file_name, nonce));
+    let write_res: Result<()> = (|| {
+        use std::io::Write;
         let mut f = std::fs::OpenOptions::new()
-            .create(true)
+            .create_new(true)
             .write(true)
-            .truncate(true)
             .open(&tmp_path)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         }
-        f.write_all(&bytes)?;
+        f.write_all(bytes)?;
         f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
     }
-    std::fs::rename(&tmp_path, path)?;
+    #[cfg(windows)]
+    if let Err(e) = crate::security::enforce_windows_owner_only_acl(&tmp_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(anyhow!(
+            "Atomic rename '{}' -> '{}' failed: {}",
+            tmp_path.display(),
+            path.display(),
+            e
+        ));
+    }
     #[cfg(unix)]
-    if let Some(parent) = path.parent() {
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        // Flush parent directory metadata so the rename is crash-consistent on ext4/xfs/btrfs!
         if let Ok(dir_f) = std::fs::File::open(parent) {
-            let _ = dir_f.sync_all();
+            dir_f.sync_all()?;
         }
     }
+    #[cfg(windows)]
+    {
+        crate::security::enforce_windows_owner_only_acl(path)?;
+    }
     Ok(())
+}
+
+fn write_overlay_identity_atomic(path: &std::path::Path, id: &PersistedOverlayIdentity) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(id)?;
+    write_secret_bytes_atomic(path, &bytes)
 }
 
 /// Load and validate `<data_dir>/overlay_identity.json` with fail-closed semantics:
@@ -830,10 +865,11 @@ pub fn rotate_overlay_identity_atomic(
 }
 
 pub const OVERLAY_PSKS_FILE_NAME: &str = "overlay_psks.json";
+pub const OVERLAY_PSKS_STORE_VERSION: u32 = 1;
 
-/// Durable per-peer 256-bit WireGuard PQ PSK record persisted owner-only (`0600`) in
-/// `<data_dir>/overlay_psks.json` so node restarts/reboots immediately resume `Noise_IKpsk2`
-/// tunnels without falling back to `psk_epoch = 0` or losing cluster connectivity!
+/// Durable per-peer 256-bit WireGuard PQ PSK record persisted with owner-only permissions
+/// (`0600` on Unix, owner-only ACL via `enforce_windows_owner_only_acl` on Windows) and
+/// parent-directory `sync_all` in `<data_dir>/overlay_psks.json`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PersistedPeerPsk {
     pub node_id: String,
@@ -848,6 +884,10 @@ pub struct PersistedPeerPsk {
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PersistedOverlayPskStore {
     pub version: u32,
+    #[serde(default)]
+    pub node_id: String,
+    #[serde(default)]
+    pub org_id: String,
     pub peers: std::collections::BTreeMap<String, PersistedPeerPsk>,
 }
 
@@ -855,16 +895,128 @@ impl PersistedPeerPsk {
     pub fn psk_bytes(&self) -> Result<[u8; 32]> {
         let raw = hex::decode(&self.psk_hex)
             .map_err(|e| anyhow!("Invalid persisted PSK hex for '{}': {}", self.node_id, e))?;
-        raw.try_into()
-            .map_err(|_| anyhow!("Persisted PSK for '{}' must be 32 bytes", self.node_id))
+        let arr: [u8; 32] = raw
+            .try_into()
+            .map_err(|_| anyhow!("Persisted PSK for '{}' must be 32 bytes", self.node_id))?;
+        if arr.iter().all(|&b| b == 0) {
+            anyhow::bail!("Persisted PSK for '{}' is all-zero (invalid)", self.node_id);
+        }
+        Ok(arr)
     }
+
+    pub fn validate(&self, map_key: &str) -> Result<[u8; 32]> {
+        if self.node_id.is_empty() || self.node_id != map_key {
+            anyhow::bail!(
+                "Fail-closed: persisted PSK record key '{}' does not match node_id '{}'",
+                map_key,
+                self.node_id
+            );
+        }
+        if self.psk_epoch == 0 {
+            anyhow::bail!(
+                "Fail-closed: persisted PSK for '{}' has invalid psk_epoch=0",
+                self.node_id
+            );
+        }
+        let pk_raw = general_purpose::STANDARD
+            .decode(&self.wg_pubkey)
+            .map_err(|e| anyhow!("Fail-closed: invalid wg_pubkey base64 for '{}': {}", self.node_id, e))?;
+        if pk_raw.len() != 32 {
+            anyhow::bail!(
+                "Fail-closed: persisted wg_pubkey for '{}' has invalid length {} (expected 32)",
+                self.node_id,
+                pk_raw.len()
+            );
+        }
+        let psk = self.psk_bytes()?;
+        let expected_digest = wg_psk_confirmation_digest(&psk, self.psk_epoch);
+        if self.confirmation_digest != expected_digest {
+            anyhow::bail!(
+                "Fail-closed: persisted PSK confirmation_digest mismatch for '{}' (expected {}, found {})",
+                self.node_id,
+                expected_digest,
+                self.confirmation_digest
+            );
+        }
+        Ok(psk)
+    }
+}
+
+impl PersistedOverlayPskStore {
+    pub fn empty_for(node_id: &str, org_id: &str) -> Self {
+        Self {
+            version: OVERLAY_PSKS_STORE_VERSION,
+            node_id: node_id.to_string(),
+            org_id: org_id.to_string(),
+            peers: std::collections::BTreeMap::new(),
+        }
+    }
+
+    /// Strict fail-closed validation of store version, node/org binding, and EVERY peer record.
+    pub fn validate_for_node(&self, expected_node_id: &str, expected_org_id: &str) -> Result<()> {
+        if self.version != OVERLAY_PSKS_STORE_VERSION {
+            anyhow::bail!(
+                "Fail-closed: unsupported overlay_psks.json version {} (expected {})",
+                self.version,
+                OVERLAY_PSKS_STORE_VERSION
+            );
+        }
+        if self.node_id != expected_node_id || self.org_id != expected_org_id {
+            anyhow::bail!(
+                "Fail-closed: overlay_psks.json identity binding mismatch (file has {}@{}, expected {}@{})",
+                self.node_id,
+                self.org_id,
+                expected_node_id,
+                expected_org_id
+            );
+        }
+        for (k, rec) in &self.peers {
+            let _ = rec.validate(k)?;
+        }
+        Ok(())
+    }
+}
+
+/// Fail-closed loader for `<data_dir>/overlay_psks.json`:
+/// - Missing file when no enrolled PQ PSKs are expected returns an empty valid store.
+/// - Missing file when `expect_enrolled_pq_psks` is true fails closed!
+/// - Corrupted JSON, unsupported version, wrong node/org identity, or ANY invalid peer record
+///   ALWAYS fails closed (never silently skipped!).
+pub fn load_overlay_psks_validated(
+    data_dir: &std::path::Path,
+    expected_node_id: &str,
+    expected_org_id: &str,
+    expect_enrolled_pq_psks: bool,
+) -> Result<PersistedOverlayPskStore> {
+    let path = data_dir.join(OVERLAY_PSKS_FILE_NAME);
+    if !path.exists() {
+        if expect_enrolled_pq_psks {
+            anyhow::bail!(
+                "Fail-closed: '{}' is missing for node '{}' which has enrolled HybridPqPsk state in cluster consensus. Restore from backup or run explicit recovery rotation.",
+                path.display(),
+                expected_node_id
+            );
+        }
+        return Ok(PersistedOverlayPskStore::empty_for(
+            expected_node_id,
+            expected_org_id,
+        ));
+    }
+    let raw = std::fs::read(&path)
+        .map_err(|e| anyhow!("Fail-closed: failed reading '{}': {}", path.display(), e))?;
+    let parsed: PersistedOverlayPskStore = serde_json::from_slice(&raw)
+        .map_err(|e| anyhow!("Fail-closed: corrupted '{}': {}", path.display(), e))?;
+    parsed.validate_for_node(expected_node_id, expected_org_id)?;
+    Ok(parsed)
 }
 
 pub fn load_overlay_psks(data_dir: &std::path::Path) -> Result<PersistedOverlayPskStore> {
     let path = data_dir.join(OVERLAY_PSKS_FILE_NAME);
     if !path.exists() {
         return Ok(PersistedOverlayPskStore {
-            version: 1,
+            version: OVERLAY_PSKS_STORE_VERSION,
+            node_id: String::new(),
+            org_id: String::new(),
             peers: std::collections::BTreeMap::new(),
         });
     }
@@ -872,6 +1024,16 @@ pub fn load_overlay_psks(data_dir: &std::path::Path) -> Result<PersistedOverlayP
         .map_err(|e| anyhow!("Failed reading '{}': {}", path.display(), e))?;
     let parsed: PersistedOverlayPskStore = serde_json::from_slice(&raw)
         .map_err(|e| anyhow!("Corrupted '{}': {}", path.display(), e))?;
+    if parsed.version != OVERLAY_PSKS_STORE_VERSION {
+        anyhow::bail!(
+            "Unsupported overlay_psks.json version {} (expected {})",
+            parsed.version,
+            OVERLAY_PSKS_STORE_VERSION
+        );
+    }
+    for (k, rec) in &parsed.peers {
+        let _ = rec.validate(k)?;
+    }
     Ok(parsed)
 }
 
@@ -879,34 +1041,13 @@ pub fn save_overlay_psks_atomic(
     data_dir: &std::path::Path,
     store: &PersistedOverlayPskStore,
 ) -> Result<()> {
+    store.validate_for_node(&store.node_id, &store.org_id)?;
+    if store.node_id.is_empty() || store.org_id.is_empty() {
+        anyhow::bail!("Refusing to persist overlay_psks.json with empty node_id or org_id");
+    }
     let path = data_dir.join(OVERLAY_PSKS_FILE_NAME);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let bytes = serde_json::to_vec_pretty(store)?;
-    let tmp_path = path.with_extension("json.tmp");
-    {
-        use std::io::Write;
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&tmp_path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
-        }
-        f.write_all(&bytes)?;
-        f.sync_all()?;
-    }
-    std::fs::rename(&tmp_path, &path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
+    write_secret_bytes_atomic(&path, &bytes)
 }
 
 /// WireGuardManager handles zero-trust VPN mesh networking
@@ -1343,17 +1484,15 @@ mod tests {
         ).unwrap();
         assert_eq!(reloaded.wg_pubkey_b64, rotated.wg_pubkey_b64);
 
-        // 6. Durable per-peer PQ PSK store survives restart atomically
-        let mut psk_store = PersistedOverlayPskStore {
-            version: 1,
-            peers: std::collections::BTreeMap::new(),
-        };
+        // 6. Durable per-peer PQ PSK store: valid roundtrip + fail-closed corruption & failure injection!
+        let peer_wg_pk = general_purpose::STANDARD.encode(x25519_basepoint([7u8; 32]));
+        let mut psk_store = PersistedOverlayPskStore::empty_for("node-1", "org-aerea");
         let psk = [0x42u8; 32];
         psk_store.peers.insert(
             "peer-oci".to_string(),
             PersistedPeerPsk {
                 node_id: "peer-oci".to_string(),
-                wg_pubkey: "peer-wg-pk".to_string(),
+                wg_pubkey: peer_wg_pk.clone(),
                 psk_hex: hex::encode(psk),
                 psk_epoch: 3,
                 kem_alg: KemAlgorithm::XWing768,
@@ -1362,9 +1501,47 @@ mod tests {
             },
         );
         save_overlay_psks_atomic(&dir, &psk_store).unwrap();
-        let loaded_psks = load_overlay_psks(&dir).unwrap();
+        let loaded_psks =
+            load_overlay_psks_validated(&dir, "node-1", "org-aerea", true).unwrap();
         assert_eq!(loaded_psks.peers["peer-oci"].psk_epoch, 3);
         assert_eq!(loaded_psks.peers["peer-oci"].psk_bytes().unwrap(), psk);
+
+        // Wrong node_id / org_id MUST fail closed
+        assert!(load_overlay_psks_validated(&dir, "node-other", "org-aerea", true).is_err());
+        assert!(load_overlay_psks_validated(&dir, "node-1", "org-other", true).is_err());
+
+        // Tampered confirmation_digest MUST fail closed (never silently skipped!)
+        let mut bad_digest = psk_store.clone();
+        bad_digest.peers.get_mut("peer-oci").unwrap().confirmation_digest = "blake3:0000".into();
+        std::fs::write(
+            dir.join(OVERLAY_PSKS_FILE_NAME),
+            serde_json::to_vec(&bad_digest).unwrap(),
+        )
+        .unwrap();
+        assert!(load_overlay_psks_validated(&dir, "node-1", "org-aerea", false).is_err());
+
+        // Unsupported version MUST fail closed
+        let mut bad_ver = psk_store.clone();
+        bad_ver.version = 99;
+        std::fs::write(
+            dir.join(OVERLAY_PSKS_FILE_NAME),
+            serde_json::to_vec(&bad_ver).unwrap(),
+        )
+        .unwrap();
+        assert!(load_overlay_psks_validated(&dir, "node-1", "org-aerea", false).is_err());
+
+        // Corrupted JSON MUST fail closed
+        std::fs::write(dir.join(OVERLAY_PSKS_FILE_NAME), b"{corrupt").unwrap();
+        assert!(load_overlay_psks_validated(&dir, "node-1", "org-aerea", false).is_err());
+
+        // Missing file when enrolled PQ PSK expected MUST fail closed
+        std::fs::remove_file(dir.join(OVERLAY_PSKS_FILE_NAME)).unwrap();
+        assert!(load_overlay_psks_validated(&dir, "node-1", "org-aerea", true).is_err());
+
+        // Failed rename injection (directory occupying target file path) MUST return Err!
+        std::fs::create_dir_all(dir.join(OVERLAY_PSKS_FILE_NAME)).unwrap();
+        assert!(save_overlay_psks_atomic(&dir, &psk_store).is_err());
+        std::fs::remove_dir_all(dir.join(OVERLAY_PSKS_FILE_NAME)).unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
     }

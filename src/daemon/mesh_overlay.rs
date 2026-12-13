@@ -46,6 +46,7 @@ use crate::storage::wireguard::{
 
 pub struct LocalOverlayState {
     pub node_id: String,
+    pub org_id: String,
     pub group_id: String,
     pub org_ula_prefix: [u8; 6],
     pub overlay_enabled: bool,
@@ -98,6 +99,7 @@ impl LocalOverlayState {
         };
         Ok(Self {
             node_id: id.node_id,
+            org_id: id.org_id,
             group_id,
             org_ula_prefix,
             overlay_enabled,
@@ -155,6 +157,7 @@ impl LocalOverlayState {
 
         Ok(Self {
             node_id,
+            org_id: "local".to_string(),
             group_id: String::new(),
             org_ula_prefix: [0xfd, 0x00, 0x6e, 0x78, 0x00, 0x00],
             overlay_enabled,
@@ -298,49 +301,53 @@ impl LocalOverlayState {
         confirm
     }
 
+    /// Strict fail-closed restoration of persisted per-peer PQ PSKs: validates version, node/org
+    /// identity, peer WG pubkey, non-zero PSK, epoch >= 1, and confirmation digest. NEVER silently
+    /// skips invalid records!
     pub fn restore_persisted_psks(
         &mut self,
         store: &PersistedOverlayPskStore,
         require_live_handshake_confirm: bool,
-    ) {
+    ) -> Result<()> {
+        store.validate_for_node(&self.node_id, &self.org_id)?;
         for (nid, rec) in &store.peers {
-            if let Ok(psk) = rec.psk_bytes() {
-                let posture = if require_live_handshake_confirm {
-                    WireGuardPqPosture::HybridPqPskPending {
-                        kem_alg: rec.kem_alg,
-                        psk_epoch: rec.psk_epoch,
-                        rotated_at_ms: rec.rotated_at_ms,
-                    }
-                } else {
-                    WireGuardPqPosture::HybridPqPsk {
-                        kem_alg: rec.kem_alg,
-                        psk_epoch: rec.psk_epoch,
-                        rotated_at_ms: rec.rotated_at_ms,
-                        handshake_confirmed_at_ms: 0,
-                    }
-                };
-                self.peers.insert(
-                    nid.clone(),
-                    PeerConfig {
-                        public_key: rec.wg_pubkey.clone(),
-                        endpoint: self.static_peer_endpoints.get(nid).cloned(),
-                        _allowed_ips: vec![],
-                        preshared_key_hex: Some(rec.psk_hex.clone()),
-                        pq_posture: posture,
-                    },
-                );
-                self.psk_epochs.insert(nid.clone(), rec.psk_epoch);
-                self.psk_raw.insert(nid.clone(), psk);
-                self.psk_kem_algs.insert(nid.clone(), rec.kem_alg);
-                self.psk_rotated_at_ms.insert(nid.clone(), rec.rotated_at_ms);
-                self.psk_confirmations
-                    .insert(nid.clone(), rec.confirmation_digest.clone());
-            }
+            let psk = rec.validate(nid)?;
+            let posture = if require_live_handshake_confirm {
+                WireGuardPqPosture::HybridPqPskPending {
+                    kem_alg: rec.kem_alg,
+                    psk_epoch: rec.psk_epoch,
+                    rotated_at_ms: rec.rotated_at_ms,
+                }
+            } else {
+                WireGuardPqPosture::HybridPqPsk {
+                    kem_alg: rec.kem_alg,
+                    psk_epoch: rec.psk_epoch,
+                    rotated_at_ms: rec.rotated_at_ms,
+                    handshake_confirmed_at_ms: 0,
+                }
+            };
+            self.peers.insert(
+                nid.clone(),
+                PeerConfig {
+                    public_key: rec.wg_pubkey.clone(),
+                    endpoint: self.static_peer_endpoints.get(nid).cloned(),
+                    _allowed_ips: vec![],
+                    preshared_key_hex: Some(rec.psk_hex.clone()),
+                    pq_posture: posture,
+                },
+            );
+            self.psk_epochs.insert(nid.clone(), rec.psk_epoch);
+            self.psk_raw.insert(nid.clone(), psk);
+            self.psk_kem_algs.insert(nid.clone(), rec.kem_alg);
+            self.psk_rotated_at_ms.insert(nid.clone(), rec.rotated_at_ms);
+            self.psk_confirmations
+                .insert(nid.clone(), rec.confirmation_digest.clone());
         }
         if !self.peers.is_empty() {
             let all_peers: Vec<PeerConfig> = self.peers.values().cloned().collect();
             self.last_uapi_sync = Some(WireGuardInterface::format_uapi_set_peers(&all_peers));
         }
+        Ok(())
     }
 
     pub fn export_persisted_psks(&self) -> PersistedOverlayPskStore {
@@ -377,7 +384,40 @@ impl LocalOverlayState {
                 },
             );
         }
-        PersistedOverlayPskStore { version: 1, peers }
+        PersistedOverlayPskStore {
+            version: crate::storage::wireguard::OVERLAY_PSKS_STORE_VERSION,
+            node_id: self.node_id.clone(),
+            org_id: self.org_id.clone(),
+            peers,
+        }
+    }
+
+    /// Build a candidate `PersistedOverlayPskStore` incorporating a prospective peer PSK update
+    /// WITHOUT mutating live in-memory state yet (persist-before-publish!).
+    pub fn build_candidate_psk_store(
+        &self,
+        peer_node_id: &str,
+        peer_wg_pubkey: &str,
+        kem_alg: KemAlgorithm,
+        psk_epoch: u64,
+        psk: &[u8; 32],
+        rotated_at_ms: u64,
+    ) -> PersistedOverlayPskStore {
+        let mut store = self.export_persisted_psks();
+        let confirmation_digest = wg_psk_confirmation_digest(psk, psk_epoch);
+        store.peers.insert(
+            peer_node_id.to_string(),
+            PersistedPeerPsk {
+                node_id: peer_node_id.to_string(),
+                wg_pubkey: peer_wg_pubkey.to_string(),
+                psk_hex: hex::encode(psk),
+                psk_epoch,
+                kem_alg,
+                rotated_at_ms,
+                confirmation_digest,
+            },
+        );
+        store
     }
 
     pub fn install_peer_psk(
@@ -870,6 +910,23 @@ pub async fn api_mesh_overlay_rotate_psk(
                 let has_live_tun = st.wg_tunnel.read().ok().is_some_and(|g| g.is_some());
                 #[cfg(not(feature = "net-vpn"))]
                 let has_live_tun = false;
+                // Persist-before-publish: NEVER mutate live peer PSK state or claim durable
+                // rotation unless `overlay_psks.json` is durably flushed & atomically renamed!
+                let candidate_store = st.overlay.read().unwrap().build_candidate_psk_store(
+                    &target.node_id,
+                    &peer_meta.wg_pubkey,
+                    peer_meta.pq_kem_alg,
+                    next_epoch,
+                    &psk,
+                    now_ms(),
+                );
+                if let Err(e) = save_overlay_psks_atomic(&st.data_dir, &candidate_store) {
+                    errors.push(format!(
+                        "{}: failed persisting overlay_psks.json (live peer preserved): {}",
+                        target.node_id, e
+                    ));
+                    continue;
+                }
                 let confirm = {
                     let mut ov = st.overlay.write().unwrap();
                     let c = ov.install_peer_psk_with_mode(
@@ -890,7 +947,6 @@ pub async fn api_mesh_overlay_rotate_psk(
                             std::time::Instant::now() + std::time::Duration::from_millis(300),
                         );
                     }
-                    let _ = save_overlay_psks_atomic(&st.data_dir, &ov.export_persisted_psks());
                     c
                 };
                 #[cfg(feature = "net-vpn")]
@@ -1033,6 +1089,24 @@ pub async fn mesh_overlay_psk_offer(req: &mut Request, depot: &mut Depot, res: &
     let has_live_tun = st.wg_tunnel.read().ok().is_some_and(|g| g.is_some());
     #[cfg(not(feature = "net-vpn"))]
     let has_live_tun = false;
+    // Persist-before-publish on responder: if durable write fails, fail closed with HTTP 500
+    // WITHOUT switching live `boringtun::Tunn` so existing peer connectivity stays intact!
+    let candidate_store = st.overlay.read().unwrap().build_candidate_psk_store(
+        &wire.offer.initiator_node_id,
+        &wire.initiator_wg_pubkey,
+        kem_alg,
+        wire.offer.psk_epoch,
+        &psk,
+        now_ms(),
+    );
+    if let Err(e) = save_overlay_psks_atomic(&st.data_dir, &candidate_store) {
+        res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+        res.render(Json(serde_json::json!({
+            "ok": false,
+            "error": format!("Failed persisting overlay_psks.json (existing tunnel preserved): {}", e)
+        })));
+        return;
+    }
     let confirm = {
         let mut ov = st.overlay.write().unwrap();
         let c = ov.install_peer_psk_with_mode(
@@ -1052,7 +1126,6 @@ pub async fn mesh_overlay_psk_offer(req: &mut Request, depot: &mut Depot, res: &
                 std::time::Instant::now() + std::time::Duration::from_millis(250),
             );
         }
-        let _ = save_overlay_psks_atomic(&st.data_dir, &ov.export_persisted_psks());
         c
     };
     #[cfg(feature = "net-vpn")]
@@ -1436,7 +1509,12 @@ pub fn reconcile_live_wg_peers(st: &Arc<DaemonState>) {
                 ov.psk_raw.remove(revoked_id);
                 ov.psk_kem_algs.remove(revoked_id);
                 ov.psk_rotated_at_ms.remove(revoked_id);
-                let _ = save_overlay_psks_atomic(&st.data_dir, &ov.export_persisted_psks());
+                if let Err(e) = save_overlay_psks_atomic(&st.data_dir, &ov.export_persisted_psks()) {
+                    eprintln!(
+                        "[nexus-daemon:{}] ERROR persisting overlay_psks.json after revoking '{}': {}",
+                        st.node_id, revoked_id, e
+                    );
+                }
             }
         }
     }

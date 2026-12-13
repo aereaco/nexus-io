@@ -26,6 +26,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::security::now_ms;
+use crate::storage::wg_nat_relay::{
+    build_stun_binding_request, encode_nxrl_frame, handle_stun_binding_request, is_nxrl_packet,
+    is_stun_packet, parse_nxrl_frame, parse_stun_binding_response, NxrlKind, RelayQuotaGuard,
+};
 use crate::storage::wireguard::WireGuardPqPosture;
 
 pub const WG_DEFAULT_UDP_PORT: u16 = 51820;
@@ -56,6 +60,8 @@ pub struct WgPeerRuntimeStatus {
     pub node_id: String,
     pub wg_pubkey: String,
     pub endpoint: Option<String>,
+    pub relay_endpoint: Option<String>,
+    pub path_mode: String, // "direct" | "relayed" | "disconnected"
     pub allowed_ips: Vec<String>,
     pub state: String, // "disconnected" | "handshaking" | "connected"
     pub tx_packets: u64,
@@ -76,6 +82,14 @@ pub struct WgDataplaneSnapshot {
     pub rate_limited_packets: u64,
     pub unknown_peer_drops: u64,
     pub spoofed_src_drops: u64,
+    pub relay_enabled: bool,
+    pub relay_forwarded_packets: u64,
+    pub relay_forwarded_bytes: u64,
+    pub relay_auth_drops: u64,
+    pub relay_rate_limited_drops: u64,
+    pub stun_reflexive_endpoint: Option<String>,
+    pub hole_punch_attempts: u64,
+    pub direct_upgrades: u64,
 }
 
 /// Extract source IP address from a raw IPv4 or IPv6 packet header (zero allocation).
@@ -165,6 +179,11 @@ pub mod engine {
         pubkey_b64: String,
         allowed_ips: Vec<IpAddr>,
         endpoint: Option<SocketAddr>,
+        relay_endpoint: Option<SocketAddr>,
+        using_relay: bool,
+        direct_tx_since_rx: Option<Instant>,
+        last_direct_rx_ms: u64,
+        last_punch_probe: Instant,
         tunn: Tunn,
         preshared_key: Option<[u8; 32]>,
         psk_epoch: u64,
@@ -233,10 +252,19 @@ pub mod engine {
             } else {
                 "disconnected"
             };
+            let path_mode = if !connected {
+                "disconnected"
+            } else if self.using_relay {
+                "relayed"
+            } else {
+                "direct"
+            };
             WgPeerRuntimeStatus {
                 node_id: self.node_id.clone(),
                 wg_pubkey: self.pubkey_b64.clone(),
                 endpoint: self.endpoint.map(|e| e.to_string()),
+                relay_endpoint: self.relay_endpoint.map(|e| e.to_string()),
+                path_mode: path_mode.to_string(),
                 allowed_ips: self.allowed_ips.iter().map(|ip| ip.to_string()).collect(),
                 state: state.to_string(),
                 tx_packets: self.tx_packets,
@@ -265,6 +293,20 @@ pub mod engine {
         pub rate_limited_packets: u64,
         pub unknown_peer_drops: u64,
         pub spoofed_src_drops: u64,
+        // Stage 3: Shared-socket STUN, coordinated hole punching & hardened NXRL v1 opaque relay
+        pub relay_enabled: bool,
+        relay_quota: RelayQuotaGuard,
+        default_relay_endpoint: Option<SocketAddr>,
+        pub relay_forwarded_packets: u64,
+        pub relay_forwarded_bytes: u64,
+        pub relay_auth_drops: u64,
+        pub relay_rate_limited_drops: u64,
+        stun_server: Option<SocketAddr>,
+        pending_stun_tx: Option<[u8; 12]>,
+        pub stun_reflexive_endpoint: Option<SocketAddr>,
+        last_stun_probe: Option<Instant>,
+        pub hole_punch_attempts: u64,
+        pub direct_upgrades: u64,
     }
 
     impl WgPacketEngine {
@@ -288,6 +330,56 @@ pub mod engine {
                 rate_limited_packets: 0,
                 unknown_peer_drops: 0,
                 spoofed_src_drops: 0,
+                relay_enabled: false,
+                relay_quota: RelayQuotaGuard::new(2_000, 4 * 1024 * 1024),
+                default_relay_endpoint: None,
+                relay_forwarded_packets: 0,
+                relay_forwarded_bytes: 0,
+                relay_auth_drops: 0,
+                relay_rate_limited_drops: 0,
+                stun_server: None,
+                pending_stun_tx: None,
+                stun_reflexive_endpoint: None,
+                last_stun_probe: None,
+                hole_punch_attempts: 0,
+                direct_upgrades: 0,
+            }
+        }
+
+        pub fn set_relay_enabled(&mut self, enabled: bool) {
+            self.relay_enabled = enabled;
+        }
+
+        pub fn set_relay_quotas(&mut self, max_packets_per_sec: u64, max_bytes_per_sec: u64) {
+            self.relay_quota = RelayQuotaGuard::new(max_packets_per_sec, max_bytes_per_sec);
+        }
+
+        pub fn set_default_relay_endpoint(&mut self, ep: Option<SocketAddr>) {
+            self.default_relay_endpoint = ep;
+            for peer in self.peers_by_slot.values_mut() {
+                // Never assign a node's own endpoint as its relay!
+                if peer.endpoint == ep {
+                    peer.relay_endpoint = None;
+                } else {
+                    peer.relay_endpoint = ep;
+                }
+            }
+        }
+
+        pub fn set_stun_server(&mut self, ep: Option<SocketAddr>) {
+            self.stun_server = ep;
+        }
+
+        /// Force a peer into/out of relay fallback immediately (primarily for deterministic testing).
+        pub fn set_peer_using_relay(&mut self, node_id: &str, using_relay: bool) -> bool {
+            let Some(&sid) = self.slot_by_node_id.get(node_id) else {
+                return false;
+            };
+            if let Some(p) = self.peers_by_slot.get_mut(&sid) {
+                p.using_relay = using_relay && p.relay_endpoint.is_some();
+                true
+            } else {
+                false
             }
         }
 
@@ -386,6 +478,11 @@ pub mod engine {
                 }
             });
             let psk_installed_instant = spec.preshared_key.map(|_| Instant::now());
+            let relay_ep = if spec.endpoint == self.default_relay_endpoint {
+                None
+            } else {
+                self.default_relay_endpoint
+            };
             let slot = WgPeerSlot {
                 _slot_id: slot_id,
                 node_id: spec.node_id.clone(),
@@ -393,6 +490,11 @@ pub mod engine {
                 pubkey_b64: general_purpose::STANDARD.encode(spec.pubkey),
                 allowed_ips: spec.allowed_ips.clone(),
                 endpoint: spec.endpoint,
+                relay_endpoint: relay_ep,
+                using_relay: false,
+                direct_tx_since_rx: None,
+                last_direct_rx_ms: 0,
+                last_punch_probe: Instant::now() - Duration::from_secs(10),
                 tunn,
                 preshared_key: spec.preshared_key,
                 psk_epoch: spec.psk_epoch,
@@ -440,8 +542,18 @@ pub mod engine {
             node_id: &str,
             scratch: &'a mut [u8],
         ) -> Option<(SocketAddr, &'a [u8])> {
+            let local_pub = self.public_key_bytes();
             let &slot_id = self.slot_by_node_id.get(node_id)?;
             let peer = self.peers_by_slot.get_mut(&slot_id)?;
+            if peer.using_relay {
+                let relay_ep = peer.relay_endpoint?;
+                let mut inner = [0u8; 256];
+                if let TunnResult::WriteToNetwork(pkt) = peer.tunn.format_handshake_initiation(&mut inner, true) {
+                    let n = encode_nxrl_frame(NxrlKind::RelayForward, &local_pub, &peer.pubkey, pkt, scratch)?;
+                    return Some((relay_ep, &scratch[..n]));
+                }
+                return None;
+            }
             let dst = peer.endpoint?;
             match peer.tunn.format_handshake_initiation(scratch, true) {
                 TunnResult::WriteToNetwork(pkt) => Some((dst, pkt)),
@@ -450,11 +562,14 @@ pub mod engine {
         }
 
         /// Encapsulate an outbound IPv4/IPv6 packet from the OS TUN into an encrypted WireGuard UDP packet.
+        /// Direct-first always (`0` heap allocations); only wraps in `NXRL` v1 opaque relay when
+        /// `peer.using_relay` is active after direct UDP failure!
         pub fn encapsulate_outbound<'a>(
             &mut self,
             ip_packet: &[u8],
             scratch: &'a mut [u8],
         ) -> OutboundAction<'a> {
+            let local_pub = self.public_key_bytes();
             let Some(dst_ip) = packet_dst_ip(ip_packet) else {
                 return OutboundAction::Drop;
             };
@@ -464,6 +579,32 @@ pub mod engine {
             let Some(peer) = self.peers_by_slot.get_mut(&slot_id) else {
                 return OutboundAction::Drop;
             };
+            if peer.using_relay {
+                let Some(relay_ep) = peer.relay_endpoint else {
+                    return OutboundAction::Drop;
+                };
+                let mut inner = [0u8; WG_SCRATCH_BUF_LEN];
+                match peer.tunn.encapsulate(ip_packet, &mut inner) {
+                    TunnResult::WriteToNetwork(pkt) => {
+                        let Some(n) = encode_nxrl_frame(
+                            NxrlKind::RelayForward,
+                            &local_pub,
+                            &peer.pubkey,
+                            pkt,
+                            scratch,
+                        ) else {
+                            return OutboundAction::Drop;
+                        };
+                        peer.tx_packets = peer.tx_packets.saturating_add(1);
+                        peer.tx_bytes = peer.tx_bytes.saturating_add(ip_packet.len() as u64);
+                        return OutboundAction::SendUdp {
+                            dst: relay_ep,
+                            packet: &scratch[..n],
+                        };
+                    }
+                    _ => return OutboundAction::Drop,
+                }
+            }
             let Some(dst_addr) = peer.endpoint else {
                 return OutboundAction::Drop;
             };
@@ -471,6 +612,7 @@ pub mod engine {
                 TunnResult::WriteToNetwork(pkt) => {
                     peer.tx_packets = peer.tx_packets.saturating_add(1);
                     peer.tx_bytes = peer.tx_bytes.saturating_add(ip_packet.len() as u64);
+                    peer.direct_tx_since_rx.get_or_insert_with(Instant::now);
                     OutboundAction::SendUdp {
                         dst: dst_addr,
                         packet: pkt,
@@ -480,21 +622,161 @@ pub mod engine {
             }
         }
 
-        /// Process an incoming WireGuard UDP datagram with full rate limiting, O(1) peer demux,
-        /// authenticated endpoint roaming, cryptokey source-IP verification, and handshake tracking.
+        /// Process an incoming UDP datagram on the shared WireGuard port (`51820`), cleanly demuxing:
+        /// 1. RFC 5389 STUN Binding Request / Response
+        /// 2. `NXRL` v1 Opaque Encrypted Relay / Direct Hole-Punch Probes
+        /// 3. Direct WireGuard Noise_IKpsk2 packets (RateLimiter -> O(1) demux -> cryptokey routing)
         pub fn decapsulate_inbound<'a>(
             &mut self,
             src: SocketAddr,
             datagram: &[u8],
             scratch: &'a mut [u8],
         ) -> InboundAction<'a> {
+            // 0A. RFC 5389 STUN shared-socket multiplexing
+            if is_stun_packet(datagram) {
+                if let Some(n) = handle_stun_binding_request(datagram, src, scratch) {
+                    return InboundAction::SendUdp {
+                        dst: src,
+                        packet: &scratch[..n],
+                    };
+                }
+                if let Some(mapped) =
+                    parse_stun_binding_response(datagram, self.pending_stun_tx.as_ref())
+                {
+                    self.stun_reflexive_endpoint = Some(mapped);
+                    self.pending_stun_tx = None;
+                }
+                return InboundAction::Drop;
+            }
+
+            // 0B. Hardened `NXRL` v1 Opaque Relay & Direct Hole-Punch Probe multiplexing
+            let mut relay_return_ctx: Option<(SocketAddr, [u8; 32])> = None;
+            let wg_datagram: &[u8] = if is_nxrl_packet(datagram) {
+                let local_pub = self.public_key_bytes();
+                let Some(frame) = parse_nxrl_frame(datagram) else {
+                    self.relay_auth_drops = self.relay_auth_drops.saturating_add(1);
+                    return InboundAction::Drop;
+                };
+                match frame.kind {
+                    NxrlKind::PunchProbe => {
+                        if frame.target_pubkey == local_pub
+                            && self.slot_by_pubkey.contains_key(&frame.sender_pubkey)
+                        {
+                            if let Some(n) = encode_nxrl_frame(
+                                NxrlKind::PunchProbeAck,
+                                &local_pub,
+                                &frame.sender_pubkey,
+                                &[],
+                                scratch,
+                            ) {
+                                return InboundAction::SendUdp {
+                                    dst: src,
+                                    packet: &scratch[..n],
+                                };
+                            }
+                        }
+                        return InboundAction::Drop;
+                    }
+                    NxrlKind::PunchProbeAck => {
+                        if frame.target_pubkey == local_pub {
+                            if let Some(&sid) = self.slot_by_pubkey.get(&frame.sender_pubkey) {
+                                if let Some(peer) = self.peers_by_slot.get_mut(&sid) {
+                                    peer.endpoint = Some(src);
+                                    peer.last_direct_rx_ms = now_ms();
+                                    peer.direct_tx_since_rx = None;
+                                    if peer.using_relay {
+                                        peer.using_relay = false;
+                                        self.direct_upgrades =
+                                            self.direct_upgrades.saturating_add(1);
+                                        // Trigger an immediate direct WireGuard handshake/keepalive
+                                        if let TunnResult::WriteToNetwork(pkt) =
+                                            peer.tunn.format_handshake_initiation(scratch, false)
+                                        {
+                                            return InboundAction::SendUdp {
+                                                dst: src,
+                                                packet: pkt,
+                                            };
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        return InboundAction::Drop;
+                    }
+                    NxrlKind::RelayForward => {
+                        if frame.target_pubkey == local_pub {
+                            // Destined for THIS node via opaque relay! Verify sender is authorized.
+                            if !self.slot_by_pubkey.contains_key(&frame.sender_pubkey) {
+                                self.relay_auth_drops = self.relay_auth_drops.saturating_add(1);
+                                return InboundAction::Drop;
+                            }
+                            relay_return_ctx = Some((src, frame.sender_pubkey));
+                            frame.payload
+                        } else {
+                            // WE are acting as an opaque encrypted relay anchor (NEVER decrypts WG!)
+                            if !self.relay_enabled {
+                                self.relay_auth_drops = self.relay_auth_drops.saturating_add(1);
+                                return InboundAction::Drop;
+                            }
+                            let Some(&sender_sid) = self.slot_by_pubkey.get(&frame.sender_pubkey)
+                            else {
+                                self.relay_auth_drops = self.relay_auth_drops.saturating_add(1);
+                                return InboundAction::Drop;
+                            };
+                            let Some(&target_sid) = self.slot_by_pubkey.get(&frame.target_pubkey)
+                            else {
+                                self.relay_auth_drops = self.relay_auth_drops.saturating_add(1);
+                                return InboundAction::Drop;
+                            };
+                            // Strict source-IP binding: sender must match its authenticated peer IP!
+                            let sender_ip_ok = self
+                                .peers_by_slot
+                                .get(&sender_sid)
+                                .and_then(|p| p.endpoint)
+                                .is_some_and(|ep| ep.ip() == src.ip());
+                            if !sender_ip_ok {
+                                self.relay_auth_drops = self.relay_auth_drops.saturating_add(1);
+                                return InboundAction::Drop;
+                            }
+                            // Strict per-peer packet rate limit + byte quota!
+                            if !self
+                                .relay_quota
+                                .allow(&frame.sender_pubkey, datagram.len() as u64)
+                            {
+                                self.relay_rate_limited_drops =
+                                    self.relay_rate_limited_drops.saturating_add(1);
+                                return InboundAction::Drop;
+                            }
+                            let Some(target_ep) =
+                                self.peers_by_slot.get(&target_sid).and_then(|p| p.endpoint)
+                            else {
+                                return InboundAction::Drop;
+                            };
+                            if datagram.len() > scratch.len() {
+                                return InboundAction::Drop;
+                            }
+                            scratch[..datagram.len()].copy_from_slice(datagram);
+                            self.relay_forwarded_packets =
+                                self.relay_forwarded_packets.saturating_add(1);
+                            self.relay_forwarded_bytes = self
+                                .relay_forwarded_bytes
+                                .saturating_add(datagram.len() as u64);
+                            return InboundAction::SendUdp {
+                                dst: target_ep,
+                                packet: &scratch[..datagram.len()],
+                            };
+                        }
+                    }
+                }
+            } else {
+                datagram
+            };
+
             // 1. Verify MAC1 & enforce MAC2 cookie rate limiting BEFORE any DH computation!
-            //    Use a small stack buffer for cookie replies (<= 64 bytes) so `scratch` remains
-            //    unborrowed for `Tunn::decapsulate` below (zero heap allocations!).
             let mut rl_buf = [0u8; 256];
             let parsed = match self
                 .rate_limiter
-                .verify_packet(Some(src.ip()), datagram, &mut rl_buf)
+                .verify_packet(Some(src.ip()), wg_datagram, &mut rl_buf)
             {
                 Ok(p) => p,
                 Err(TunnResult::WriteToNetwork(cookie_reply)) => {
@@ -558,12 +840,70 @@ pub mod engine {
                 }
             };
 
+            let local_pub = self.public_key_bytes();
             let Some(peer) = self.peers_by_slot.get_mut(&slot_id) else {
                 return InboundAction::Drop;
             };
 
             // 3. Hand packet to the matched peer's `Tunn::decapsulate`:
-            let res = peer.tunn.decapsulate(Some(src.ip()), datagram, scratch);
+            let mut inner_reply = [0u8; WG_SCRATCH_BUF_LEN];
+            let res = if relay_return_ctx.is_some() {
+                // Use separate stack buffer for relayed replies so we can wrap in `NXRL` into `scratch`
+                match peer.tunn.decapsulate(Some(src.ip()), wg_datagram, &mut inner_reply) {
+                    TunnResult::WriteToTunnelV4(pkt, _) | TunnResult::WriteToTunnelV6(pkt, _) => {
+                        let Some(inner_src) = packet_src_ip(pkt) else {
+                            self.spoofed_src_drops = self.spoofed_src_drops.saturating_add(1);
+                            return InboundAction::Drop;
+                        };
+                        if !peer.allowed_ips.contains(&inner_src) {
+                            self.spoofed_src_drops = self.spoofed_src_drops.saturating_add(1);
+                            return InboundAction::Drop;
+                        }
+                        let len = pkt.len();
+                        if len > scratch.len() {
+                            return InboundAction::Drop;
+                        }
+                        scratch[..len].copy_from_slice(pkt);
+                        peer.rx_packets = peer.rx_packets.saturating_add(1);
+                        peer.rx_bytes = peer.rx_bytes.saturating_add(len as u64);
+                        peer.last_rx_ms = now_ms();
+                        peer.using_relay = true;
+                        peer.refresh_handshake_confirmation();
+                        return InboundAction::WriteToTun {
+                            packet: &scratch[..len],
+                        };
+                    }
+                    TunnResult::WriteToNetwork(pkt) => {
+                        peer.last_rx_ms = now_ms();
+                        peer.using_relay = true;
+                        peer.refresh_handshake_confirmation();
+                        let (relay_ep, sender_pk) = relay_return_ctx.unwrap();
+                        if let Some(n) = encode_nxrl_frame(
+                            NxrlKind::RelayForward,
+                            &local_pub,
+                            &sender_pk,
+                            pkt,
+                            scratch,
+                        ) {
+                            return InboundAction::SendUdp {
+                                dst: relay_ep,
+                                packet: &scratch[..n],
+                            };
+                        }
+                        return InboundAction::Drop;
+                    }
+                    TunnResult::Done => {
+                        peer.last_rx_ms = now_ms();
+                        peer.using_relay = true;
+                        peer.refresh_handshake_confirmation();
+                        return InboundAction::Drop;
+                    }
+                    TunnResult::Err(_) => return InboundAction::Drop,
+                }
+            } else {
+                peer.tunn.decapsulate(Some(src.ip()), wg_datagram, scratch)
+            };
+
             match res {
                 TunnResult::WriteToTunnelV4(pkt, _) | TunnResult::WriteToTunnelV6(pkt, _) => {
                     // Cryptokey routing enforcement: verify inner source IP belongs to this peer!
@@ -575,17 +915,30 @@ pub mod engine {
                         self.spoofed_src_drops = self.spoofed_src_drops.saturating_add(1);
                         return InboundAction::Drop;
                     }
+                    let now = now_ms();
                     peer.endpoint = Some(src);
                     peer.rx_packets = peer.rx_packets.saturating_add(1);
                     peer.rx_bytes = peer.rx_bytes.saturating_add(pkt.len() as u64);
-                    peer.last_rx_ms = now_ms();
+                    peer.last_rx_ms = now;
+                    peer.last_direct_rx_ms = now;
+                    peer.direct_tx_since_rx = None;
+                    if peer.using_relay {
+                        peer.using_relay = false;
+                        self.direct_upgrades = self.direct_upgrades.saturating_add(1);
+                    }
                     peer.refresh_handshake_confirmation();
                     InboundAction::WriteToTun { packet: pkt }
                 }
                 TunnResult::WriteToNetwork(pkt) => {
-                    // Handshake response / keepalive ACK -> update authenticated endpoint & confirm HS!
+                    let now = now_ms();
                     peer.endpoint = Some(src);
-                    peer.last_rx_ms = now_ms();
+                    peer.last_rx_ms = now;
+                    peer.last_direct_rx_ms = now;
+                    peer.direct_tx_since_rx = None;
+                    if peer.using_relay {
+                        peer.using_relay = false;
+                        self.direct_upgrades = self.direct_upgrades.saturating_add(1);
+                    }
                     peer.refresh_handshake_confirmation();
                     InboundAction::SendUdp {
                         dst: src,
@@ -593,9 +946,15 @@ pub mod engine {
                     }
                 }
                 TunnResult::Done => {
-                    // Authenticated keepalive or completed handshake response (initiator side!)
+                    let now = now_ms();
                     peer.endpoint = Some(src);
-                    peer.last_rx_ms = now_ms();
+                    peer.last_rx_ms = now;
+                    peer.last_direct_rx_ms = now;
+                    peer.direct_tx_since_rx = None;
+                    if peer.using_relay {
+                        peer.using_relay = false;
+                        self.direct_upgrades = self.direct_upgrades.saturating_add(1);
+                    }
                     peer.refresh_handshake_confirmation();
                     InboundAction::Drop
                 }
@@ -609,29 +968,131 @@ pub mod engine {
             src: SocketAddr,
             scratch: &'a mut [u8],
         ) -> Option<(SocketAddr, &'a [u8])> {
-            let slot_id = self
-                .peers_by_slot
-                .iter()
-                .find_map(|(&sid, p)| (p.endpoint == Some(src)).then_some(sid))?;
+            let local_pub = self.public_key_bytes();
+            let slot_id = self.peers_by_slot.iter().find_map(|(&sid, p)| {
+                (p.endpoint == Some(src) || (p.using_relay && p.relay_endpoint == Some(src)))
+                    .then_some(sid)
+            })?;
             let peer = self.peers_by_slot.get_mut(&slot_id)?;
+            if peer.using_relay {
+                let relay_ep = peer.relay_endpoint?;
+                let mut inner = [0u8; WG_SCRATCH_BUF_LEN];
+                if let TunnResult::WriteToNetwork(pkt) = peer.tunn.decapsulate(None, &[], &mut inner)
+                {
+                    let n = encode_nxrl_frame(
+                        NxrlKind::RelayForward,
+                        &local_pub,
+                        &peer.pubkey,
+                        pkt,
+                        scratch,
+                    )?;
+                    return Some((relay_ep, &scratch[..n]));
+                }
+                return None;
+            }
             if let TunnResult::WriteToNetwork(pkt) = peer.tunn.decapsulate(None, &[], scratch) {
                 return Some((src, pkt));
             }
             None
         }
 
-        /// Periodic timer tick (call every ~250ms): resets rate limiter every 1s and drives
-        /// keepalives, handshake retransmissions, and rekey timers.
+        /// Periodic timer tick (call every ~250ms):
+        /// - Resets rate limiter every 1s
+        /// - Drives RFC 5389 STUN Binding probe every 30s on the shared UDP 51820 socket
+        /// - Detects direct-UDP failure (>4s with no direct RX) and falls back to `NXRL` relay
+        /// - Drives coordinated UDP hole punching & automatic direct-path upgrade probes every 2s
         pub fn tick_timers(&mut self, out: &mut Vec<(SocketAddr, Vec<u8>)>) {
             if self.last_rate_reset.elapsed() >= Duration::from_secs(1) {
                 self.rate_limiter.reset_count();
                 self.last_rate_reset = Instant::now();
             }
+
+            // 1. Periodic RFC 5389 STUN probe on shared UDP 51820 socket
+            if let Some(stun_ep) = self.stun_server {
+                let should_probe = self
+                    .last_stun_probe
+                    .map(|t| t.elapsed() >= Duration::from_secs(30))
+                    .unwrap_or(true);
+                if should_probe {
+                    let tx_id: [u8; 12] = rand::random();
+                    self.pending_stun_tx = Some(tx_id);
+                    self.last_stun_probe = Some(Instant::now());
+                    let pkt = build_stun_binding_request(tx_id);
+                    out.push((stun_ep, pkt.to_vec()));
+                }
+            }
+
+            let local_pub = self.public_key_bytes();
+            let now = now_ms();
             let mut scratch = [0u8; WG_SCRATCH_BUF_LEN];
+            let mut nxrl_buf = [0u8; WG_SCRATCH_BUF_LEN];
+
             for peer in self.peers_by_slot.values_mut() {
                 peer.refresh_handshake_confirmation();
-                if let Some(dst) = peer.endpoint {
-                    if let TunnResult::WriteToNetwork(pkt) = peer.tunn.update_timers(&mut scratch) {
+
+                // 2. Direct-path failure detection -> automatic opaque `NXRL` relay fallback
+                if !peer.using_relay {
+                    if let Some(relay_ep) = peer.relay_endpoint {
+                        let direct_stalled = peer
+                            .direct_tx_since_rx
+                            .is_some_and(|t| t.elapsed() >= Duration::from_secs(4))
+                            && now.saturating_sub(peer.last_direct_rx_ms) >= 4_000;
+                        if direct_stalled {
+                            peer.using_relay = true;
+                            if let TunnResult::WriteToNetwork(pkt) =
+                                peer.tunn.format_handshake_initiation(&mut scratch, true)
+                            {
+                                if let Some(n) = encode_nxrl_frame(
+                                    NxrlKind::RelayForward,
+                                    &local_pub,
+                                    &peer.pubkey,
+                                    pkt,
+                                    &mut nxrl_buf,
+                                ) {
+                                    out.push((relay_ep, nxrl_buf[..n].to_vec()));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 3. Coordinated UDP hole punching & automatic direct-path recovery probe (every 2s)
+                let connected = peer
+                    .tunn
+                    .stats()
+                    .0
+                    .is_some_and(|age| age < Duration::from_secs(180));
+                if (peer.using_relay || !connected) && peer.last_punch_probe.elapsed() >= Duration::from_secs(2) {
+                    if let Some(direct_ep) = peer.endpoint {
+                        peer.last_punch_probe = Instant::now();
+                        if let Some(n) = encode_nxrl_frame(
+                            NxrlKind::PunchProbe,
+                            &local_pub,
+                            &peer.pubkey,
+                            &[],
+                            &mut nxrl_buf,
+                        ) {
+                            self.hole_punch_attempts = self.hole_punch_attempts.saturating_add(1);
+                            out.push((direct_ep, nxrl_buf[..n].to_vec()));
+                        }
+                    }
+                }
+
+                // 4. Standard WireGuard keepalives & handshake retransmissions
+                if let TunnResult::WriteToNetwork(pkt) = peer.tunn.update_timers(&mut scratch) {
+                    if peer.using_relay {
+                        if let Some(relay_ep) = peer.relay_endpoint {
+                            if let Some(n) = encode_nxrl_frame(
+                                NxrlKind::RelayForward,
+                                &local_pub,
+                                &peer.pubkey,
+                                pkt,
+                                &mut nxrl_buf,
+                            ) {
+                                out.push((relay_ep, nxrl_buf[..n].to_vec()));
+                            }
+                        }
+                    } else if let Some(dst) = peer.endpoint {
                         out.push((dst, pkt.to_vec()));
                     }
                 }
@@ -793,8 +1254,46 @@ impl LiveWgTunnel {
             .and_then(|e| e.peer_posture(node_id))
     }
 
+    pub fn set_relay_enabled(&self, enabled: bool) {
+        if let Ok(mut e) = self.engine.lock() {
+            e.set_relay_enabled(enabled);
+        }
+    }
+
+    pub fn set_default_relay_endpoint(&self, ep: Option<SocketAddr>) {
+        if let Ok(mut e) = self.engine.lock() {
+            e.set_default_relay_endpoint(ep);
+        }
+    }
+
+    pub fn set_stun_server(&self, ep: Option<SocketAddr>) {
+        if let Ok(mut e) = self.engine.lock() {
+            e.set_stun_server(ep);
+        }
+    }
+
+    pub fn stun_reflexive_endpoint(&self) -> Option<SocketAddr> {
+        self.engine
+            .lock()
+            .ok()
+            .and_then(|e| e.stun_reflexive_endpoint)
+    }
+
     pub fn snapshot(&self) -> WgDataplaneSnapshot {
-        let (peers, rl, unk, spoof) = self
+        let (
+            peers,
+            rl,
+            unk,
+            spoof,
+            relay_enabled,
+            rf_pkts,
+            rf_bytes,
+            ra_drops,
+            rr_drops,
+            stun_ep,
+            punch_attempts,
+            direct_upgrades,
+        ) = self
             .engine
             .lock()
             .map(|e| {
@@ -803,6 +1302,14 @@ impl LiveWgTunnel {
                     e.rate_limited_packets,
                     e.unknown_peer_drops,
                     e.spoofed_src_drops,
+                    e.relay_enabled,
+                    e.relay_forwarded_packets,
+                    e.relay_forwarded_bytes,
+                    e.relay_auth_drops,
+                    e.relay_rate_limited_drops,
+                    e.stun_reflexive_endpoint.map(|s| s.to_string()),
+                    e.hole_punch_attempts,
+                    e.direct_upgrades,
                 )
             })
             .unwrap_or_default();
@@ -818,6 +1325,14 @@ impl LiveWgTunnel {
             rate_limited_packets: rl,
             unknown_peer_drops: unk,
             spoofed_src_drops: spoof,
+            relay_enabled,
+            relay_forwarded_packets: rf_pkts,
+            relay_forwarded_bytes: rf_bytes,
+            relay_auth_drops: ra_drops,
+            relay_rate_limited_drops: rr_drops,
+            stun_reflexive_endpoint: stun_ep,
+            hole_punch_attempts: punch_attempts,
+            direct_upgrades,
         }
     }
 
@@ -1542,5 +2057,214 @@ mod tests {
             InboundAction::Drop
         ));
         assert!(eng_b.unknown_peer_drops >= 1);
+    }
+
+    #[test]
+    fn stage3_stun_opaque_relay_fallback_abuse_rejection_and_direct_upgrade() {
+        let mut sk_a = [0u8; 32];
+        let mut sk_b = [0u8; 32];
+        let mut sk_r = [0u8; 32];
+        sk_a[0] = 0x11;
+        sk_a[31] = 0x41;
+        sk_b[0] = 0x22;
+        sk_b[31] = 0x42;
+        sk_r[0] = 0x33;
+        sk_r[31] = 0x43;
+        let pk_a = x25519_basepoint(sk_a);
+        let pk_b = x25519_basepoint(sk_b);
+
+        let ip4_a = Ipv4Addr::new(100, 64, 10, 1);
+        let ip4_b = Ipv4Addr::new(100, 64, 10, 2);
+        let ep_a: SocketAddr = "10.10.10.173:51820".parse().unwrap();
+        let ep_b: SocketAddr = "10.10.10.190:51820".parse().unwrap();
+        let ep_a_nat: SocketAddr = "67.172.76.125:51820".parse().unwrap();
+        let ep_b_nat: SocketAddr = "67.172.76.125:61490".parse().unwrap();
+        let ep_relay: SocketAddr = "132.145.209.50:51820".parse().unwrap();
+
+        let mut eng_a = WgPacketEngine::new(sk_a, 100);
+        let mut eng_b = WgPacketEngine::new(sk_b, 100);
+        let mut eng_r = WgPacketEngine::new(sk_r, 100);
+        eng_r.set_relay_enabled(true);
+        eng_r.set_relay_quotas(5, 16_384);
+
+        // Register A and B on Relay (with their NAT endpoints as seen by OCI)
+        eng_r
+            .upsert_peer(WgPeerSpec {
+                node_id: "node-a".into(),
+                pubkey: pk_a,
+                allowed_ips: vec![IpAddr::V4(ip4_a)],
+                endpoint: Some(ep_a_nat),
+                preshared_key: None,
+                psk_epoch: 0,
+                kem_alg: None,
+                rotated_at_ms: 0,
+            })
+            .unwrap();
+        eng_r
+            .upsert_peer(WgPeerSpec {
+                node_id: "node-b".into(),
+                pubkey: pk_b,
+                allowed_ips: vec![IpAddr::V4(ip4_b)],
+                endpoint: Some(ep_b_nat),
+                preshared_key: None,
+                psk_epoch: 0,
+                kem_alg: None,
+                rotated_at_ms: 0,
+            })
+            .unwrap();
+
+        // Register A <-> B with fallback relay = OCI and STUN server = OCI
+        eng_a.set_default_relay_endpoint(Some(ep_relay));
+        eng_a.set_stun_server(Some(ep_relay));
+        eng_b.set_default_relay_endpoint(Some(ep_relay));
+        eng_a
+            .upsert_peer(WgPeerSpec {
+                node_id: "node-b".into(),
+                pubkey: pk_b,
+                allowed_ips: vec![IpAddr::V4(ip4_b)],
+                endpoint: Some(ep_b),
+                preshared_key: None,
+                psk_epoch: 0,
+                kem_alg: None,
+                rotated_at_ms: 0,
+            })
+            .unwrap();
+        eng_b
+            .upsert_peer(WgPeerSpec {
+                node_id: "node-a".into(),
+                pubkey: pk_a,
+                allowed_ips: vec![IpAddr::V4(ip4_a)],
+                endpoint: Some(ep_a),
+                preshared_key: None,
+                psk_epoch: 0,
+                kem_alg: None,
+                rotated_at_ms: 0,
+            })
+            .unwrap();
+
+        // 1. Shared-socket RFC 5389 STUN discovery: A queries Relay on UDP 51820 -> learns NAT IP:port!
+        let mut timers_out = Vec::new();
+        eng_a.tick_timers(&mut timers_out);
+        let stun_req = timers_out
+            .iter()
+            .find(|(dst, pkt)| *dst == ep_relay && is_stun_packet(pkt))
+            .map(|(_, p)| p.clone())
+            .expect("STUN request must be emitted on shared socket");
+        let mut scratch = [0u8; WG_SCRATCH_BUF_LEN];
+        let stun_resp = match eng_r.decapsulate_inbound(ep_a_nat, &stun_req, &mut scratch) {
+            InboundAction::SendUdp { dst, packet } => {
+                assert_eq!(dst, ep_a_nat);
+                packet.to_vec()
+            }
+            _ => panic!("Relay must answer RFC 5389 STUN Binding Request"),
+        };
+        assert!(matches!(
+            eng_a.decapsulate_inbound(ep_relay, &stun_resp, &mut scratch),
+            InboundAction::Drop
+        ));
+        assert_eq!(eng_a.stun_reflexive_endpoint, Some(ep_a_nat));
+
+        // 2. Direct path handshake & transfer -> 0 packets forwarded through OCI relay!
+        run_handshake(&mut eng_a, "node-a", ep_a, &mut eng_b, "node-b", ep_b);
+        let pkt_v4 = make_ipv4_udp_test_pkt(ip4_a, ip4_b, b"direct-lan-payload");
+        let direct_wire = match eng_a.encapsulate_outbound(&pkt_v4, &mut scratch) {
+            OutboundAction::SendUdp { dst, packet } => {
+                assert_eq!(dst, ep_b, "Direct path must go directly to peer, not relay");
+                assert!(!is_nxrl_packet(packet));
+                packet.to_vec()
+            }
+            OutboundAction::Drop => panic!("direct encapsulate failed"),
+        };
+        match eng_b.decapsulate_inbound(ep_a, &direct_wire, &mut scratch) {
+            InboundAction::WriteToTun { packet } => assert_eq!(packet, pkt_v4.as_slice()),
+            _ => panic!("direct decapsulate failed"),
+        }
+        assert_eq!(eng_r.relay_forwarded_packets, 0);
+        assert_eq!(eng_a.peer_statuses()[0].path_mode, "direct");
+
+        // 3. Direct UDP blocked -> fallback to opaque `NXRL` v1 relay through OCI!
+        assert!(eng_a.set_peer_using_relay("node-b", true));
+        let pkt_relayed = make_ipv4_udp_test_pkt(ip4_a, ip4_b, b"secret-relayed-payload");
+        let relayed_wire = match eng_a.encapsulate_outbound(&pkt_relayed, &mut scratch) {
+            OutboundAction::SendUdp { dst, packet } => {
+                assert_eq!(dst, ep_relay);
+                assert!(is_nxrl_packet(packet));
+                // Verify relay CANNOT see plaintext inside opaque WireGuard ciphertext!
+                assert!(!packet.windows(6).any(|w| w == b"secret"));
+                packet.to_vec()
+            }
+            OutboundAction::Drop => panic!("relay encapsulate failed"),
+        };
+
+        // Spoofed source IP MUST be rejected by hardened relay!
+        let spoof_src: SocketAddr = "198.51.100.99:12345".parse().unwrap();
+        assert!(matches!(
+            eng_r.decapsulate_inbound(spoof_src, &relayed_wire, &mut scratch),
+            InboundAction::Drop
+        ));
+        assert_eq!(eng_r.relay_auth_drops, 1);
+        assert_eq!(eng_r.relay_forwarded_packets, 0);
+
+        // Legitimate authenticated sender IP -> Relay forwards raw ciphertext to B without decrypting!
+        let forwarded = match eng_r.decapsulate_inbound(ep_a_nat, &relayed_wire, &mut scratch) {
+            InboundAction::SendUdp { dst, packet } => {
+                assert_eq!(dst, ep_b_nat);
+                packet.to_vec()
+            }
+            _ => panic!("Relay must forward authorized NXRL packet to target"),
+        };
+        assert_eq!(eng_r.relay_forwarded_packets, 1);
+
+        // B unwraps NXRL and decrypts exact IPv4 payload!
+        match eng_b.decapsulate_inbound(ep_relay, &forwarded, &mut scratch) {
+            InboundAction::WriteToTun { packet } => assert_eq!(packet, pkt_relayed.as_slice()),
+            _ => panic!("B must decrypt relayed WireGuard packet"),
+        }
+        assert_eq!(eng_a.peer_statuses()[0].path_mode, "relayed");
+        assert_eq!(eng_b.peer_statuses()[0].path_mode, "relayed");
+
+        // Quota enforcement: flooding > 5 packets/sec triggers `relay_rate_limited_drops`!
+        for _ in 0..8 {
+            let _ = eng_r.decapsulate_inbound(ep_a_nat, &relayed_wire, &mut scratch);
+        }
+        assert!(eng_r.relay_rate_limited_drops >= 3);
+
+        // 4. Direct UDP unblocked -> PunchProbe -> PunchProbeAck automatically upgrades back to direct!
+        let mut probe_buf = [0u8; 128];
+        let probe_len = encode_nxrl_frame(
+            NxrlKind::PunchProbe,
+            &pk_a,
+            &pk_b,
+            &[],
+            &mut probe_buf,
+        )
+        .unwrap();
+        let ack = match eng_b.decapsulate_inbound(ep_a, &probe_buf[..probe_len], &mut scratch) {
+            InboundAction::SendUdp { dst, packet } => {
+                assert_eq!(dst, ep_a);
+                packet.to_vec()
+            }
+            _ => panic!("B must reply PunchProbeAck directly to A"),
+        };
+        let _ = eng_a.decapsulate_inbound(ep_b, &ack, &mut scratch);
+        assert_eq!(eng_a.direct_upgrades, 1);
+        assert_eq!(eng_a.peer_statuses()[0].path_mode, "direct");
+
+        // Next outbound packet from A goes DIRECTLY to B (NOT relay!), automatically upgrading B too!
+        let relay_count_before = eng_r.relay_forwarded_packets;
+        let back_to_direct = match eng_a.encapsulate_outbound(&pkt_v4, &mut scratch) {
+            OutboundAction::SendUdp { dst, packet } => {
+                assert_eq!(dst, ep_b);
+                assert!(!is_nxrl_packet(packet));
+                packet.to_vec()
+            }
+            OutboundAction::Drop => panic!("post-upgrade direct encapsulate failed"),
+        };
+        match eng_b.decapsulate_inbound(ep_a, &back_to_direct, &mut scratch) {
+            InboundAction::WriteToTun { packet } => assert_eq!(packet, pkt_v4.as_slice()),
+            _ => panic!("B must accept upgraded direct packet"),
+        }
+        assert_eq!(eng_b.peer_statuses()[0].path_mode, "direct");
+        assert_eq!(eng_r.relay_forwarded_packets, relay_count_before);
     }
 }

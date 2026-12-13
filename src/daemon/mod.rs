@@ -358,8 +358,14 @@ pub struct NodeDaemonConfig {
     pub overlay_wg_port: u16,
     /// Stage 1: WireGuard OS TUN interface name (canonical default `"nexus0"`).
     pub overlay_wg_interface: String,
-    /// Stage 1: Explicit known peer UDP endpoints (`node_id -> ip:port`) before Stage 3 STUN/relay.
+    /// Stage 1: Explicit known peer UDP endpoints (`node_id -> ip:port`).
     pub overlay_static_peers: BTreeMap<String, String>,
+    /// Stage 3: Opt-in hardened opaque encrypted relay (`NXRL` v1) forwarding on this node (`--overlay-relay`).
+    pub overlay_relay: bool,
+    /// Stage 3: Optional fallback opaque relay anchor `ip:port` (`--overlay-relay-peer`, strictly fallback!).
+    pub overlay_relay_peer: Option<String>,
+    /// Stage 3: Optional RFC 5389 STUN server `ip:port` probed on the shared WireGuard UDP socket (`--stun-server`).
+    pub stun_server: Option<String>,
     /// Workstream 4: Optional external/STUN-discovered `ip:port` endpoint advertised in OpenRaft (`--stun-endpoint`).
     pub stun_endpoint: Option<String>,
     /// Workstream 4: Optional KEM algorithm for WireGuard PQ PSK rotation (defaults to `XWing768`).
@@ -406,6 +412,9 @@ impl NodeDaemonConfig {
             overlay_wg_port: crate::storage::wg_dataplane::WG_DEFAULT_UDP_PORT,
             overlay_wg_interface: "nexus0".to_string(),
             overlay_static_peers: BTreeMap::new(),
+            overlay_relay: false,
+            overlay_relay_peer: None,
+            stun_server: None,
             stun_endpoint: None,
             overlay_pq_kem: crate::security::KemAlgorithm::XWing768,
             #[cfg(feature = "storage-p2p")]
@@ -4035,9 +4044,26 @@ pub async fn spawn_node_daemon(cfg: NodeDaemonConfig) -> Result<SpawnedDaemonHan
         cfg.stun_endpoint.clone(),
         cfg.overlay_static_peers.clone(),
     )?;
-    if let Ok(persisted_psks) = crate::storage::wireguard::load_overlay_psks(&cfg.data_dir) {
-        local_overlay.restore_persisted_psks(&persisted_psks, cfg.overlay_wg);
-    }
+    // Fail-closed restoration of `<data_dir>/overlay_psks.json`:
+    // If cluster state already enrolled this node in HybridPqPsk, a missing PSK store fails closed;
+    // any corrupt JSON, version/identity mismatch, or invalid peer record ALWAYS fails closed!
+    let expect_enrolled_pq_psks = prior_applied_for_overlay
+        .as_ref()
+        .and_then(|s| s.overlay_peers.get(&node_entry.node_id))
+        .is_some_and(|m| {
+            matches!(
+                m.pq_posture,
+                crate::storage::wireguard::WireGuardPqPosture::HybridPqPsk { .. }
+                    | crate::storage::wireguard::WireGuardPqPosture::HybridPqPskPending { .. }
+            )
+        });
+    let persisted_psks = crate::storage::wireguard::load_overlay_psks_validated(
+        &cfg.data_dir,
+        &node_entry.node_id,
+        &cluster.org_id,
+        expect_enrolled_pq_psks,
+    )?;
+    local_overlay.restore_persisted_psks(&persisted_psks, cfg.overlay_wg)?;
     let overlay_v6: std::net::Ipv6Addr = local_overlay.mesh_ipv6.parse()?;
     let overlay_v4: std::net::Ipv4Addr = local_overlay.mesh_ipv4.parse()?;
 
@@ -4054,6 +4080,18 @@ pub async fn spawn_node_daemon(cfg: NodeDaemonConfig) -> Result<SpawnedDaemonHan
             cfg.overlay_wg_port,
         ) {
             Ok(t) => {
+                // Stage 3: Configure opt-in opaque relay, fallback relay peer, and shared-socket STUN!
+                t.set_relay_enabled(cfg.overlay_relay);
+                if let Some(ref rp) = cfg.overlay_relay_peer {
+                    if let Ok(addr) = rp.parse::<std::net::SocketAddr>() {
+                        t.set_default_relay_endpoint(Some(addr));
+                    }
+                }
+                if let Some(ref ss) = cfg.stun_server {
+                    if let Ok(addr) = ss.parse::<std::net::SocketAddr>() {
+                        t.set_stun_server(Some(addr));
+                    }
+                }
                 // Seed public bootstrap peers immediately so OpenRaft / Mesh / API traffic can
                 // run directly over the encrypted WireGuard overlay from packet #1!
                 use base64::{engine::general_purpose::STANDARD as B64_STD, Engine as _};
@@ -4290,7 +4328,7 @@ pub async fn spawn_node_daemon(cfg: NodeDaemonConfig) -> Result<SpawnedDaemonHan
                     break;
                 }
             }
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
     });
 
@@ -4573,11 +4611,44 @@ pub async fn spawn_node_daemon(cfg: NodeDaemonConfig) -> Result<SpawnedDaemonHan
         let st_ov_weak = Arc::downgrade(&state);
         tokio::spawn(async move {
             let mut published_wg_pub: Option<String> = None;
+            let mut published_reflexive_ep: Option<String> = None;
             loop {
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 let Some(st_ov) = st_ov_weak.upgrade() else {
                     break;
                 };
+                // Stage 3: Propagate live shared-socket RFC 5389 STUN reflexive endpoint into
+                // LocalOverlayState so OpenRaft `overlay_peers` stays current across NAT changes!
+                #[cfg(feature = "net-vpn")]
+                if let Some(stun_ep) = st_ov
+                    .wg_tunnel
+                    .read()
+                    .ok()
+                    .and_then(|g| g.as_ref().and_then(|t| t.stun_reflexive_endpoint()))
+                {
+                    let ep_str = stun_ep.to_string();
+                    if published_reflexive_ep.as_deref() != Some(ep_str.as_str()) {
+                        if let Ok(mut ov) = st_ov.overlay.write() {
+                            ov.public_endpoint = Some(ep_str.clone());
+                            ov.nat_type = "stun_reflexive".to_string();
+                        }
+                        if st_ov
+                            .openraft
+                            .raft
+                            .metrics()
+                            .borrow()
+                            .current_leader
+                            .is_some()
+                        {
+                            if mesh_overlay::publish_local_overlay_metadata(&st_ov)
+                                .await
+                                .is_ok()
+                            {
+                                published_reflexive_ep = Some(ep_str);
+                            }
+                        }
+                    }
+                }
                 if st_ov
                     .openraft
                     .raft
@@ -4676,6 +4747,66 @@ pub async fn spawn_node_daemon(cfg: NodeDaemonConfig) -> Result<SpawnedDaemonHan
         pgwire_task,
         mysqlwire_task,
     })
+}
+
+/// Ensure all genesis bootstrap keys (nodes + operators + signers) from `cluster.json` are
+/// committed into OpenRaft's authoritative `key_registry` BEFORE the leader fans out
+/// node-authenticated `/mesh/v1/db/wal` RPCs to followers. Never weakens follower key_registry
+/// verification — eliminates the virgin-cluster startup window where a client writes milliseconds
+/// after initial leader election before `bootstrap_task` finishes its first loop!
+pub async fn ensure_leader_bootstrap_keys_committed(st: &Arc<DaemonState>) -> Result<()> {
+    let m = st.openraft.raft.metrics().borrow().clone();
+    if m.state != openraft::ServerState::Leader {
+        return Ok(());
+    }
+    let boot_keys = build_bootstrap_key_entries(&st.cluster);
+    let mut enrolled_any = false;
+    let mut max_committed_idx: Option<u64> = None;
+    for entry in boot_keys {
+        let already = st
+            .openraft
+            .state_machine
+            .read_applied_state()
+            .is_ok_and(|(_, s)| s.key_registry.contains_key(&entry.key_id));
+        if !already {
+            let wr = st
+                .openraft
+                .raft
+                .client_write(NexusRaftCommand::EnrollKey { entry })
+                .await
+                .map_err(|e| anyhow!("Failed committing genesis bootstrap key in OpenRaft: {}", e))?;
+            enrolled_any = true;
+            max_committed_idx = Some(
+                max_committed_idx
+                    .map(|prev| prev.max(wr.log_id.index))
+                    .unwrap_or(wr.log_id.index),
+            );
+        }
+    }
+    // Wait briefly so followers finish applying the newly committed `EnrollKey` entries into their
+    // local `RedbRaftStateMachine` before the leader sends the first `/mesh/v1/db/wal` RPC.
+    if enrolled_any {
+        if let Some(target_idx) = max_committed_idx {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                let metrics = st.openraft.raft.metrics().borrow().clone();
+                let applied_ok = metrics
+                    .last_applied
+                    .map(|id| id.index >= target_idx)
+                    .unwrap_or(false);
+                if applied_ok {
+                    // Brief grace window for follower state-machine apply after commit ack
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    break;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Start a full `NexusNodeDaemon` process and run until terminated.
