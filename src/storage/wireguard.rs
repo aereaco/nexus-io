@@ -452,6 +452,7 @@ impl WireGuardInterface {
         // For Phase 15 verification without root, we might default to 127.0.0.1
         // but let's try to find wg0
         
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         if let Ok(ifaces) = get_if_addrs::get_if_addrs() {
             for iface in ifaces {
                 if iface.name == "wg0" || iface.name.starts_with("utun") {

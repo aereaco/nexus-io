@@ -250,11 +250,11 @@ pub struct OsSharedMemoryMapping {
     name: String,
     ptr: *mut u8,
     len: usize,
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "android")))]
     is_owner: bool,
     #[cfg(windows)]
     handle: *mut std::ffi::c_void,
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "android")))]
     fd: i32,
 }
 
@@ -282,7 +282,19 @@ impl OsSharedMemoryMapping {
         unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "android")]
+    pub fn create(_unique_tag: &str, _len: usize) -> Result<Self, ArenaError> {
+        // Android Bionic libc does not provide POSIX `shm_open`/`shm_unlink`; callers explicitly
+        // fall back to `TransportMode::PortableCopy` until ashmem/ASharedMemory is wired.
+        Err(ArenaError::UnsupportedTransport)
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn attach(_name: &str, _len: usize) -> Result<Self, ArenaError> {
+        Err(ArenaError::UnsupportedTransport)
+    }
+
+    #[cfg(all(unix, not(target_os = "android")))]
     pub fn create(unique_tag: &str, len: usize) -> Result<Self, ArenaError> {
         use std::ffi::{c_char, CString};
 
@@ -397,7 +409,7 @@ impl OsSharedMemoryMapping {
         })
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "android")))]
     pub fn attach(name: &str, len: usize) -> Result<Self, ArenaError> {
         use std::ffi::{c_char, CString};
 
@@ -568,7 +580,7 @@ impl OsSharedMemoryMapping {
 
 impl Drop for OsSharedMemoryMapping {
     fn drop(&mut self) {
-        #[cfg(unix)]
+        #[cfg(all(unix, not(target_os = "android")))]
         unsafe {
             #[cfg_attr(target_os = "linux", link(name = "rt"))]
             extern "C" {

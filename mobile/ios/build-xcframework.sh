@@ -16,8 +16,9 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
 fi
 
 cd "$IO_ROOT"
-cargo build --release --no-default-features --features "core" --target aarch64-apple-ios --lib
-cargo build --release --no-default-features --features "core" --target aarch64-apple-ios-sim --lib
+# Build strictly `staticlib` (`libnexus_io.a`) for Apple XCFramework packaging (avoiding iOS `cdylib` linking).
+cargo rustc --release --no-default-features --features "core" --target aarch64-apple-ios --lib --crate-type staticlib
+cargo rustc --release --no-default-features --features "core" --target aarch64-apple-ios-sim --lib --crate-type staticlib
 
 rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR"
