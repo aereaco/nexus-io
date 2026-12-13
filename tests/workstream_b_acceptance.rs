@@ -203,7 +203,14 @@ async fn wait_cluster_ready(daemons: &[SpawnedDaemonHandle], min_applied: u64) -
                 leader_idx = Some(i);
             }
             let applied = m.last_applied.map(|l| l.index).unwrap_or(0);
-            if applied < min_applied || m.current_leader.is_none() {
+            let keys_ready = d
+                .state
+                .openraft
+                .state_machine
+                .read_applied_state()
+                .map(|(_, s)| s.key_registry.len() >= 6)
+                .unwrap_or(false);
+            if applied < min_applied || m.current_leader.is_none() || !keys_ready {
                 all_synced = false;
             }
         }

@@ -19,8 +19,8 @@ cargo test --no-default-features --features "core" --test workstream_0_pqc_crypt
 cargo test --no-default-features --features "core" --test workstream_a_security -- --nocapture
 
 echo "=== [3/8] OpenRaft Control Plane & Durable Dispatch (Workstreams B & C) ==="
-cargo test --no-default-features --features "core,exec-wasm" --test workstream_b_acceptance -- --nocapture
-cargo test --no-default-features --features "core,exec-wasm" --test workstream_c_dispatch -- --nocapture
+cargo test --no-default-features --features "core,exec-wasm" --test workstream_b_acceptance -- --test-threads=1 --nocapture
+cargo test --no-default-features --features "core,exec-wasm" --test workstream_c_dispatch -- --test-threads=1 --nocapture
 
 echo "=== [4/8] Unified Nexus-DB, Sharding & Zero-Knowledge Vault (Workstreams 1 & 3) ==="
 cargo test --no-default-features --features "core" --test workstream_1_nexus_db -- --nocapture
@@ -39,8 +39,8 @@ cargo test --no-default-features --features "core,hw-all" \
   -- --nocapture
 
 echo "=== [7/8] Fault Injection & Multi-Process Recovery ==="
-cargo test --no-default-features --features "core,exec-wasm" --test fault_injection -- --nocapture
-cargo test --no-default-features --features "core,exec-wasm" --test mesh_multiprocess -- --nocapture
+cargo test --no-default-features --features "core,exec-wasm" --test fault_injection -- --test-threads=1 --nocapture
+cargo test --no-default-features --features "core,exec-wasm" --test mesh_multiprocess -- --test-threads=1 --nocapture
 
 echo "=== [8/8] CLI Binary Smoke (--version & help) ==="
 cargo build --no-default-features --features "core,exec-wasm,hw-all" --bin nexus
