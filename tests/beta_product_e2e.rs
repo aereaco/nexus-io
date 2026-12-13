@@ -466,8 +466,213 @@ async fn live_3node_tls_beta_product_end_to_end_demonstration() {
         assert!((got - expected).abs() < 1e-4, "Sharded GPU lane {} mismatch", i);
     }
     println!(
-        "[E2E 3/8] Remote NXGP GPU ('{}' != '{}') + Multi-Node Sharded GPU Map across {:?} (48/48 f32 lanes exact) VERIFIED",
+        "[E2E 3/9] Remote NXGP GPU ('{}' != '{}') + Multi-Node Sharded GPU Map across {:?} (48/48 f32 lanes exact) VERIFIED",
         remote_exec_node, leader_id, nodes_used
+    );
+
+    // 3c. GPU map safety limits (> 64 shards -> 400), strict all-or-nothing discard (502 + zero billing),
+    // honest VRAM reporting (never fabricated/exabyte when unmeasured), & REAL MID-EXECUTION worker kill failover!
+    for shard_rep in map_json["shards"].as_array().unwrap() {
+        if shard_rep["vram_measured"] == serde_json::json!(false) {
+            assert_eq!(
+                shard_rep["vram_total_mb"],
+                serde_json::json!(0),
+                "Unmeasured VRAM MUST be reported as 0 (never fabricated or u64::MAX): {:?}",
+                shard_rep
+            );
+        }
+    }
+
+    let too_many_shards: Vec<String> = (0..65).map(|_| "0000803f".to_string()).collect();
+    let too_many_lens: Vec<usize> = vec![4; 65];
+    let (lim_code, lim_json) = daemon_api_json_signed_tls(
+        "POST",
+        &leader_url,
+        "/api/v1/compute/gpu/map",
+        Some(&serde_json::json!({
+            "job_id": "e2e-gpu-map-too-many",
+            "entry_point": "main",
+            "wgsl": GPU_SCALE_ADD_WGSL,
+            "shards_hex": too_many_shards,
+            "shard_output_lens": too_many_lens,
+            "workgroups_per_shard": [1, 1, 1],
+            "allow_fallback_adapter": true
+        })),
+        &deployer.key_id,
+        &deployer.ed25519_privkey,
+        Some(&tls_client),
+    )
+    .await
+    .unwrap();
+    assert_eq!(lim_code, 400, "> 64 GPU map shards MUST be rejected 400: {:?}", lim_json);
+
+    // Failure with retry_safe=false: invalid entry point fails shards on their 1st attempt without replay.
+    // MUST return HTTP 502, discard partial results, record 1 attempt (no silent replay), and NOT bill any shard!
+    let (part_code, part_json) = daemon_api_json_signed_tls(
+        "POST",
+        &leader_url,
+        "/api/v1/compute/gpu/map",
+        Some(&serde_json::json!({
+            "job_id": "e2e-gpu-map-partial-discard",
+            "entry_point": "nonexistent_entry",
+            "wgsl": GPU_SCALE_ADD_WGSL,
+            "shards_hex": shards_hex,
+            "shard_output_lens": shard_lens,
+            "workgroups_per_shard": [1, 1, 1],
+            "allow_fallback_adapter": true,
+            "retry_safe": false
+        })),
+        &deployer.key_id,
+        &deployer.ed25519_privkey,
+        Some(&tls_client),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        part_code, 502,
+        "Failed GPU map MUST return 502 and discard partial results: {:?}",
+        part_json
+    );
+    assert_eq!(part_json["ok"], serde_json::json!(false));
+    assert_eq!(part_json["expected_shards"], serde_json::json!(3));
+    assert!(
+        part_json.get("combined_output_hex").is_none(),
+        "Partial output MUST be discarded on 502: {:?}",
+        part_json
+    );
+    assert!(
+        part_json["shard_errors"][0]["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("1 attempt(s), retry_safe=false"),
+        "retry_safe=false MUST NOT replay failed shard: {:?}",
+        part_json
+    );
+    let (_, led_check) = daemon_api_json_signed_tls(
+        "GET",
+        &leader_url,
+        "/api/v1/economy/ledger",
+        None,
+        &viewer.key_id,
+        &viewer.ed25519_privkey,
+        Some(&tls_client),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !serde_json::to_string(&led_check)
+            .unwrap()
+            .contains("e2e-gpu-map-partial-discard"),
+        "Discarded incomplete GPU map MUST NOT settle partial shards into economic ledger!"
+    );
+
+    // REAL MID-EXECUTION WORKER KILL + AUTOMATIC FAILOVER:
+    // Submit a 6-shard compute loop across all 3 live nodes and shut down the 3rd worker
+    // concurrently mid-flight (25ms after dispatch) so in-flight shards fail over to surviving nodes!
+    const GPU_LOOP_SCALE_ADD_WGSL: &str = r#"
+@group(0) @binding(0) var<storage, read> input_data: array<f32>;
+@group(0) @binding(1) var<storage, read_write> output_data: array<f32>;
+@compute @workgroup_size(16)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let idx = id.x;
+    if (idx < arrayLength(&input_data)) {
+        var acc = input_data[idx];
+        for (var k: u32 = 0u; k < 25000u; k = k + 1u) {
+            acc = acc + 0.0;
+        }
+        output_data[idx] = acc * 2.5 + 10.0;
+    }
+}
+"#;
+    let mut fo_shards_hex = Vec::new();
+    let mut fo_shard_lens = Vec::new();
+    for s in 0..6u32 {
+        let shard_bytes: Vec<u8> = (0..16u32)
+            .flat_map(|j| ((s * 16 + j) as f32).to_le_bytes())
+            .collect();
+        fo_shard_lens.push(shard_bytes.len());
+        fo_shards_hex.push(hex::encode(&shard_bytes));
+    }
+    let third_idx = (0..3).find(|&i| i != leader_idx && i != follower_idx).unwrap();
+    let killed_worker_id = node_ids[third_idx].clone();
+    let killed_worker = daemons.remove(third_idx);
+
+    let map_req_body = serde_json::json!({
+        "job_id": "e2e-gpu-map-failover",
+        "entry_point": "main",
+        "wgsl": GPU_LOOP_SCALE_ADD_WGSL,
+        "shards_hex": fo_shards_hex,
+        "shard_output_lens": fo_shard_lens,
+        "workgroups_per_shard": [1, 1, 1],
+        "allow_fallback_adapter": true,
+        "retry_safe": true
+    });
+    let kill_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        killed_worker.shutdown().await;
+    });
+    let (fo_map_code, fo_map_json) = daemon_api_json_signed_tls(
+        "POST",
+        &leader_url,
+        "/api/v1/compute/gpu/map",
+        Some(&map_req_body),
+        &deployer.key_id,
+        &deployer.ed25519_privkey,
+        Some(&tls_client),
+    )
+    .await
+    .unwrap();
+    let _ = kill_task.await;
+    assert_eq!(
+        fo_map_code, 200,
+        "retry_safe=true GPU map MUST survive mid-flight worker kill and complete on surviving nodes: {:?}",
+        fo_map_json
+    );
+    let fo_combined = hex::decode(fo_map_json["combined_output_hex"].as_str().unwrap()).unwrap();
+    assert_eq!(fo_combined.len(), 96 * 4);
+    for (i, chunk) in fo_combined.chunks_exact(4).enumerate() {
+        let got = f32::from_le_bytes(chunk.try_into().unwrap());
+        let expected = (i as f32) * 2.5 + 10.0;
+        assert!((got - expected).abs() < 1e-4, "Failover GPU lane {} mismatch", i);
+    }
+
+    // Verify idempotent per-shard ledger settlement (exact 6 unique tx_ids, zero duplicate billing)!
+    let (_, fo_led) = daemon_api_json_signed_tls(
+        "GET",
+        &leader_url,
+        "/api/v1/economy/ledger",
+        None,
+        &viewer.key_id,
+        &viewer.ed25519_privkey,
+        Some(&tls_client),
+    )
+    .await
+    .unwrap();
+    let fo_txs: Vec<&str> = fo_led["ledger"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["tx_id"].as_str())
+        .filter(|id| id.starts_with("econ-gpu-map-e2e-gpu-map-failover-"))
+        .collect();
+    let unique_fo_txs: BTreeSet<&str> = fo_txs.iter().copied().collect();
+    assert_eq!(
+        fo_txs.len(),
+        6,
+        "Expected exact 6 per-shard ledger settlements (zero duplicate billing): {:?}",
+        fo_txs
+    );
+    assert_eq!(unique_fo_txs.len(), 6);
+
+    // Bring the 3rd worker back online before continuing full 3-node cluster tests!
+    let revived_worker = spawn_node_daemon(make_cfg(third_idx))
+        .await
+        .expect("restart 3rd worker daemon");
+    daemons.insert(third_idx, revived_worker);
+    let _ = wait_cluster_ready(&daemons, 7).await;
+    println!(
+        "[E2E 3c/9] Honest VRAM=0 + 64-shard limit + retry_safe=false 502 discard/zero-billing + mid-flight killed-worker ('{}') failover (96/96 lanes, 6/6 unique ledger txs) VERIFIED",
+        killed_worker_id
     );
 
     // 4a. Wasmtime SharedMemory limit enforcement (oversized guest rejected) + Raw Binary ZCZS endpoint!
@@ -659,7 +864,70 @@ async fn live_3node_tls_beta_product_end_to_end_demonstration() {
         post_rst_inv_json["transport_mode"],
         serde_json::json!("shared_memory_zero_copy")
     );
-    println!("[E2E 4/8] SHM limit enforcement + raw binary SHM + manifest-bound signed plugin + real NexusDb host capability + FULL RESTART PERSISTENCE VERIFIED");
+
+    // 4c. OFFLINE SIGNER REVOCATION ACROSS DAEMON RESTART:
+    // Shut down follower, revoke `signer-aerea` on leader while follower is offline, restart
+    // follower, wait for OpenRaft replication, and assert invoking the previously restored plugin
+    // fails closed with HTTP 403!
+    let offline_follower = daemons.remove(follower_idx);
+    offline_follower.shutdown().await;
+
+    let (rev_code, rev_json) = daemon_api_json_signed_tls(
+        "POST",
+        &leader_url,
+        "/api/v1/keys/revoke",
+        Some(&serde_json::json!({
+            "key_id": signer.key_id,
+            "reason": "e2e-offline-signer-revocation"
+        })),
+        &admin.key_id,
+        &admin.ed25519_privkey,
+        Some(&tls_client),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rev_code, 200, "Revoking signer key on leader failed: {:?}", rev_json);
+    let revoke_commit_idx = rev_json["committed_index"].as_u64().unwrap_or(0);
+
+    let revived_follower = spawn_node_daemon(make_cfg(follower_idx))
+        .await
+        .expect("restart follower after offline signer revocation");
+    daemons.insert(follower_idx, revived_follower);
+    let _ = wait_cluster_ready(&daemons, 7).await;
+    for _ in 0..60 {
+        let applied = daemons[follower_idx]
+            .state
+            .openraft
+            .raft
+            .metrics()
+            .borrow()
+            .last_applied
+            .map(|l| l.index)
+            .unwrap_or(0);
+        if applied >= revoke_commit_idx {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let (revoked_inv_code, revoked_inv_json) = daemon_api_json_signed_tls(
+        "POST",
+        &follower_url,
+        "/api/v1/plugins/kv-host-plugin/invoke",
+        Some(&serde_json::json!({ "input_utf8": "must-fail-revoked" })),
+        &deployer.key_id,
+        &deployer.ed25519_privkey,
+        Some(&tls_client),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(revoked_inv_code, 403 | 404),
+        "Plugin signed by offline-revoked signer MUST be rejected fail-closed (404 if rejected during startup restore, 403 if rejected at live quorum re-verification): HTTP {} {:?}",
+        revoked_inv_code,
+        revoked_inv_json
+    );
+    println!("[E2E 4/9] SHM limit enforcement + raw binary SHM + manifest-bound signed plugin + real NexusDb host capability + FULL RESTART PERSISTENCE + OFFLINE SIGNER REVOCATION VERIFIED");
 
     // 5. Unified Persistent Nexus-DB Multi-Model Query WITH EXPLICIT RESULT-VALUE ASSERTIONS!
     let (db_code, db_json) = daemon_api_json_signed_tls(

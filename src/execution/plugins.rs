@@ -7,9 +7,13 @@
 //!   `NEXUS-PLUGIN-BUNDLE-v1\0` || canonical `WasmPluginManifest` JSON || `\0` || `wasm_bytes`.
 //!   Tampering with `plugin_id`, `version`, `entrypoint`, `allowed_capabilities`, `max_memory_mb`,
 //!   or `max_fuel` after signing is rejected fail-closed!
-//! - **Durable Persistence Across Restarts:** Installed plugin metadata is persisted atomically to
-//!   `<data_dir>/plugins_manifest.json` alongside verified binaries in `CasStore`; on daemon
-//!   startup, `restore_from_cas()` re-verifies every bundle digest before re-activating!
+//! - **Durable Transactional Persistence & Trust-Policy Re-Verification Across Restarts:**
+//!   Installed plugin metadata — including the original cryptographic `ArtifactSignatureEnvelope` —
+//!   is persisted atomically to `<data_dir>/plugins_manifest.json` BEFORE mutating live registry
+//!   state (so failed disk writes NEVER desynchronize live memory from disk on install or remove).
+//!   On daemon startup, `restore_from_cas()` re-verifies BOTH the BLAKE3 binary/bundle digest AND
+//!   the persisted Ed25519/PQ signature against the LIVE OpenRaft `ArtifactTrustPolicy` (so a
+//!   revoked signer or tampered catalog file is rejected fail-closed on restart!).
 //! - **Real Wasmtime-Enforced Host Capability Imports (`nexus::kv_put`, `nexus::kv_get`,
 //!   `nexus::clock_now_ms`):** Host functions enforce `allowed_capabilities` (`db.write`, `db.read`,
 //!   `sys.clock`) inside the Wasmtime linker and operate against the node's real persistent
@@ -92,6 +96,10 @@ pub struct InstalledWasmPluginInfo {
     pub sha256: String,
     /// BLAKE3 digest of the canonical manifest+binary signed bundle (`compute_signed_plugin_digest`).
     pub bundle_blake3: String,
+    /// Original cryptographic signature envelope persisted so restart restoration re-verifies
+    /// against the LIVE OpenRaft `ArtifactTrustPolicy` (including post-install key revocations!).
+    #[serde(default)]
+    pub signature: Option<ArtifactSignatureEnvelope>,
     pub signer_id: String,
     pub org_id: String,
     pub uses_shared_memory: bool,
@@ -157,7 +165,8 @@ impl WasmPluginRegistry {
         }
     }
 
-    fn persist_catalog_locked(&self, guard: &BTreeMap<String, LoadedWasmPlugin>) -> Result<()> {
+    fn persist_catalog_entries(&self, entries: &BTreeMap<String, InstalledWasmPluginInfo>) -> Result<()> {
+        use std::io::Write;
         let Some(ref path) = self.manifest_store_path else {
             return Ok(());
         };
@@ -166,53 +175,80 @@ impl WasmPluginRegistry {
         }
         let catalog = PersistedPluginCatalog {
             version: 1,
-            plugins: guard
-                .iter()
-                .map(|(k, v)| (k.clone(), v.info.clone()))
-                .collect(),
+            plugins: entries.clone(),
         };
         let bytes = serde_json::to_vec_pretty(&catalog)?;
         let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, &bytes)?;
+        {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(&bytes)?;
+            f.sync_all()?;
+        }
         std::fs::rename(&tmp, path)?;
+        #[cfg(unix)]
+        if let Some(parent) = path.parent() {
+            if let Ok(dir_f) = std::fs::File::open(parent) {
+                let _ = dir_f.sync_all();
+            }
+        }
         Ok(())
     }
 
     /// Restore all durably installed plugins from `<data_dir>/plugins_manifest.json` + `CasStore`
-    /// on daemon startup, re-verifying every binary CID and canonical manifest+binary bundle hash!
-    pub async fn restore_from_cas(&self, cas: &CasStore) -> Result<usize> {
+    /// on daemon startup, re-verifying BOTH the BLAKE3 binary/bundle digest AND the persisted
+    /// cryptographic signature against the LIVE `ArtifactTrustPolicy` (blocking tampered catalogs
+    /// and signers revoked while the node was offline!).
+    ///
+    /// Invalid or revoked entries are rejected fail-closed and skipped (logging a warning) so a
+    /// single revoked plugin does not prevent valid signed plugins from restoring; returns
+    /// `(restored_count, rejected_plugin_ids)`.
+    pub async fn restore_from_cas(
+        &self,
+        cas: &CasStore,
+        trust_policy: &ArtifactTrustPolicy,
+        allow_unsigned_dev: bool,
+    ) -> Result<(usize, Vec<String>)> {
         let Some(ref path) = self.manifest_store_path else {
-            return Ok(0);
+            return Ok((0, Vec::new()));
         };
         if !path.exists() {
-            return Ok(0);
+            return Ok((0, Vec::new()));
         }
         let raw = std::fs::read(path)?;
         let catalog: PersistedPluginCatalog = serde_json::from_slice(&raw)
             .map_err(|e| anyhow!("Corrupt plugins_manifest.json: {}", e))?;
 
-        let mut restored = 0usize;
         let mut loaded = Vec::new();
+        let mut rejected = Vec::new();
         for (pid, info) in catalog.plugins {
-            let blob = cas
+            let blob = match cas
                 .get_verified_blob("plugins", "blobs/", &info.cid_blake3)
                 .await
-                .map_err(|e| {
-                    anyhow!(
-                        "Failed restoring plugin '{}' (cid={}) from CAS: {}",
-                        pid,
-                        info.cid_blake3,
-                        e
-                    )
-                })?;
+            {
+                Ok(b) => b,
+                Err(_) => {
+                    rejected.push(pid);
+                    continue;
+                }
+            };
             let recomputed_bundle = compute_signed_plugin_digest(&info.manifest, &blob);
             if recomputed_bundle.blake3 != info.bundle_blake3 {
-                anyhow::bail!(
-                    "Plugin '{}' integrity failure on restart: bundle digest mismatch ({} != {})",
-                    pid,
-                    recomputed_bundle.blake3,
-                    info.bundle_blake3
-                );
+                rejected.push(pid);
+                continue;
+            }
+            // Re-verify cryptographic signature against the LIVE OpenRaft `ArtifactTrustPolicy`!
+            if !(allow_unsigned_dev && info.signature.is_none()) {
+                if trust_policy
+                    .verify_provenance_scoped(
+                        &recomputed_bundle,
+                        Some(NEXUS_WASM_PLUGIN_ARTIFACT_TYPE),
+                        info.signature.as_ref(),
+                    )
+                    .is_err()
+                {
+                    rejected.push(pid);
+                    continue;
+                }
             }
             loaded.push((
                 pid,
@@ -221,8 +257,8 @@ impl WasmPluginRegistry {
                     wasm_bytes: blob.to_vec(),
                 },
             ));
-            restored += 1;
         }
+        let restored = loaded.len();
         let mut guard = self
             .plugins
             .write()
@@ -230,7 +266,44 @@ impl WasmPluginRegistry {
         for (pid, p) in loaded {
             guard.insert(pid, p);
         }
-        Ok(restored)
+        Ok((restored, rejected))
+    }
+
+    /// Pure verify-before-store cryptographic check of manifest + binary + signature against live
+    /// `ArtifactTrustPolicy` without touching CAS, disk catalog, or live memory.
+    pub fn verify_signed_bundle(
+        manifest: &WasmPluginManifest,
+        wasm_bytes: &[u8],
+        signature: Option<&ArtifactSignatureEnvelope>,
+        trust_policy: &ArtifactTrustPolicy,
+        allow_unsigned_dev: bool,
+    ) -> Result<()> {
+        if manifest.plugin_id.trim().is_empty()
+            || !manifest
+                .plugin_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            anyhow::bail!("Invalid plugin_id '{}'", manifest.plugin_id);
+        }
+        if wasm_bytes.is_empty() || wasm_bytes.len() > 16 * 1024 * 1024 {
+            anyhow::bail!("WASM plugin size out of bounds (1..=16 MiB)");
+        }
+        let bundle_digest = compute_signed_plugin_digest(manifest, wasm_bytes);
+        if !(allow_unsigned_dev && signature.is_none()) {
+            trust_policy.verify_provenance_scoped(
+                &bundle_digest,
+                Some(NEXUS_WASM_PLUGIN_ARTIFACT_TYPE),
+                signature,
+            )?;
+            if signature.is_none() {
+                anyhow::bail!(
+                    "Plugin '{}' rejected: cryptographic ArtifactSignatureEnvelope is required",
+                    manifest.plugin_id
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Cryptographically verify manifest+binary signature, compile-validate, enforce shared-memory
@@ -319,6 +392,7 @@ impl WasmPluginRegistry {
             cid_blake3: raw_digest.blake3,
             sha256: raw_digest.sha256,
             bundle_blake3: bundle_digest.blake3,
+            signature: signature.cloned(),
             signer_id,
             org_id,
             uses_shared_memory,
@@ -327,10 +401,19 @@ impl WasmPluginRegistry {
             invocations: 0,
         };
 
+        // Transactional commit: persist the candidate catalog to disk BEFORE mutating live memory!
+        // If persistence fails, live registry state remains 100% untouched.
         let mut guard = self
             .plugins
             .write()
             .map_err(|_| anyhow!("WasmPluginRegistry lock poisoned"))?;
+        let mut candidate: BTreeMap<String, InstalledWasmPluginInfo> = guard
+            .iter()
+            .map(|(k, v)| (k.clone(), v.info.clone()))
+            .collect();
+        candidate.insert(manifest.plugin_id.clone(), info.clone());
+        self.persist_catalog_entries(&candidate)?;
+
         guard.insert(
             manifest.plugin_id.clone(),
             LoadedWasmPlugin {
@@ -338,7 +421,6 @@ impl WasmPluginRegistry {
                 wasm_bytes,
             },
         );
-        self.persist_catalog_locked(&guard)?;
         Ok(info)
     }
 
@@ -350,16 +432,58 @@ impl WasmPluginRegistry {
     }
 
     pub fn uninstall(&self, plugin_id: &str) -> Result<InstalledWasmPluginInfo> {
+        // Transactional removal: persist updated catalog BEFORE removing from live memory!
         let mut guard = self
             .plugins
             .write()
             .map_err(|_| anyhow!("WasmPluginRegistry lock poisoned"))?;
+        if !guard.contains_key(plugin_id) {
+            anyhow::bail!("Plugin '{}' is not installed", plugin_id);
+        }
+        let mut candidate: BTreeMap<String, InstalledWasmPluginInfo> = guard
+            .iter()
+            .filter(|(k, _)| k.as_str() != plugin_id)
+            .map(|(k, v)| (k.clone(), v.info.clone()))
+            .collect();
+        // Ensure removed key is absent in persisted snapshot
+        candidate.remove(plugin_id);
+        self.persist_catalog_entries(&candidate)?;
+
         let removed = guard
             .remove(plugin_id)
             .map(|p| p.info)
             .ok_or_else(|| anyhow!("Plugin '{}' is not installed", plugin_id))?;
-        self.persist_catalog_locked(&guard)?;
         Ok(removed)
+    }
+
+    /// Re-verify an already-installed plugin's canonical manifest+binary digest and persisted
+    /// cryptographic signature against the LIVE fresh OpenRaft `ArtifactTrustPolicy`.
+    /// Rejects plugins whose signer was revoked after install (or while the node was offline!).
+    pub fn verify_installed_against_policy(
+        &self,
+        plugin_id: &str,
+        trust_policy: &ArtifactTrustPolicy,
+        allow_unsigned_dev: bool,
+    ) -> Result<()> {
+        let guard = self
+            .plugins
+            .read()
+            .map_err(|_| anyhow!("WasmPluginRegistry lock poisoned"))?;
+        let Some(p) = guard.get(plugin_id) else {
+            anyhow::bail!("Plugin '{}' is not installed", plugin_id);
+        };
+        let recomputed = compute_signed_plugin_digest(&p.info.manifest, &p.wasm_bytes);
+        if recomputed.blake3 != p.info.bundle_blake3 {
+            anyhow::bail!("Plugin '{}' in-memory bundle digest integrity failure", plugin_id);
+        }
+        if allow_unsigned_dev && p.info.signature.is_none() {
+            return Ok(());
+        }
+        trust_policy.verify_provenance_scoped(
+            &recomputed,
+            Some(NEXUS_WASM_PLUGIN_ARTIFACT_TYPE),
+            p.info.signature.as_ref(),
+        )
     }
 
     /// Invoke an installed WASM plugin with capability fencing, real Wasmtime host capability
@@ -947,8 +1071,12 @@ mod tests {
         // 5. Simulate FULL DAEMON RESTART with brand-new empty WasmPluginRegistry!
         let reg_after_restart = WasmPluginRegistry::with_persistence(manifest_path.clone());
         assert!(reg_after_restart.list().is_empty());
-        let restored = reg_after_restart.restore_from_cas(&cas).await.unwrap();
+        let (restored, rejected) = reg_after_restart
+            .restore_from_cas(&cas, &policy, false)
+            .await
+            .unwrap();
         assert_eq!(restored, 1);
+        assert!(rejected.is_empty());
 
         // 6. Invoke restored plugin -> writes to REAL NexusDb via `nexus::kv_put` and reads back via `nexus::kv_get`!
         let res = reg_after_restart
@@ -968,8 +1096,255 @@ mod tests {
             Some(b"Persisted-In-NexusDb!".to_vec())
         );
 
-        // 7. Also verify SHM XOR plugin works cleanly via `WasmPluginRegistry`
+        // 7. OFFLINE SIGNER REVOCATION: revoke signer in live ArtifactTrustPolicy -> restart MUST reject plugin!
+        let mut revoked_policy = policy.clone();
+        revoked_policy
+            .scoped_signers
+            .get_mut(&signer_pub.key_id)
+            .unwrap()
+            .revoked = true;
+        let reg_after_revoke = WasmPluginRegistry::with_persistence(manifest_path.clone());
+        let (rev_restored, rev_rejected) = reg_after_revoke
+            .restore_from_cas(&cas, &revoked_policy, false)
+            .await
+            .unwrap();
+        assert_eq!(rev_restored, 0, "Revoked signer's plugin MUST NOT restore after restart!");
+        assert_eq!(rev_rejected, vec!["kv-demo".to_string()]);
+        assert!(reg_after_revoke.list().is_empty());
+        // Live invocation re-check against revoked policy MUST also fail closed!
+        assert!(
+            reg_after_restart
+                .verify_installed_against_policy("kv-demo", &revoked_policy, false)
+                .is_err(),
+            "Live verification against revoked signer policy MUST fail closed!"
+        );
+
+        // 8. ON-DISK CATALOG TAMPERING (even if attacker recomputes bundle_blake3!) MUST fail signature re-verification!
+        let mut catalog_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+        catalog_json["plugins"]["kv-demo"]["manifest"]["allowed_capabilities"] =
+            serde_json::json!(["db.read", "db.write", "sys.clock"]);
+        let tampered_manifest: WasmPluginManifest =
+            serde_json::from_value(catalog_json["plugins"]["kv-demo"]["manifest"].clone()).unwrap();
+        let fake_bundle = compute_signed_plugin_digest(&tampered_manifest, HOST_KV_PLUGIN_WAT.as_bytes());
+        catalog_json["plugins"]["kv-demo"]["bundle_blake3"] =
+            serde_json::json!(fake_bundle.blake3);
+        std::fs::write(&manifest_path, serde_json::to_vec_pretty(&catalog_json).unwrap()).unwrap();
+        let reg_after_tamper = WasmPluginRegistry::with_persistence(manifest_path.clone());
+        let (tamp_restored, tamp_rejected) = reg_after_tamper
+            .restore_from_cas(&cas, &policy, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            tamp_restored, 0,
+            "On-disk catalog tamper with recomputed digest MUST fail Ed25519 signature re-verification!"
+        );
+        assert_eq!(tamp_rejected, vec!["kv-demo".to_string()]);
+
         let _ = SHM_XOR_PLUGIN_WAT;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn post_quantum_ml_dsa_65_plugin_signature_and_offline_revocation_on_restart() {
+        use crate::security::crypto::{generate_signing_keypair, SignatureAlgorithm};
+        let dir = std::env::temp_dir().join(format!("nexus_plugin_mldsa_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (pq_sk, pq_pk) = generate_signing_keypair(SignatureAlgorithm::MlDsa65).unwrap();
+        let mut policy = ArtifactTrustPolicy::default();
+        policy.require_signature = true;
+        policy.scoped_signers.insert(
+            "signer-pq-65".into(),
+            crate::artifact::ScopedArtifactSigner {
+                pubkey_b64: pq_pk.clone(),
+                sig_alg: SignatureAlgorithm::MlDsa65,
+                scope: ArtifactSignerScope {
+                    allowed_orgs: BTreeSet::from(["org-aerea".into()]),
+                    allowed_artifact_types: BTreeSet::from([NEXUS_WASM_PLUGIN_ARTIFACT_TYPE.into()]),
+                },
+                revoked: false,
+            },
+        );
+
+        let manifest_path = dir.join("plugins_manifest.json");
+        let ndb = nexus_db::NexusDb::open_disk(dir.join("nexus.db")).unwrap();
+        let db_arc = std::sync::Arc::new(crate::db::Database::from_nexus_db(ndb));
+        let bb = std::sync::Arc::new(
+            crate::storage::BlobBridge::new_in(db_arc, &dir.join("cas"))
+                .await
+                .unwrap(),
+        );
+        let cas = CasStore::new(bb);
+        let reg = WasmPluginRegistry::with_persistence(manifest_path.clone());
+
+        let manifest = WasmPluginManifest {
+            plugin_id: "pq-xor".into(),
+            version: "1.0.0".into(),
+            entrypoint: "handle".into(),
+            allowed_capabilities: BTreeSet::from(["transform.xor".into()]),
+            max_memory_mb: 4,
+            max_fuel: 1_000_000,
+            description: "ML-DSA-65 signed plugin".into(),
+        };
+        let bundle = compute_signed_plugin_digest(&manifest, SHM_XOR_PLUGIN_WAT.as_bytes());
+        let pq_sig = ArtifactSignatureEnvelope::sign_with_alg(
+            SignatureAlgorithm::MlDsa65,
+            "signer-pq-65",
+            "org-aerea",
+            &pq_pk,
+            &pq_sk,
+            &bundle.oci_digest(),
+        )
+        .unwrap();
+
+        cas.put_verified_blob(
+            "plugins",
+            "blobs/",
+            bytes::Bytes::from_static(SHM_XOR_PLUGIN_WAT.as_bytes()),
+        )
+        .await
+        .unwrap();
+        reg.install_signed(
+            manifest,
+            SHM_XOR_PLUGIN_WAT.as_bytes().to_vec(),
+            Some(&pq_sig),
+            &policy,
+            false,
+        )
+        .expect("ML-DSA-65 signed plugin must install cleanly");
+
+        // Restart with active ML-DSA-65 signer -> restores cleanly!
+        let reg2 = WasmPluginRegistry::with_persistence(manifest_path.clone());
+        let (ok_cnt, rej) = reg2.restore_from_cas(&cas, &policy, false).await.unwrap();
+        assert_eq!(ok_cnt, 1);
+        assert!(rej.is_empty());
+
+        // Revoke ML-DSA-65 signer offline -> restart MUST fail closed!
+        let mut revoked = policy.clone();
+        revoked.scoped_signers.get_mut("signer-pq-65").unwrap().revoked = true;
+        let reg3 = WasmPluginRegistry::with_persistence(manifest_path.clone());
+        let (rev_cnt, rev_rej) = reg3.restore_from_cas(&cas, &revoked, false).await.unwrap();
+        assert_eq!(rev_cnt, 0);
+        assert_eq!(rev_rej, vec!["pq-xor".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn transactional_plugin_persistence_failure_injection_crash_and_concurrency() {
+        let dir = std::env::temp_dir().join(format!("nexus_plugin_tx_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let policy = ArtifactTrustPolicy::default();
+
+        // 1. Catalog WRITE FAILURE on install: point manifest path inside a regular file (impossible parent dir)
+        let blocker_file = dir.join("not_a_dir");
+        std::fs::write(&blocker_file, b"block").unwrap();
+        let bad_reg = WasmPluginRegistry::with_persistence(blocker_file.join("plugins_manifest.json"));
+        let mk_manifest = |id: &str| WasmPluginManifest {
+            plugin_id: id.into(),
+            version: "1.0.0".into(),
+            entrypoint: "handle".into(),
+            allowed_capabilities: BTreeSet::new(),
+            max_memory_mb: 4,
+            max_fuel: 1_000_000,
+            description: "tx test".into(),
+        };
+        assert!(
+            bad_reg
+                .install_signed(mk_manifest("fail-install"), SHM_XOR_PLUGIN_WAT.as_bytes().to_vec(), None, &policy, true)
+                .is_err(),
+            "Install MUST fail when catalog cannot be persisted"
+        );
+        assert!(
+            bad_reg.list().is_empty(),
+            "Failed persistence MUST leave live registry empty (transactional!)"
+        );
+
+        // 2. Interrupted crash `.tmp` recovery + uninstall persistence failure consistency
+        let good_path = dir.join("plugins_manifest.json");
+        let ndb = nexus_db::NexusDb::open_disk(dir.join("nexus.db")).unwrap();
+        let db_arc = std::sync::Arc::new(crate::db::Database::from_nexus_db(ndb));
+        let bb = std::sync::Arc::new(
+            crate::storage::BlobBridge::new_in(db_arc, &dir.join("cas"))
+                .await
+                .unwrap(),
+        );
+        let cas = CasStore::new(bb);
+        cas.put_verified_blob(
+            "plugins",
+            "blobs/",
+            bytes::Bytes::from_static(SHM_XOR_PLUGIN_WAT.as_bytes()),
+        )
+        .await
+        .unwrap();
+
+        let reg = std::sync::Arc::new(WasmPluginRegistry::with_persistence(good_path.clone()));
+        reg.install_signed(mk_manifest("p-base"), SHM_XOR_PLUGIN_WAT.as_bytes().to_vec(), None, &policy, true)
+            .unwrap();
+        // Simulate process kill leaving a corrupt partial `.json.tmp` behind during next op!
+        std::fs::write(good_path.with_extension("json.tmp"), b"{corrupt-partial-crash").unwrap();
+        let after_crash = WasmPluginRegistry::with_persistence(good_path.clone());
+        let (restored, rej) = after_crash.restore_from_cas(&cas, &policy, true).await.unwrap();
+        assert_eq!(restored, 1);
+        assert!(rej.is_empty());
+        assert_eq!(after_crash.list()[0].manifest.plugin_id, "p-base");
+
+        // 3. Failure-injection on UNINSTALL: replace target path with a non-empty directory so rename fails!
+        let uninstall_dir = dir.join("uninstall_fail");
+        std::fs::create_dir_all(&uninstall_dir).unwrap();
+        let u_path = uninstall_dir.join("plugins_manifest.json");
+        let u_reg = WasmPluginRegistry::with_persistence(u_path.clone());
+        u_reg
+            .install_signed(mk_manifest("p-keep"), SHM_XOR_PLUGIN_WAT.as_bytes().to_vec(), None, &policy, true)
+            .unwrap();
+        std::fs::remove_file(&u_path).unwrap();
+        std::fs::create_dir_all(u_path.join("nested")).unwrap(); // makes atomic rename over `u_path` fail!
+        assert!(
+            u_reg.uninstall("p-keep").is_err(),
+            "Uninstall MUST fail when atomic rename fails"
+        );
+        assert_eq!(
+            u_reg.list().len(),
+            1,
+            "Failed uninstall persistence MUST preserve plugin in live registry (no divergence!)"
+        );
+
+        // 4. Multi-threaded CONCURRENT install + uninstall: live registry and on-disk catalog MUST agree 100%!
+        let mut handles = Vec::new();
+        for t in 0..8usize {
+            let r = reg.clone();
+            let pol = policy.clone();
+            handles.push(std::thread::spawn(move || {
+                let id = format!("conc-{}", t);
+                let m = WasmPluginManifest {
+                    plugin_id: id.clone(),
+                    version: "1.0.0".into(),
+                    entrypoint: "handle".into(),
+                    allowed_capabilities: BTreeSet::new(),
+                    max_memory_mb: 4,
+                    max_fuel: 1_000_000,
+                    description: "conc".into(),
+                };
+                r.install_signed(m, SHM_XOR_PLUGIN_WAT.as_bytes().to_vec(), None, &pol, true)
+                    .unwrap();
+                if t % 2 == 0 {
+                    r.uninstall(&id).unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let live_ids: BTreeSet<String> = reg.list().into_iter().map(|p| p.manifest.plugin_id).collect();
+        let disk_cat: PersistedPluginCatalog =
+            serde_json::from_slice(&std::fs::read(&good_path).unwrap()).unwrap();
+        let disk_ids: BTreeSet<String> = disk_cat.plugins.keys().cloned().collect();
+        assert_eq!(
+            live_ids, disk_ids,
+            "After concurrent install/remove, live registry and persisted catalog MUST match identically!"
+        );
+        assert_eq!(live_ids.len(), 5); // p-base + 4 odd conc-* plugins!
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

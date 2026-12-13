@@ -2251,18 +2251,15 @@ pub async fn api_compute_gpu_run(req: &mut Request, depot: &mut Depot, res: &mut
     };
 
     // 2. Automatically meter real GPU execution into OpenRaft's micro-ZA economic ledger!
-    let gpu_vram_mb = cap_opt
+    // Honest VRAM accounting: never fabricate fallback VRAM defaults (0 + vram_measured=false when unknown).
+    let (gpu_vram_mb, gpu_vram_measured, gpu_count) = cap_opt
         .as_ref()
         .and_then(|c| c.resources.as_ref())
-        .map(|r| r.total_vram_total_mb())
-        .unwrap_or(1024)
-        .max(256);
-    let gpu_count = cap_opt
-        .as_ref()
-        .and_then(|c| c.resources.as_ref())
-        .map(|r| r.gpus.len() as u32)
-        .unwrap_or(1)
-        .max(1);
+        .map(|r| {
+            let measured = !r.gpus.is_empty() && r.gpus.iter().all(|g| g.vram_measured);
+            (r.total_vram_total_mb(), measured, r.gpus.len() as u32)
+        })
+        .unwrap_or((0, false, 0));
     let duration_ms = (result.elapsed_us / 1000).max(1);
     let econ_tx_id = format!("econ-gpu-{}", job_id);
     let ledger_recorded = commit_economic_usage_event(
@@ -2294,6 +2291,8 @@ pub async fn api_compute_gpu_run(req: &mut Request, depot: &mut Depot, res: &mut
         "executed_on": executed_on,
         "adapter_name": result.adapter_name,
         "backend": result.backend,
+        "vram_total_mb": gpu_vram_mb,
+        "vram_measured": gpu_vram_measured,
         "elapsed_us": result.elapsed_us,
         "output_len": result.output_bytes.len(),
         "output_hex": hex::encode(&result.output_bytes),
@@ -2301,6 +2300,14 @@ pub async fn api_compute_gpu_run(req: &mut Request, depot: &mut Depot, res: &mut
         "ledger_tx_id": econ_tx_id,
         "ledger_recorded": ledger_recorded,
     })));
+}
+
+pub const MAX_GPU_MAP_SHARDS: usize = 64;
+pub const MAX_GPU_MAP_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+pub const GPU_MAP_SHARD_TIMEOUT_SECS: u64 = 30;
+
+fn default_retry_safe() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -2320,14 +2327,19 @@ pub struct ApiGpuMapRequest {
     pub min_vram_mb: u64,
     #[serde(default = "default_allow_fallback_gpu")]
     pub allow_fallback_adapter: bool,
+    /// Whether failed shards may be automatically retried on surviving cluster nodes.
+    /// Defaults to `true` for pure WGSL compute kernels; set `false` for workloads with
+    /// external side effects so ambiguous failures are never replayed.
+    #[serde(default = "default_retry_safe")]
+    pub retry_safe: bool,
     #[serde(default)]
     pub developer_id: Option<String>,
 }
 
 /// `POST /api/v1/compute/gpu/map` — True multi-node distributed sharded GPU execution:
 /// fans out N independent GPU shards concurrently across distinct cluster nodes via raw binary
-/// `NXGP` v1 (`/mesh/v1/compute/gpu/run`, with automatic failover), reassembles the exact combined
-/// output tensor/buffer in shard order, and meters every shard into OpenRaft's economic ledger!
+/// `NXGP` v1 (`/mesh/v1/compute/gpu/run`, with strict limits, per-shard timeout, output validation,
+/// retry-safe failover, all-or-nothing aggregation, and idempotent per-shard ledger settlement).
 #[handler]
 pub async fn api_compute_gpu_map(req: &mut Request, depot: &mut Depot, res: &mut Response) {
     let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
@@ -2359,11 +2371,41 @@ pub async fn api_compute_gpu_map(req: &mut Request, depot: &mut Depot, res: &mut
         })));
         return;
     }
+    if payload.shards_hex.len() > MAX_GPU_MAP_SHARDS {
+        res.status_code(StatusCode::BAD_REQUEST);
+        res.render(Json(serde_json::json!({
+            "error": format!(
+                "shards_hex count ({}) exceeds maximum allowed ({})",
+                payload.shards_hex.len(),
+                MAX_GPU_MAP_SHARDS
+            )
+        })));
+        return;
+    }
 
     let mut decoded_shards = Vec::with_capacity(payload.shards_hex.len());
+    let mut total_input_bytes: usize = 0;
+    let mut total_output_bytes: usize = 0;
     for (idx, hx) in payload.shards_hex.iter().enumerate() {
+        let out_len = payload.shard_output_lens[idx];
+        total_output_bytes = total_output_bytes.saturating_add(out_len);
         match hex::decode(hx.trim()) {
-            Ok(b) => decoded_shards.push((idx, Bytes::from(b), payload.shard_output_lens[idx])),
+            Ok(b) => {
+                total_input_bytes = total_input_bytes.saturating_add(b.len());
+                if total_input_bytes > MAX_GPU_MAP_TOTAL_BYTES
+                    || total_output_bytes > MAX_GPU_MAP_TOTAL_BYTES
+                {
+                    res.status_code(StatusCode::BAD_REQUEST);
+                    res.render(Json(serde_json::json!({
+                        "error": format!(
+                            "Aggregate GPU map payload exceeds maximum {} bytes (input={}, output={})",
+                            MAX_GPU_MAP_TOTAL_BYTES, total_input_bytes, total_output_bytes
+                        )
+                    })));
+                    return;
+                }
+                decoded_shards.push((idx, Bytes::from(b), out_len));
+            }
             Err(e) => {
                 res.status_code(StatusCode::BAD_REQUEST);
                 res.render(Json(serde_json::json!({
@@ -2405,8 +2447,9 @@ pub async fn api_compute_gpu_map(req: &mut Request, depot: &mut Depot, res: &mut
         .unwrap_or_else(|| auth.key_id.clone());
     let node_kid = st.current_node_key_id();
     let node_sk = st.current_privkey();
+    let expected_shards = decoded_shards.len();
 
-    let mut futs = Vec::with_capacity(decoded_shards.len());
+    let mut futs = Vec::with_capacity(expected_shards);
     for (idx, shard_in, out_len) in decoded_shards {
         let st_c = st.clone();
         let workers = ranked.clone();
@@ -2414,6 +2457,7 @@ pub async fn api_compute_gpu_map(req: &mut Request, depot: &mut Depot, res: &mut
         let wgsl_c = payload.wgsl.clone();
         let wg = payload.workgroups_per_shard;
         let allow_fb = payload.allow_fallback_adapter;
+        let retry_safe = payload.retry_safe;
         let kid_c = node_kid.clone();
         let sk_c = node_sk.clone();
         futs.push(async move {
@@ -2425,96 +2469,165 @@ pub async fn api_compute_gpu_map(req: &mut Request, depot: &mut Depot, res: &mut
                 workgroups: wg,
                 allow_fallback_adapter: allow_fb,
             };
-            let nxgp_req = crate::compute::gpu_compute::encode_nxgp_request(&dispatch)?;
+            let nxgp_req = crate::compute::gpu_compute::encode_nxgp_request(&dispatch)
+                .map_err(|e| (idx, format!("NXGP encode error: {}", e), Vec::new()))?;
+            let max_attempts = if retry_safe { workers.len() } else { 1 };
+            let mut failed_nodes = Vec::new();
             let mut last_err = String::new();
-            for offset in 0..workers.len() {
+            for offset in 0..max_attempts {
                 let (ref entry, ref cap, _) = workers[(idx + offset) % workers.len()];
-                if entry.node_id == st_c.node_id {
-                    match crate::compute::gpu_compute::execute_wgsl_compute(dispatch.clone()).await {
-                        Ok(r) => return Ok((idx, entry.node_id.clone(), cap.clone(), r)),
-                        Err(e) => last_err = format!("local {} error: {}", entry.node_id, e),
-                    }
-                } else {
-                    let url = st_c.peer_api_url(&entry.api_addr);
-                    match client::daemon_api_bytes_signed_tls(
-                        "POST",
-                        &url,
-                        "/mesh/v1/compute/gpu/run",
-                        Some("application/octet-stream"),
-                        &nxgp_req,
-                        &[],
-                        &kid_c,
-                        &sk_c,
-                        st_c.tls_client.as_ref(),
-                    )
-                    .await
-                    {
-                        Ok((200, _, raw_resp)) => {
-                            if let Ok(r) = crate::compute::gpu_compute::decode_nxgp_response(raw_resp) {
-                                return Ok((idx, entry.node_id.clone(), cap.clone(), r));
+                let attempt_res = tokio::time::timeout(
+                    std::time::Duration::from_secs(GPU_MAP_SHARD_TIMEOUT_SECS),
+                    async {
+                        if entry.node_id == st_c.node_id {
+                            crate::compute::gpu_compute::execute_wgsl_compute(dispatch.clone())
+                                .await
+                                .map_err(|e| format!("local {} error: {}", entry.node_id, e))
+                        } else {
+                            let url = st_c.peer_api_url(&entry.api_addr);
+                            match client::daemon_api_bytes_signed_tls(
+                                "POST",
+                                &url,
+                                "/mesh/v1/compute/gpu/run",
+                                Some("application/octet-stream"),
+                                &nxgp_req,
+                                &[],
+                                &kid_c,
+                                &sk_c,
+                                st_c.tls_client.as_ref(),
+                            )
+                            .await
+                            {
+                                Ok((200, _, raw_resp)) => {
+                                    crate::compute::gpu_compute::decode_nxgp_response(raw_resp)
+                                        .map_err(|e| format!("{} invalid NXGP response: {}", entry.node_id, e))
+                                }
+                                Ok((code, _, body)) => Err(format!(
+                                    "{} HTTP {}: {}",
+                                    entry.node_id,
+                                    code,
+                                    String::from_utf8_lossy(&body)
+                                )),
+                                Err(e) => Err(format!("{} error: {}", entry.node_id, e)),
                             }
                         }
-                        Ok((code, _, body)) => {
-                            last_err = format!("{} HTTP {}: {}", entry.node_id, code, String::from_utf8_lossy(&body));
+                    },
+                )
+                .await;
+
+                match attempt_res {
+                    Ok(Ok(r)) => {
+                        if r.output_bytes.len() != out_len {
+                            last_err = format!(
+                                "{} returned shard {} output length {} (expected {})",
+                                entry.node_id,
+                                idx,
+                                r.output_bytes.len(),
+                                out_len
+                            );
+                            failed_nodes.push(entry.node_id.clone());
+                        } else {
+                            return Ok((idx, entry.node_id.clone(), cap.clone(), r, offset + 1, failed_nodes));
                         }
-                        Err(e) => last_err = format!("{} error: {}", entry.node_id, e),
+                    }
+                    Ok(Err(e)) => {
+                        last_err = e;
+                        failed_nodes.push(entry.node_id.clone());
+                    }
+                    Err(_) => {
+                        last_err = format!(
+                            "{} timed out after {}s on shard {}",
+                            entry.node_id, GPU_MAP_SHARD_TIMEOUT_SECS, idx
+                        );
+                        failed_nodes.push(entry.node_id.clone());
                     }
                 }
             }
-            Err(anyhow!("GPU shard {} failed on all nodes: {}", idx, last_err))
+            Err((idx, format!("GPU shard {} failed ({} attempt(s), retry_safe={}): {}", idx, max_attempts, retry_safe, last_err), failed_nodes))
         });
     }
 
     let results = futures::future::join_all(futs).await;
-    let mut combined = Vec::new();
-    let mut shard_reports = Vec::with_capacity(results.len());
-    let mut nodes_used: BTreeSet<String> = BTreeSet::new();
-
+    let mut completed = Vec::with_capacity(expected_shards);
+    let mut shard_errors = Vec::new();
     for r in results {
         match r {
-            Ok((idx, executed_on, cap, out)) => {
-                nodes_used.insert(executed_on.clone());
-                combined.extend_from_slice(&out.output_bytes);
-                let gpu_vram = cap.resources.as_ref().map(|x| x.total_vram_total_mb()).unwrap_or(512).max(256);
-                let gpu_cnt = cap.resources.as_ref().map(|x| x.gpus.len() as u32).unwrap_or(1).max(1);
-                let tx_id = format!("econ-gpu-map-{}-{}", job_id, idx);
-                let _ = commit_economic_usage_event(
-                    &st,
-                    EconomicMeterInput {
-                        tx_id: tx_id.clone(),
-                        job_id: job_id.clone(),
-                        event_kind: EconomicEventKind::GpuComputeJob,
-                        node_id: executed_on.clone(),
-                        developer_id: dev_id.clone(),
-                        user_id: auth.key_id.clone(),
-                        cpu_cores: cap.cpu_cores.max(1),
-                        gpu_vram_mb: gpu_vram,
-                        gpu_count: gpu_cnt,
-                        storage_bytes: 0,
-                        duration_ms: (out.elapsed_us / 1000).max(1),
-                        tokens_processed: ((payload.workgroups_per_shard[0] as u64)
-                            * (payload.workgroups_per_shard[1] as u64)
-                            * (payload.workgroups_per_shard[2] as u64))
-                        .max(1),
-                    },
-                )
-                .await;
-                shard_reports.push(serde_json::json!({
-                    "shard_index": idx,
-                    "executed_on": executed_on,
-                    "adapter_name": out.adapter_name,
-                    "backend": out.backend,
-                    "elapsed_us": out.elapsed_us,
-                    "output_len": out.output_bytes.len(),
-                    "ledger_tx_id": tx_id,
-                }));
-            }
-            Err(e) => {
-                res.status_code(StatusCode::BAD_GATEWAY);
-                res.render(Json(serde_json::json!({ "ok": false, "error": e.to_string() })));
-                return;
-            }
+            Ok(item) => completed.push(item),
+            Err((idx, err, failed_nodes)) => shard_errors.push(serde_json::json!({
+                "shard_index": idx,
+                "error": err,
+                "failed_nodes": failed_nodes,
+            })),
         }
+    }
+
+    // Strict all-or-nothing aggregation: never return partial results or settle incomplete jobs!
+    if !shard_errors.is_empty() || completed.len() != expected_shards {
+        drop(completed);
+        res.status_code(StatusCode::BAD_GATEWAY);
+        res.render(Json(serde_json::json!({
+            "ok": false,
+            "job_id": job_id,
+            "completed_shards": expected_shards.saturating_sub(shard_errors.len()),
+            "expected_shards": expected_shards,
+            "error": format!("Distributed GPU map failed ({} of {} shards failed); partial output discarded", shard_errors.len(), expected_shards),
+            "shard_errors": shard_errors,
+        })));
+        return;
+    }
+
+    completed.sort_by_key(|(idx, ..)| *idx);
+    let mut combined = Vec::new();
+    let mut shard_reports = Vec::with_capacity(completed.len());
+    let mut nodes_used: BTreeSet<String> = BTreeSet::new();
+
+    for (idx, executed_on, cap, out, attempts, failed_nodes) in completed {
+        nodes_used.insert(executed_on.clone());
+        combined.extend_from_slice(&out.output_bytes);
+        let (gpu_vram, gpu_vram_measured, gpu_cnt) = cap
+            .resources
+            .as_ref()
+            .map(|x| {
+                let measured = !x.gpus.is_empty() && x.gpus.iter().all(|g| g.vram_measured);
+                (x.total_vram_total_mb(), measured, x.gpus.len() as u32)
+            })
+            .unwrap_or((0, false, 0));
+        // Idempotent per-shard settlement ID guarantees zero duplicate billing across failover retries!
+        let tx_id = format!("econ-gpu-map-{}-{}", job_id, idx);
+        let _ = commit_economic_usage_event(
+            &st,
+            EconomicMeterInput {
+                tx_id: tx_id.clone(),
+                job_id: job_id.clone(),
+                event_kind: EconomicEventKind::GpuComputeJob,
+                node_id: executed_on.clone(),
+                developer_id: dev_id.clone(),
+                user_id: auth.key_id.clone(),
+                cpu_cores: cap.cpu_cores.max(1),
+                gpu_vram_mb: gpu_vram,
+                gpu_count: gpu_cnt,
+                storage_bytes: 0,
+                duration_ms: (out.elapsed_us / 1000).max(1),
+                tokens_processed: ((payload.workgroups_per_shard[0] as u64)
+                    * (payload.workgroups_per_shard[1] as u64)
+                    * (payload.workgroups_per_shard[2] as u64))
+                .max(1),
+            },
+        )
+        .await;
+        shard_reports.push(serde_json::json!({
+            "shard_index": idx,
+            "executed_on": executed_on,
+            "attempts": attempts,
+            "failed_nodes": failed_nodes,
+            "adapter_name": out.adapter_name,
+            "backend": out.backend,
+            "vram_total_mb": gpu_vram,
+            "vram_measured": gpu_vram_measured,
+            "elapsed_us": out.elapsed_us,
+            "output_len": out.output_bytes.len(),
+            "ledger_tx_id": tx_id,
+        }));
     }
 
     res.render(Json(serde_json::json!({
@@ -2821,10 +2934,30 @@ pub async fn api_plugins_install(req: &mut Request, depot: &mut Depot, res: &mut
                 return;
             }
         };
+        // Strict Verify-Before-Store + Crash-Consistent Ordering:
+        // 1. Cryptographically verify manifest+binary+signature BEFORE touching CAS, disk, or memory.
+        if let Err(e) = crate::execution::plugins::WasmPluginRegistry::verify_signed_bundle(
+            &payload.manifest,
+            &wasm_bytes,
+            payload.signature.as_ref(),
+            &policy,
+            st.dev_allow_unsigned_artifacts,
+        ) {
+            res.status_code(StatusCode::FORBIDDEN);
+            res.render(Json(serde_json::json!({ "ok": false, "error": e.to_string() })));
+            return;
+        }
+        // 2. Persist verified binary blob into CAS BEFORE publishing catalog/live registry.
         let cas_bytes = Bytes::from(wasm_bytes.clone());
-        // Verify-Before-Store: verify cryptographic manifest+binary signature BEFORE writing to CAS;
-        // if CAS persistence fails, roll back activation cleanly so zero unverified or non-durable state exists!
-        let plugin_id_for_rollback = payload.manifest.plugin_id.clone();
+        if let Err(e) = st.cas.put_verified_blob("plugins", "blobs/", cas_bytes).await {
+            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+            res.render(Json(serde_json::json!({
+                "ok": false,
+                "error": format!("Failed persisting verified plugin binary to CAS: {}", e)
+            })));
+            return;
+        }
+        // 3. Transactionally compile-validate, fsync+rename catalog, and publish into live memory!
         match st.plugins.install_signed(
             payload.manifest,
             wasm_bytes,
@@ -2833,15 +2966,6 @@ pub async fn api_plugins_install(req: &mut Request, depot: &mut Depot, res: &mut
             st.dev_allow_unsigned_artifacts,
         ) {
             Ok(info) => {
-                if let Err(e) = st.cas.put_verified_blob("plugins", "blobs/", cas_bytes).await {
-                    let _ = st.plugins.uninstall(&plugin_id_for_rollback);
-                    res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-                    res.render(Json(serde_json::json!({
-                        "ok": false,
-                        "error": format!("Failed persisting verified plugin binary to CAS: {}", e)
-                    })));
-                    return;
-                }
                 res.status_code(StatusCode::CREATED);
                 res.render(Json(serde_json::json!({
                     "ok": true,
@@ -2919,6 +3043,35 @@ pub async fn api_plugins_invoke(req: &mut Request, depot: &mut Depot, res: &mut 
         } else {
             Vec::new()
         };
+
+        // Live trust-policy enforcement on every invocation: after fresh OpenRaft quorum check,
+        // re-verify the installed plugin's original signature against the current live key registry
+        // so signers revoked while a node was offline or running are immediately blocked fail-closed!
+        let policy = match st.live_artifact_policy().await {
+            Ok(p) => p,
+            Err(e) => {
+                res.status_code(StatusCode::SERVICE_UNAVAILABLE);
+                res.render(Json(serde_json::json!({
+                    "ok": false,
+                    "error": format!("Refusing plugin invocation without fresh trust policy: {}", e)
+                })));
+                return;
+            }
+        };
+        if let Err(e) = st.plugins.verify_installed_against_policy(
+            &plugin_id,
+            &policy,
+            st.dev_allow_unsigned_artifacts,
+        ) {
+            let code = if e.to_string().contains("not installed") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::FORBIDDEN
+            };
+            res.status_code(code);
+            res.render(Json(serde_json::json!({ "ok": false, "error": e.to_string() })));
+            return;
+        }
 
         match st.plugins.invoke_with_host(
             &plugin_id,

@@ -236,9 +236,11 @@ pub fn enumerate_gpu_adapters() -> Vec<GpuAdapterSummary> {
         if !seen.insert(key) {
             continue;
         }
-        let estimated_vram_bytes = (limits.max_buffer_size as u64)
-            .max(limits.max_storage_buffer_binding_size as u64)
-            .max(512 * 1024 * 1024);
+        // wgpu does not expose live OS VRAM counters (and some Vulkan drivers report `u64::MAX`
+        // for `max_buffer_size`); keep `estimated_vram_bytes` honestly `0` rather than fabricating
+        // a 512 MiB floor or overflowing to exabytes. Real VRAM is reported via NVML/`nvidia-smi`
+        // with `vram_measured = true`.
+        let estimated_vram_bytes = 0u64;
         out.push(GpuAdapterSummary {
             name: info.name,
             vendor_id: info.vendor,

@@ -4273,13 +4273,37 @@ pub async fn spawn_node_daemon(cfg: NodeDaemonConfig) -> Result<SpawnedDaemonHan
         )),
     });
 
-    // Durably restore previously installed signed WASM plugins from `plugins_manifest.json` + CAS
+    // Durably restore previously installed signed WASM plugins from `plugins_manifest.json` + CAS,
+    // re-verifying EVERY persisted signature against the live OpenRaft `ArtifactTrustPolicy` (fail-closed!).
     #[cfg(feature = "runtime-wasm")]
-    if let Err(e) = state.plugins.restore_from_cas(&state.cas).await {
-        eprintln!(
-            "[nexus-daemon:{}] Warning: failed restoring persisted WASM plugins on startup: {}",
-            state.node_id, e
-        );
+    match state.live_artifact_policy().await {
+        Ok(policy) => match state
+            .plugins
+            .restore_from_cas(&state.cas, &policy, state.dev_allow_unsigned_artifacts)
+            .await
+        {
+            Ok((_restored, rejected)) if !rejected.is_empty() => {
+                eprintln!(
+                    "[nexus-daemon:{}] Rejected {} persisted WASM plugin(s) during startup signature re-verification: {:?}",
+                    state.node_id,
+                    rejected.len(),
+                    rejected
+                );
+            }
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!(
+                    "[nexus-daemon:{}] Warning: failed restoring persisted WASM plugins on startup: {}",
+                    state.node_id, e
+                );
+            }
+        },
+        Err(e) => {
+            eprintln!(
+                "[nexus-daemon:{}] Fail-closed: unable to load authoritative ArtifactTrustPolicy on startup; 0 plugins restored ({})",
+                state.node_id, e
+            );
+        }
     }
 
     // Best-effort background publication of local WireGuard PQ overlay metadata into OpenRaft
