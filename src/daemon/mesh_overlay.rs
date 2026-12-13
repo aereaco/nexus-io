@@ -35,7 +35,8 @@ use crate::storage::wireguard::{
     accept_authenticated_wg_psk_rotation_v2, allocate_collision_free_mesh_ipv4, derive_mesh_ipv4,
     derive_mesh_ipv6, derive_org_mesh_ipv6, format_ula_prefix_48,
     initiate_authenticated_wg_psk_rotation_v2, rotate_overlay_identity_atomic,
-    wg_psk_confirmation_digest, x25519_basepoint, PeerConfig, PersistedOverlayIdentity, PqPskOffer,
+    save_overlay_psks_atomic, wg_psk_confirmation_digest, x25519_basepoint, PeerConfig,
+    PersistedOverlayIdentity, PersistedOverlayPskStore, PersistedPeerPsk, PqPskOffer,
     WireGuardInterface, WireGuardPqPosture,
 };
 
@@ -63,6 +64,8 @@ pub struct LocalOverlayState {
     pub peers: BTreeMap<String, PeerConfig>,
     pub psk_epochs: BTreeMap<String, u64>,
     pub psk_raw: BTreeMap<String, [u8; 32]>,
+    pub psk_kem_algs: BTreeMap<String, KemAlgorithm>,
+    pub psk_rotated_at_ms: BTreeMap<String, u64>,
     pub psk_confirmations: BTreeMap<String, String>,
     /// Deferred in-band rekey activation deadline per peer so an HTTP 200 `/mesh/v1/overlay/psk-offer`
     /// response always flushes cleanly over the existing WireGuard session before `boringtun::Tunn`
@@ -113,6 +116,8 @@ impl LocalOverlayState {
             peers: BTreeMap::new(),
             psk_epochs: BTreeMap::new(),
             psk_raw: BTreeMap::new(),
+            psk_kem_algs: BTreeMap::new(),
+            psk_rotated_at_ms: BTreeMap::new(),
             psk_confirmations: BTreeMap::new(),
             psk_activate_after: BTreeMap::new(),
             last_uapi_sync: None,
@@ -168,6 +173,8 @@ impl LocalOverlayState {
             peers: BTreeMap::new(),
             psk_epochs: BTreeMap::new(),
             psk_raw: BTreeMap::new(),
+            psk_kem_algs: BTreeMap::new(),
+            psk_rotated_at_ms: BTreeMap::new(),
             psk_confirmations: BTreeMap::new(),
             psk_activate_after: BTreeMap::new(),
             last_uapi_sync: None,
@@ -282,11 +289,95 @@ impl LocalOverlayState {
         );
         self.psk_epochs.insert(peer_node_id.to_string(), psk_epoch);
         self.psk_raw.insert(peer_node_id.to_string(), *psk);
+        self.psk_kem_algs.insert(peer_node_id.to_string(), kem_alg);
+        self.psk_rotated_at_ms.insert(peer_node_id.to_string(), now);
         self.psk_confirmations
             .insert(peer_node_id.to_string(), confirm.clone());
         let all_peers: Vec<PeerConfig> = self.peers.values().cloned().collect();
         self.last_uapi_sync = Some(WireGuardInterface::format_uapi_set_peers(&all_peers));
         confirm
+    }
+
+    pub fn restore_persisted_psks(
+        &mut self,
+        store: &PersistedOverlayPskStore,
+        require_live_handshake_confirm: bool,
+    ) {
+        for (nid, rec) in &store.peers {
+            if let Ok(psk) = rec.psk_bytes() {
+                let posture = if require_live_handshake_confirm {
+                    WireGuardPqPosture::HybridPqPskPending {
+                        kem_alg: rec.kem_alg,
+                        psk_epoch: rec.psk_epoch,
+                        rotated_at_ms: rec.rotated_at_ms,
+                    }
+                } else {
+                    WireGuardPqPosture::HybridPqPsk {
+                        kem_alg: rec.kem_alg,
+                        psk_epoch: rec.psk_epoch,
+                        rotated_at_ms: rec.rotated_at_ms,
+                        handshake_confirmed_at_ms: 0,
+                    }
+                };
+                self.peers.insert(
+                    nid.clone(),
+                    PeerConfig {
+                        public_key: rec.wg_pubkey.clone(),
+                        endpoint: self.static_peer_endpoints.get(nid).cloned(),
+                        _allowed_ips: vec![],
+                        preshared_key_hex: Some(rec.psk_hex.clone()),
+                        pq_posture: posture,
+                    },
+                );
+                self.psk_epochs.insert(nid.clone(), rec.psk_epoch);
+                self.psk_raw.insert(nid.clone(), psk);
+                self.psk_kem_algs.insert(nid.clone(), rec.kem_alg);
+                self.psk_rotated_at_ms.insert(nid.clone(), rec.rotated_at_ms);
+                self.psk_confirmations
+                    .insert(nid.clone(), rec.confirmation_digest.clone());
+            }
+        }
+        if !self.peers.is_empty() {
+            let all_peers: Vec<PeerConfig> = self.peers.values().cloned().collect();
+            self.last_uapi_sync = Some(WireGuardInterface::format_uapi_set_peers(&all_peers));
+        }
+    }
+
+    pub fn export_persisted_psks(&self) -> PersistedOverlayPskStore {
+        let mut peers = BTreeMap::new();
+        for (nid, psk) in &self.psk_raw {
+            let Some(cfg) = self.peers.get(nid) else {
+                continue;
+            };
+            let psk_epoch = self.psk_epochs.get(nid).copied().unwrap_or(0);
+            if psk_epoch == 0 {
+                continue;
+            }
+            let kem_alg = self
+                .psk_kem_algs
+                .get(nid)
+                .copied()
+                .unwrap_or(self.pq_kem_alg);
+            let rotated_at_ms = self.psk_rotated_at_ms.get(nid).copied().unwrap_or(0);
+            let confirmation_digest = self
+                .psk_confirmations
+                .get(nid)
+                .cloned()
+                .unwrap_or_else(|| wg_psk_confirmation_digest(psk, psk_epoch));
+            peers.insert(
+                nid.clone(),
+                PersistedPeerPsk {
+                    node_id: nid.clone(),
+                    wg_pubkey: cfg.public_key.clone(),
+                    psk_hex: hex::encode(psk),
+                    psk_epoch,
+                    kem_alg,
+                    rotated_at_ms,
+                    confirmation_digest,
+                },
+            );
+        }
+        PersistedOverlayPskStore { version: 1, peers }
     }
 
     pub fn install_peer_psk(
@@ -799,6 +890,7 @@ pub async fn api_mesh_overlay_rotate_psk(
                             std::time::Instant::now() + std::time::Duration::from_millis(300),
                         );
                     }
+                    let _ = save_overlay_psks_atomic(&st.data_dir, &ov.export_persisted_psks());
                     c
                 };
                 #[cfg(feature = "net-vpn")]
@@ -960,6 +1052,7 @@ pub async fn mesh_overlay_psk_offer(req: &mut Request, depot: &mut Depot, res: &
                 std::time::Instant::now() + std::time::Duration::from_millis(250),
             );
         }
+        let _ = save_overlay_psks_atomic(&st.data_dir, &ov.export_persisted_psks());
         c
     };
     #[cfg(feature = "net-vpn")]
@@ -1322,24 +1415,28 @@ pub fn reconcile_live_wg_peers(st: &Arc<DaemonState>) {
         .map(|(_, s)| (s.overlay_peers, s.revoked_keys))
         .unwrap_or_default();
 
-    let (static_eps, psk_raw_map, psk_epochs_map, peers_cfg_map, psk_activate_map) = {
+    let (static_eps, psk_raw_map, psk_epochs_map, psk_kem_map, psk_rot_map, psk_activate_map) = {
         let ov = st.overlay.read().unwrap();
         (
             ov.static_peer_endpoints.clone(),
             ov.psk_raw.clone(),
             ov.psk_epochs.clone(),
-            ov.peers.clone(),
+            ov.psk_kem_algs.clone(),
+            ov.psk_rotated_at_ms.clone(),
             ov.psk_activate_after.clone(),
         )
     };
     let now_inst = std::time::Instant::now();
 
-    // 1. Immediately evict any revoked peer from the live WireGuard packet engine!
+    // 1. Immediately evict any revoked peer from the live WireGuard packet engine & persisted PSKs!
     for revoked_id in revoked_keys.keys() {
         if tunnel.remove_peer(revoked_id) {
             if let Ok(mut ov) = st.overlay.write() {
                 ov.peers.remove(revoked_id);
                 ov.psk_raw.remove(revoked_id);
+                ov.psk_kem_algs.remove(revoked_id);
+                ov.psk_rotated_at_ms.remove(revoked_id);
+                let _ = save_overlay_psks_atomic(&st.data_dir, &ov.export_persisted_psks());
             }
         }
     }
@@ -1389,19 +1486,8 @@ pub fn reconcile_live_wg_peers(st: &Arc<DaemonState>) {
         }
         let preshared_key = psk_raw_map.get(nid).copied();
         let psk_epoch = psk_epochs_map.get(nid).copied().unwrap_or(0);
-        let (kem_alg, rotated_at_ms) = match peers_cfg_map.get(nid).map(|c| c.effective_pq_posture()) {
-            Some(WireGuardPqPosture::HybridPqPskPending {
-                kem_alg,
-                rotated_at_ms,
-                ..
-            })
-            | Some(WireGuardPqPosture::HybridPqPsk {
-                kem_alg,
-                rotated_at_ms,
-                ..
-            }) => (Some(kem_alg), rotated_at_ms),
-            _ => (None, 0),
-        };
+        let kem_alg = psk_kem_map.get(nid).copied();
+        let rotated_at_ms = psk_rot_map.get(nid).copied().unwrap_or(0);
 
         let _ = tunnel.sync_peer(crate::storage::wg_dataplane::engine::WgPeerSpec {
             node_id: nid.clone(),
@@ -1459,6 +1545,8 @@ pub fn reconcile_live_wg_peers(st: &Arc<DaemonState>) {
         }
         let preshared_key = psk_raw_map.get(nid).copied();
         let psk_epoch = psk_epochs_map.get(nid).copied().unwrap_or(0);
+        let kem_alg = psk_kem_map.get(nid).copied();
+        let rotated_at_ms = psk_rot_map.get(nid).copied().unwrap_or(0);
         let _ = tunnel.sync_peer(crate::storage::wg_dataplane::engine::WgPeerSpec {
             node_id: nid.clone(),
             pubkey,
@@ -1466,8 +1554,8 @@ pub fn reconcile_live_wg_peers(st: &Arc<DaemonState>) {
             endpoint,
             preshared_key,
             psk_epoch,
-            kem_alg: None,
-            rotated_at_ms: 0,
+            kem_alg,
+            rotated_at_ms,
         });
     }
 

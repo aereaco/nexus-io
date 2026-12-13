@@ -829,6 +829,86 @@ pub fn rotate_overlay_identity_atomic(
     Ok(next)
 }
 
+pub const OVERLAY_PSKS_FILE_NAME: &str = "overlay_psks.json";
+
+/// Durable per-peer 256-bit WireGuard PQ PSK record persisted owner-only (`0600`) in
+/// `<data_dir>/overlay_psks.json` so node restarts/reboots immediately resume `Noise_IKpsk2`
+/// tunnels without falling back to `psk_epoch = 0` or losing cluster connectivity!
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PersistedPeerPsk {
+    pub node_id: String,
+    pub wg_pubkey: String,
+    pub psk_hex: String,
+    pub psk_epoch: u64,
+    pub kem_alg: KemAlgorithm,
+    pub rotated_at_ms: u64,
+    pub confirmation_digest: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PersistedOverlayPskStore {
+    pub version: u32,
+    pub peers: std::collections::BTreeMap<String, PersistedPeerPsk>,
+}
+
+impl PersistedPeerPsk {
+    pub fn psk_bytes(&self) -> Result<[u8; 32]> {
+        let raw = hex::decode(&self.psk_hex)
+            .map_err(|e| anyhow!("Invalid persisted PSK hex for '{}': {}", self.node_id, e))?;
+        raw.try_into()
+            .map_err(|_| anyhow!("Persisted PSK for '{}' must be 32 bytes", self.node_id))
+    }
+}
+
+pub fn load_overlay_psks(data_dir: &std::path::Path) -> Result<PersistedOverlayPskStore> {
+    let path = data_dir.join(OVERLAY_PSKS_FILE_NAME);
+    if !path.exists() {
+        return Ok(PersistedOverlayPskStore {
+            version: 1,
+            peers: std::collections::BTreeMap::new(),
+        });
+    }
+    let raw = std::fs::read(&path)
+        .map_err(|e| anyhow!("Failed reading '{}': {}", path.display(), e))?;
+    let parsed: PersistedOverlayPskStore = serde_json::from_slice(&raw)
+        .map_err(|e| anyhow!("Corrupted '{}': {}", path.display(), e))?;
+    Ok(parsed)
+}
+
+pub fn save_overlay_psks_atomic(
+    data_dir: &std::path::Path,
+    store: &PersistedOverlayPskStore,
+) -> Result<()> {
+    let path = data_dir.join(OVERLAY_PSKS_FILE_NAME);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let bytes = serde_json::to_vec_pretty(store)?;
+    let tmp_path = path.with_extension("json.tmp");
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp_path, &path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
 /// WireGuardManager handles zero-trust VPN mesh networking
 pub struct WireGuardManager {
     db: Arc<Database>,
@@ -1262,6 +1342,29 @@ mod tests {
             &dir, "node-1", "org-aerea", "ed-pk-1", Some(&rotated.wg_pubkey_b64), KemAlgorithm::XWing768
         ).unwrap();
         assert_eq!(reloaded.wg_pubkey_b64, rotated.wg_pubkey_b64);
+
+        // 6. Durable per-peer PQ PSK store survives restart atomically
+        let mut psk_store = PersistedOverlayPskStore {
+            version: 1,
+            peers: std::collections::BTreeMap::new(),
+        };
+        let psk = [0x42u8; 32];
+        psk_store.peers.insert(
+            "peer-oci".to_string(),
+            PersistedPeerPsk {
+                node_id: "peer-oci".to_string(),
+                wg_pubkey: "peer-wg-pk".to_string(),
+                psk_hex: hex::encode(psk),
+                psk_epoch: 3,
+                kem_alg: KemAlgorithm::XWing768,
+                rotated_at_ms: 1_797_200_000_000,
+                confirmation_digest: wg_psk_confirmation_digest(&psk, 3),
+            },
+        );
+        save_overlay_psks_atomic(&dir, &psk_store).unwrap();
+        let loaded_psks = load_overlay_psks(&dir).unwrap();
+        assert_eq!(loaded_psks.peers["peer-oci"].psk_epoch, 3);
+        assert_eq!(loaded_psks.peers["peer-oci"].psk_bytes().unwrap(), psk);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

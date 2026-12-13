@@ -4025,7 +4025,7 @@ pub async fn spawn_node_daemon(cfg: NodeDaemonConfig) -> Result<SpawnedDaemonHan
         Some(format!("{}:{}", host_raw, cfg.overlay_wg_port))
     });
     let wg_priv_bytes = persisted_overlay_id.wg_privkey_bytes()?;
-    let local_overlay = mesh_overlay::LocalOverlayState::from_persisted(
+    let mut local_overlay = mesh_overlay::LocalOverlayState::from_persisted(
         persisted_overlay_id,
         cluster.group_id.clone(),
         org_ula_prefix,
@@ -4035,6 +4035,9 @@ pub async fn spawn_node_daemon(cfg: NodeDaemonConfig) -> Result<SpawnedDaemonHan
         cfg.stun_endpoint.clone(),
         cfg.overlay_static_peers.clone(),
     )?;
+    if let Ok(persisted_psks) = crate::storage::wireguard::load_overlay_psks(&cfg.data_dir) {
+        local_overlay.restore_persisted_psks(&persisted_psks, cfg.overlay_wg);
+    }
     let overlay_v6: std::net::Ipv6Addr = local_overlay.mesh_ipv6.parse()?;
     let overlay_v4: std::net::Ipv4Addr = local_overlay.mesh_ipv4.parse()?;
 
@@ -4118,10 +4121,10 @@ pub async fn spawn_node_daemon(cfg: NodeDaemonConfig) -> Result<SpawnedDaemonHan
                         pubkey,
                         allowed_ips,
                         endpoint: ep,
-                        preshared_key: None,
-                        psk_epoch: 0,
-                        kem_alg: None,
-                        rotated_at_ms: 0,
+                        preshared_key: local_overlay.psk_raw.get(nid).copied(),
+                        psk_epoch: local_overlay.psk_epochs.get(nid).copied().unwrap_or(0),
+                        kem_alg: local_overlay.psk_kem_algs.get(nid).copied(),
+                        rotated_at_ms: local_overlay.psk_rotated_at_ms.get(nid).copied().unwrap_or(0),
                     });
                 }
                 let st_snap = t.snapshot().interface_state;
