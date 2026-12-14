@@ -84,6 +84,9 @@ pub enum HostOpCode {
     MeshReleasePeripheralLease = 16,
     MeshSendDeviceFrame = 17,
     MeshRecvDeviceFrame = 18,
+    /// Capability-negotiated live WireGuard PQ overlay & embedded node status
+    /// (advertised in `abi_capabilities` as `"nxhb.v1.mesh_overlay"`).
+    MeshOverlayStatus = 19,
 }
 
 impl HostOpCode {
@@ -107,9 +110,20 @@ impl HostOpCode {
             16 => Some(Self::MeshReleasePeripheralLease),
             17 => Some(Self::MeshSendDeviceFrame),
             18 => Some(Self::MeshRecvDeviceFrame),
+            19 => Some(Self::MeshOverlayStatus),
             _ => None,
         }
     }
+}
+
+/// Explicit capability negotiation list for NXHB v1 hosts (preserving the exact 24-byte
+/// `NexusHostFrameHeader` while letting hosts discover optional extensions cleanly).
+pub fn advertised_abi_capabilities() -> Vec<&'static str> {
+    #[allow(unused_mut)]
+    let mut caps = vec!["nxhb.v1.core", "nxhb.v1.vault", "nxhb.v1.mesh_devices"];
+    #[cfg(feature = "net-vpn")]
+    caps.push("nxhb.v1.mesh_overlay");
+    caps
 }
 
 #[repr(u32)]
@@ -565,10 +579,25 @@ struct HostSession {
     vault_keys: RwLock<BTreeMap<String, ClientKemSecretKey>>,
     /// Dedicated lazily-created Tokio runtime for synchronous C-ABI / JNI / Swift mesh client calls.
     mesh_rt: std::sync::Mutex<Option<tokio::runtime::Runtime>>,
+    /// Stage 4: Embedded authoritative `NexusNodeDaemon` (real OpenRaft learner + local persistent
+    /// `NexusDb` + PQ-WireGuard `LiveWgTunnel` + shared `HardwareRegistry`), managed exclusively by Rust.
+    embedded_daemon: std::sync::Mutex<Option<crate::daemon::SpawnedDaemonHandle>>,
 }
 
 impl Drop for HostSession {
     fn drop(&mut self) {
+        let daemon = self
+            .embedded_daemon
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        if let Some(d) = daemon {
+            if let Ok(guard) = self.mesh_rt.lock() {
+                if let Some(ref rt) = *guard {
+                    rt.block_on(d.shutdown());
+                }
+            }
+        }
         if let Ok(mut guard) = self.mesh_rt.lock() {
             if let Some(rt) = guard.take() {
                 // Safe even if `nexus_host_shutdown` is invoked from inside another Tokio runtime!
@@ -732,6 +761,7 @@ pub fn dispatch_host_binary_frame(handle_id: u64, req_frame: &[u8]) -> Vec<u8> {
             let body = serde_json::to_vec(&json!({
                 "ok": true,
                 "abi_version": NEXUS_HOST_ABI_VERSION,
+                "abi_capabilities": advertised_abi_capabilities(),
                 "handle_id": session.handle_id,
                 "app_id": session.config.app_id,
                 "profile": crate::runtime::CapabilityRegistry::active_profile(),
@@ -743,7 +773,12 @@ pub fn dispatch_host_binary_frame(handle_id: u64, req_frame: &[u8]) -> Vec<u8> {
             let resp = session
                 .hardware
                 .dispatch_authorized(&session.capabilities, "platform.capabilities", &json!({}));
-            let body = serde_json::to_vec(&resp).unwrap_or_default();
+            let mut val = serde_json::to_value(&resp).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("abi_version".into(), json!(NEXUS_HOST_ABI_VERSION));
+                obj.insert("abi_capabilities".into(), json!(advertised_abi_capabilities()));
+            }
+            let body = serde_json::to_vec(&val).unwrap_or_default();
             encode_host_frame(
                 opcode,
                 hw_status_to_abi(resp.status),
@@ -1602,7 +1637,365 @@ pub fn dispatch_host_binary_frame(handle_id: u64, req_frame: &[u8]) -> Vec<u8> {
                 }
             }
         }
+        HostOpCode::MeshOverlayStatus => {
+            #[cfg(not(feature = "net-vpn"))]
+            {
+                let body = serde_json::to_vec(&json!({
+                    "error": "MeshOverlayStatus requires net-vpn capability (not compiled in this build)",
+                    "abi_capabilities": advertised_abi_capabilities(),
+                }))
+                .unwrap_or_default();
+                return encode_host_frame(
+                    opcode,
+                    HostAbiStatus::UnsupportedOnOs,
+                    hdr.req_id,
+                    HOST_FLAG_JSON,
+                    &body,
+                );
+            }
+            #[cfg(feature = "net-vpn")]
+            {
+                let status_val = embedded_mesh_overlay_status_json(&session);
+                let body = serde_json::to_vec(&status_val).unwrap_or_default();
+                encode_host_frame(opcode, HostAbiStatus::Ok, hdr.req_id, HOST_FLAG_JSON, &body)
+            }
+        }
     }
+}
+
+/// Configuration for spawning a genuine embedded `NexusNodeDaemon` (non-voting OpenRaft learner
+/// + local persistent `NexusDb` + PQ-WireGuard `LiveWgTunnel` + shared `HardwareRegistry`) inside
+/// a mobile/native host process via Rust FFI/JNI.
+#[derive(Debug, Clone, Deserialize)]
+pub struct EmbeddedMeshNodeConfig {
+    pub node_id: String,
+    pub cluster_file: String,
+    pub data_dir: String,
+    #[serde(default = "default_mobile_region")]
+    pub region: String,
+    #[serde(default = "default_mobile_cpu")]
+    pub cpu_cores: u32,
+    #[serde(default = "default_mobile_ram")]
+    pub ram_mb: u64,
+    pub tls_cert_path: Option<String>,
+    pub tls_key_path: Option<String>,
+    pub tls_ca_path: Option<String>,
+    #[serde(default = "default_wg_port")]
+    pub overlay_wg_port: u16,
+    #[serde(default = "default_wg_if")]
+    pub overlay_wg_interface: String,
+    #[serde(default)]
+    pub overlay_static_peers: BTreeMap<String, String>,
+    pub overlay_relay_peer: Option<String>,
+    pub stun_server: Option<String>,
+    #[serde(default)]
+    pub initial_resource_labels: BTreeMap<String, String>,
+}
+
+fn default_mobile_region() -> String {
+    "mobile-android".to_string()
+}
+fn default_mobile_cpu() -> u32 {
+    8
+}
+fn default_mobile_ram() -> u64 {
+    6144
+}
+fn default_wg_port() -> u16 {
+    crate::storage::wg_dataplane::WG_DEFAULT_UDP_PORT
+}
+fn default_wg_if() -> String {
+    "tun0".to_string()
+}
+
+/// Request payload for `prepare_embedded_overlay_identity`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PrepareOverlayIdentityRequest {
+    pub node_id: String,
+    pub org_id: String,
+    pub group_id: String,
+    pub data_dir: String,
+    pub overlay_ula_prefix: Option<String>,
+    #[serde(default)]
+    pub occupied_ipv4: Vec<String>,
+}
+
+/// Initialize or fail-closed load the mobile node's persistent Ed25519 identity + X25519/X-Wing-768
+/// `overlay_identity.json` BEFORE Android constructs `VpnService.Builder` (so Kotlin knows the
+/// exact local IPv4 `/32`, RFC 4193 `/48` IPv6 ULA `/128`, and WG pubkey without owning any keys!).
+pub fn prepare_embedded_overlay_identity(req_json: &[u8]) -> Result<Value, String> {
+    let req: PrepareOverlayIdentityRequest =
+        serde_json::from_slice(req_json).map_err(|e| format!("Invalid prepare config JSON: {}", e))?;
+    let data_dir = std::path::PathBuf::from(&req.data_dir);
+    std::fs::create_dir_all(&data_dir).map_err(|e| format!("Failed creating data_dir: {}", e))?;
+
+    // 1. Load or create persistent Ed25519 node identity (`<data_dir>/identity.json`) first
+    //    so `overlay_identity.json` is cryptographically bound to this node's Ed25519 pubkey!
+    let id_path = data_dir.join("identity.json");
+    let node_ed25519_pubkey = if id_path.exists() {
+        let raw = std::fs::read(&id_path).map_err(|e| format!("Failed reading identity.json: {}", e))?;
+        let parsed: crate::security::NodeLocalIdentity =
+            serde_json::from_slice(&raw).map_err(|e| format!("Corrupt identity.json: {}", e))?;
+        parsed.ed25519_pubkey
+    } else {
+        let pub_path = data_dir.join("node.pub.json");
+        let (local, _pub) = crate::security::init_node_identity(
+            &data_dir,
+            &req.node_id,
+            &req.org_id,
+            "127.0.0.1:7443",
+            "127.0.0.1:8443",
+            Some(&pub_path),
+        )
+        .map_err(|e| format!("init_node_identity failed: {}", e))?;
+        local.ed25519_pubkey
+    };
+
+    // 2. Load or create persistent X25519 + X-Wing-768 overlay identity (`<data_dir>/overlay_identity.json`)
+    let ov_id = crate::storage::wireguard::load_or_init_overlay_identity(
+        &data_dir,
+        &req.node_id,
+        &req.org_id,
+        &node_ed25519_pubkey,
+        None,
+        crate::security::KemAlgorithm::XWing768,
+    )
+    .map_err(|e| format!("load_or_init_overlay_identity failed: {}", e))?;
+
+    let ula_prefix = req
+        .overlay_ula_prefix
+        .as_deref()
+        .and_then(|s| crate::storage::wireguard::parse_ula_prefix_48(s).ok())
+        .unwrap_or_else(crate::storage::wireguard::generate_rfc4193_org_ula_prefix);
+    let occupied: std::collections::BTreeSet<std::net::Ipv4Addr> = req
+        .occupied_ipv4
+        .iter()
+        .filter_map(|s| s.parse().ok())
+        .collect();
+    let ipv4 = crate::storage::wireguard::allocate_collision_free_mesh_ipv4(
+        &ov_id.wg_pubkey_b64,
+        &occupied,
+    )
+    .map_err(|e| format!("allocate_collision_free_mesh_ipv4 failed: {}", e))?;
+    let ipv6 = crate::storage::wireguard::derive_org_mesh_ipv6(
+        &ula_prefix,
+        &req.group_id,
+        &ov_id.wg_pubkey_b64,
+    );
+
+    Ok(json!({
+        "ok": true,
+        "node_id": req.node_id,
+        "org_id": req.org_id,
+        "group_id": req.group_id,
+        "ed25519_pubkey": node_ed25519_pubkey,
+        "wg_pubkey": ov_id.wg_pubkey_b64,
+        "pq_kem_alg": format!("{:?}", ov_id.pq_kem_alg),
+        "pq_kem_pubkey_b64": ov_id.pq_kem_pk_b64,
+        "overlay_ipv4": ipv4.to_string(),
+        "overlay_ipv6": ipv6.to_string(),
+    }))
+}
+
+#[cfg(feature = "net-vpn")]
+fn embedded_mesh_overlay_status_json(session: &HostSession) -> Value {
+    let guard = match session.embedded_daemon.lock() {
+        Ok(g) => g,
+        Err(_) => return json!({ "running": false, "error": "embedded_daemon lock poisoned" }),
+    };
+    let Some(ref handle) = *guard else {
+        return json!({ "running": false, "abi_capabilities": advertised_abi_capabilities() });
+    };
+    let st = &handle.state;
+    let dp = st
+        .wg_tunnel
+        .read()
+        .ok()
+        .and_then(|g| g.as_ref().map(|t| t.snapshot()));
+    let metrics = st.openraft.raft.metrics().borrow().clone();
+    let voters: Vec<u64> = metrics.membership_config.voter_ids().collect();
+    let is_voter = voters.contains(&st.raft_node_id);
+    let (wal_term, wal_lsn) = st.nexus_db.wal_head().unwrap_or((0, 0));
+    let dyn_labels = st
+        .dynamic_resource_labels
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    json!({
+        "running": true,
+        "node_id": st.node_id,
+        "api_url": handle.api_url,
+        "raft_node_id": st.raft_node_id,
+        "raft_role": if is_voter { "voter" } else { "learner" },
+        "raft_term": metrics.current_term,
+        "raft_leader": metrics.current_leader,
+        "raft_last_applied": metrics.last_applied.map(|id| id.index).unwrap_or(0),
+        "nexus_db_wal_term": wal_term,
+        "nexus_db_wal_lsn": wal_lsn,
+        "dynamic_resource_labels": dyn_labels,
+        "live_dataplane": dp,
+    })
+}
+
+/// Start (or cleanly restart) the genuine embedded `NexusNodeDaemon` inside `handle_id` with
+/// OS-provided external TUN fd + mandatory `VpnService.protect(udpFd)` hook.
+#[cfg(feature = "net-vpn")]
+pub fn start_embedded_mesh_node(
+    handle_id: u64,
+    cfg_json: &[u8],
+    external_tun: crate::storage::wg_dataplane::ExternalTunConfig,
+) -> Result<Value, String> {
+    let session = sessions_map()
+        .read()
+        .map_err(|_| "Host session registry lock poisoned".to_string())?
+        .get(&handle_id)
+        .cloned()
+        .ok_or_else(|| "Invalid host session handle".to_string())?;
+
+    let req: EmbeddedMeshNodeConfig =
+        serde_json::from_slice(cfg_json).map_err(|e| format!("Invalid mesh node config: {}", e))?;
+
+    // Stop any previously running embedded daemon idempotently before starting a fresh one.
+    let _ = stop_embedded_mesh_node(handle_id);
+
+    let mut cfg = crate::daemon::NodeDaemonConfig::minimal(
+        req.node_id.clone(),
+        std::path::PathBuf::from(&req.cluster_file),
+        std::path::PathBuf::from(&req.data_dir),
+    );
+    cfg.region = req.region;
+    cfg.cpu_cores = req.cpu_cores.max(1);
+    cfg.ram_mb = req.ram_mb.max(512);
+    cfg.overlay_wg = true;
+    cfg.overlay_wg_port = req.overlay_wg_port;
+    cfg.overlay_wg_interface = req.overlay_wg_interface;
+    cfg.overlay_static_peers = req.overlay_static_peers;
+    cfg.overlay_relay = false; // Mobile devices are never public relays
+    cfg.overlay_relay_peer = req.overlay_relay_peer;
+    cfg.stun_server = req.stun_server;
+    cfg.node_labels = req.initial_resource_labels.clone();
+    cfg.node_labels
+        .entry("device_class".into())
+        .or_insert_with(|| "mobile".into());
+    cfg.external_tun = Some(external_tun);
+    cfg.shared_hardware = Some(session.hardware.clone());
+
+    if let (Some(cert_p), Some(key_p)) = (req.tls_cert_path.as_ref(), req.tls_key_path.as_ref()) {
+        cfg.tls_cert_pem = Some(
+            std::fs::read(cert_p).map_err(|e| format!("Failed reading tls_cert_path '{}': {}", cert_p, e))?,
+        );
+        cfg.tls_key_pem = Some(
+            std::fs::read(key_p).map_err(|e| format!("Failed reading tls_key_path '{}': {}", key_p, e))?,
+        );
+    }
+    if let Some(ca_p) = req.tls_ca_path.as_ref() {
+        cfg.tls_ca_pem = Some(
+            std::fs::read(ca_p).map_err(|e| format!("Failed reading tls_ca_path '{}': {}", ca_p, e))?,
+        );
+    }
+    if cfg.tls_cert_pem.is_none() || cfg.tls_key_pem.is_none() {
+        return Err("TLS certificate and key paths are required (fail-closed TLS 1.3)".into());
+    }
+
+    let initial_labels = req.initial_resource_labels;
+    let spawned = session
+        .run_mesh_future(async move { crate::daemon::spawn_node_daemon(cfg).await })?
+        .map_err(|e| format!("spawn_node_daemon failed: {}", e))?;
+
+    if !initial_labels.is_empty() {
+        spawned.state.update_dynamic_resource_labels(initial_labels);
+    }
+    let ov_info = spawned
+        .state
+        .overlay
+        .read()
+        .map(|o| (o.mesh_ipv4.clone(), o.mesh_ipv6.clone(), o.wg_pubkey.clone()))
+        .unwrap_or_default();
+    let api_url = spawned.api_url.clone();
+    let node_id = spawned.state.node_id.clone();
+
+    if let Ok(mut guard) = session.embedded_daemon.lock() {
+        *guard = Some(spawned);
+    }
+
+    Ok(json!({
+        "ok": true,
+        "node_id": node_id,
+        "api_url": api_url,
+        "overlay_ipv4": ov_info.0,
+        "overlay_ipv6": ov_info.1,
+        "wg_pubkey": ov_info.2,
+    }))
+}
+
+/// Notify the embedded mobile node's WireGuard data plane of an OS network transition (Wi-Fi <-> 5G).
+#[cfg(feature = "net-vpn")]
+pub fn notify_embedded_network_changed(handle_id: u64) -> Result<(), String> {
+    let session = sessions_map()
+        .read()
+        .map_err(|_| "Host session registry lock poisoned".to_string())?
+        .get(&handle_id)
+        .cloned()
+        .ok_or_else(|| "Invalid host session handle".to_string())?;
+    let tunnel = session
+        .embedded_daemon
+        .lock()
+        .ok()
+        .and_then(|g| {
+            g.as_ref().and_then(|h| {
+                h.state
+                    .wg_tunnel
+                    .read()
+                    .ok()
+                    .and_then(|tg| tg.as_ref().cloned())
+            })
+        })
+        .ok_or_else(|| "No active WireGuard tunnel on host session".to_string())?;
+    tunnel
+        .on_network_changed()
+        .map_err(|e| format!("on_network_changed failed: {}", e))
+}
+
+/// Update dynamic Android OS/hardware constraints (battery, thermal, background restriction,
+/// permissions, active network interface) on the running embedded `NexusNodeDaemon`.
+pub fn update_embedded_mobile_resources(handle_id: u64, labels_json: &[u8]) -> Result<(), String> {
+    let session = sessions_map()
+        .read()
+        .map_err(|_| "Host session registry lock poisoned".to_string())?
+        .get(&handle_id)
+        .cloned()
+        .ok_or_else(|| "Invalid host session handle".to_string())?;
+    let map: BTreeMap<String, String> = serde_json::from_slice(labels_json)
+        .map_err(|e| format!("Invalid mobile resource labels JSON: {}", e))?;
+    if let Ok(guard) = session.embedded_daemon.lock() {
+        if let Some(ref handle) = *guard {
+            handle.state.update_dynamic_resource_labels(map);
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+/// Cleanly stop the embedded `NexusNodeDaemon` & WireGuard tunnel (called on `VpnService.onRevoke()`,
+/// `onDestroy()`, or user toggle). Idempotent on repeated calls.
+pub fn stop_embedded_mesh_node(handle_id: u64) -> Result<(), String> {
+    let session = sessions_map()
+        .read()
+        .map_err(|_| "Host session registry lock poisoned".to_string())?
+        .get(&handle_id)
+        .cloned()
+        .ok_or_else(|| "Invalid host session handle".to_string())?;
+    let daemon = session
+        .embedded_daemon
+        .lock()
+        .map_err(|_| "embedded_daemon lock poisoned".to_string())?
+        .take();
+    if let Some(d) = daemon {
+        let _ = session.run_mesh_future(async move {
+            d.shutdown().await;
+        });
+    }
+    Ok(())
 }
 
 /// Rust-native helper to initialize a host session directly (used by both FFI and tests).
@@ -1631,6 +2024,7 @@ pub fn init_host_session(cfg: HostInitConfig) -> Result<u64, String> {
         next_event_seq: AtomicU64::new(0),
         vault_keys: RwLock::new(BTreeMap::new()),
         mesh_rt: std::sync::Mutex::new(None),
+        embedded_daemon: std::sync::Mutex::new(None),
     });
     sessions_map()
         .write()

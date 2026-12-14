@@ -56,8 +56,8 @@ done
 mkdir -p "$JNI_OUT/arm64-v8a" "$JNI_OUT/x86_64"
 cd "$IO_ROOT"
 
-cargo rustc --release --no-default-features --features "core" --target aarch64-linux-android --lib --crate-type cdylib
-cargo rustc --release --no-default-features --features "core" --target x86_64-linux-android --lib --crate-type cdylib
+cargo rustc --release --no-default-features --features "core,net-vpn" --target aarch64-linux-android --lib --crate-type cdylib
+cargo rustc --release --no-default-features --features "core,net-vpn" --target x86_64-linux-android --lib --crate-type cdylib
 
 cp "$IO_ROOT/target/aarch64-linux-android/release/libnexus_io.so" "$JNI_OUT/arm64-v8a/libnexus_io.so"
 cp "$IO_ROOT/target/x86_64-linux-android/release/libnexus_io.so" "$JNI_OUT/x86_64/libnexus_io.so"

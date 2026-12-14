@@ -370,6 +370,12 @@ pub struct NodeDaemonConfig {
     pub stun_endpoint: Option<String>,
     /// Workstream 4: Optional KEM algorithm for WireGuard PQ PSK rotation (defaults to `XWing768`).
     pub overlay_pq_kem: crate::security::KemAlgorithm,
+    /// Stage 4: Optional OS-provided external TUN fd + socket-protection hooks (Android `VpnService`).
+    #[cfg(feature = "net-vpn")]
+    pub external_tun: Option<crate::storage::wg_dataplane::ExternalTunConfig>,
+    /// Stage 4: Optional pre-created `HardwareRegistry` (allows embedded mobile host to share
+    /// the registered Android JNI `PlatformAdapter` & `ConsentProvider` with `NexusNodeDaemon`).
+    pub shared_hardware: Option<Arc<crate::hardware::HardwareRegistry>>,
     /// Production Iroh/QUIC mutual-identity OpenRaft transport config (`storage-p2p`).
     #[cfg(feature = "storage-p2p")]
     pub iroh_transport: Option<DaemonIrohTransportConfig>,
@@ -417,6 +423,9 @@ impl NodeDaemonConfig {
             stun_server: None,
             stun_endpoint: None,
             overlay_pq_kem: crate::security::KemAlgorithm::XWing768,
+            #[cfg(feature = "net-vpn")]
+            external_tun: None,
+            shared_hardware: None,
             #[cfg(feature = "storage-p2p")]
             iroh_transport: None,
         }
@@ -684,6 +693,9 @@ pub struct DaemonState {
     pub peer_health: Arc<RwLock<BTreeMap<String, PeerHealthState>>>,
     /// Slice 3: Baseline local hardware resources (CPU + GPU + RAM + Storage + Green + Labels).
     pub base_local_resources: NodeResources,
+    /// Stage 4: Dynamic host/mobile runtime constraint labels (battery, thermal, background
+    /// restriction, OS permissions, network transport, model) merged live into `NodeResources.labels`.
+    pub dynamic_resource_labels: Arc<RwLock<BTreeMap<String, String>>>,
     /// Slice 3: Optional real HTTP AI inference provider URL hosted on/attached to this node.
     pub inference_endpoint: Option<String>,
     pub health_probe_interval_ms: u64,
@@ -783,10 +795,26 @@ impl DaemonState {
         ids
     }
 
-    /// Snapshot of this node's live 4D hardware resources adjusted for active host capacity holds.
+    /// Update dynamic host/mobile runtime constraints (battery, thermal state, background
+    /// restriction, OS permissions, active network interface) reflected in the resource fabric.
+    pub fn update_dynamic_resource_labels(&self, updates: BTreeMap<String, String>) {
+        if let Ok(mut guard) = self.dynamic_resource_labels.write() {
+            for (k, v) in updates {
+                guard.insert(k, v);
+            }
+        }
+    }
+
+    /// Snapshot of this node's live 4D hardware resources adjusted for active host capacity holds
+    /// and dynamic mobile/OS runtime constraints (battery, thermal, background restrictions).
     pub async fn current_node_resources(&self) -> NodeResources {
         let mut res = self.base_local_resources.clone();
         res.timestamp = chrono::Utc::now().timestamp();
+        if let Ok(dyn_labels) = self.dynamic_resource_labels.read() {
+            for (k, v) in dyn_labels.iter() {
+                res.labels.insert(k.clone(), v.clone());
+            }
+        }
         if let Ok(reserved) = self.host_guard.reserved_capacity_now().await {
             let avail_ram = self
                 .ram_mb
@@ -850,9 +878,34 @@ impl DaemonState {
     pub async fn signed_advertisement(&self) -> Result<NodeAdvertisement> {
         let now = now_ms();
         let reserved = self.host_guard.reserved_capacity_now().await?;
-        let avail_cpu = self.cpu_cores.saturating_sub(reserved.cpu_cores);
-        let avail_ram = self.ram_mb.saturating_sub(reserved.ram_mb);
         let local_res = self.current_node_resources().await;
+        // Reflect live mobile/OS constraints (thermal throttling, low battery, background
+        // execution restriction) directly in schedulable CPU capacity!
+        let thermal_throttled = local_res
+            .labels
+            .get("thermal_status")
+            .is_some_and(|t| matches!(t.as_str(), "severe" | "critical" | "emergency" | "shutdown"));
+        let bg_restricted = local_res
+            .labels
+            .get("background_restricted")
+            .is_some_and(|v| v == "true");
+        let low_unplugged_battery = local_res
+            .labels
+            .get("battery_pct")
+            .and_then(|v| v.parse::<u32>().ok())
+            .is_some_and(|pct| pct < 15)
+            && local_res
+                .labels
+                .get("battery_charging")
+                .map(|v| v != "true")
+                .unwrap_or(true);
+        let raw_avail_cpu = self.cpu_cores.saturating_sub(reserved.cpu_cores);
+        let avail_cpu = if thermal_throttled || bg_restricted || low_unplugged_battery {
+            0
+        } else {
+            raw_avail_cpu
+        };
+        let avail_ram = self.ram_mb.saturating_sub(reserved.ram_mb);
         let gpu_caps: Vec<GpuCapability> = local_res
             .gpus
             .iter()
@@ -4072,13 +4125,37 @@ pub async fn spawn_node_daemon(cfg: NodeDaemonConfig) -> Result<SpawnedDaemonHan
     // without regenerating identity, breaking diagnostics, or destabilizing OpenRaft!
     #[cfg(feature = "net-vpn")]
     let (wg_tunnel_opt, init_if_state) = if cfg.overlay_wg {
-        match crate::storage::wg_dataplane::LiveWgTunnel::start(
-            &cfg.overlay_wg_interface,
-            wg_priv_bytes,
-            overlay_v6,
-            overlay_v4,
-            cfg.overlay_wg_port,
-        ) {
+        let start_res = if let Some(ext_tun) = cfg.external_tun.clone() {
+            #[cfg(unix)]
+            {
+                // Stage 4: External Android VpnService TUN MUST fail closed if protect() or fd fails!
+                match crate::storage::wg_dataplane::LiveWgTunnel::start_with_external_tun(
+                    &cfg.overlay_wg_interface,
+                    wg_priv_bytes,
+                    overlay_v6,
+                    overlay_v4,
+                    cfg.overlay_wg_port,
+                    ext_tun,
+                ) {
+                    Ok(t) => Ok(t),
+                    Err(e) => return Err(e),
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = ext_tun;
+                Err(anyhow!("External TUN fd is only supported on Unix/Android targets"))
+            }
+        } else {
+            crate::storage::wg_dataplane::LiveWgTunnel::start(
+                &cfg.overlay_wg_interface,
+                wg_priv_bytes,
+                overlay_v6,
+                overlay_v4,
+                cfg.overlay_wg_port,
+            )
+        };
+        match start_res {
             Ok(t) => {
                 // Stage 3: Configure opt-in opaque relay, fallback relay peer, and shared-socket STUN!
                 t.set_relay_enabled(cfg.overlay_relay);
@@ -4550,6 +4627,7 @@ pub async fn spawn_node_daemon(cfg: NodeDaemonConfig) -> Result<SpawnedDaemonHan
         dynamic_nodes: Arc::new(RwLock::new(BTreeMap::new())),
         peer_health: Arc::new(RwLock::new(BTreeMap::new())),
         base_local_resources,
+        dynamic_resource_labels: Arc::new(RwLock::new(BTreeMap::new())),
         inference_endpoint: cfg.inference_endpoint,
         health_probe_interval_ms: cfg.health_probe_interval_ms.max(200),
         node_dead_timeout_ms: cfg.node_dead_timeout_ms.max(800),
@@ -4560,7 +4638,9 @@ pub async fn spawn_node_daemon(cfg: NodeDaemonConfig) -> Result<SpawnedDaemonHan
         overlay_interface_state: Arc::new(RwLock::new(init_if_state)),
         #[cfg(feature = "net-vpn")]
         wg_tunnel: Arc::new(RwLock::new(wg_tunnel_opt)),
-        hardware: Arc::new(crate::hardware::HardwareRegistry::new()),
+        hardware: cfg
+            .shared_hardware
+            .unwrap_or_else(|| Arc::new(crate::hardware::HardwareRegistry::new())),
         device_sessions: Arc::new(crate::hardware::fabric::LocalDeviceSessionManager::new()),
         shard_dbs: Arc::new(nexus_db_shards::ShardDbManager::new(
             cfg.data_dir.join("shards"),
@@ -4612,11 +4692,18 @@ pub async fn spawn_node_daemon(cfg: NodeDaemonConfig) -> Result<SpawnedDaemonHan
         tokio::spawn(async move {
             let mut published_wg_pub: Option<String> = None;
             let mut published_reflexive_ep: Option<String> = None;
+            let mut tick_count: u64 = 0;
             loop {
                 tokio::time::sleep(Duration::from_millis(500)).await;
+                tick_count = tick_count.wrapping_add(1);
                 let Some(st_ov) = st_ov_weak.upgrade() else {
                     break;
                 };
+                // Periodic NexusDb WAL / snapshot catch-up for followers and joining learners
+                // (ensures new or reconnecting mobile learners always sync actual app data!)
+                if tick_count % 4 == 0 {
+                    let _ = nexus_db_plane::sync_follower_nexus_db_once(&st_ov).await;
+                }
                 // Stage 3: Propagate live shared-socket RFC 5389 STUN reflexive endpoint into
                 // LocalOverlayState so OpenRaft `overlay_peers` stays current across NAT changes!
                 #[cfg(feature = "net-vpn")]

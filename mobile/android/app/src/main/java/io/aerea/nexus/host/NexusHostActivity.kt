@@ -26,6 +26,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.net.VpnService
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
@@ -63,11 +64,24 @@ object NexusNativeAbi {
         respBuf: ByteBuffer
     ): Int
     external fun hostShutdown(handle: Long): Int
+
+    // Stage 4: Narrow Android VpnService + Embedded Learner Node JNI hooks (Rust remains authoritative!)
+    external fun hostPrepareOverlayIdentity(configJson: ByteArray): ByteArray
+    external fun hostStartMeshNode(
+        handle: Long,
+        tunFd: Int,
+        vpnServiceObj: Any,
+        configJson: ByteArray
+    ): ByteArray
+    external fun hostNotifyNetworkChanged(handle: Long): Int
+    external fun hostUpdateMobileResources(handle: Long, labelsJson: ByteArray): Int
+    external fun hostStopMeshNode(handle: Long): Int
 }
 
 class NexusHostActivity : Activity() {
     companion object {
         private const val PERM_REQ_CODE = 4201
+        private const val VPN_REQ_CODE = 4202
         private const val NXHB_HEADER_SIZE = 24
         private const val NXHB_ABI_VERSION: Short = 1
         private const val NXHB_OP_PRESENT_NATIVE_UI: Short = 3
@@ -125,10 +139,24 @@ class NexusHostActivity : Activity() {
         intent.getStringExtra("mesh_key_id")?.let { initCfg.put("mesh_key_id", it) }
         intent.getStringExtra("mesh_privkey_b64")?.let { initCfg.put("mesh_privkey_b64", it) }
 
-        hostHandle = NexusNativeAbi.hostInit(initCfg.toString().toByteArray(Charsets.UTF_8))
+        hostHandle = NexusSharedHostRuntime.ensureInitialized(applicationContext)
         if (hostHandle > 0L) {
             NexusNativeAbi.hostRegisterAdapter(hostHandle, this)
             NexusNativeAbi.hostNotifyLifecycle(hostHandle, 0 /* LAUNCHING */)
+        }
+
+        // Handle explicit VPN consent or identity preparation when launched with mesh config
+        val actionMode = intent.getStringExtra("nexus_mesh_action")
+        if (actionMode == "prepare_identity") {
+            startService(Intent(this, NexusVpnService::class.java).apply {
+                action = NexusVpnService.ACTION_PREPARE_IDENTITY
+            })
+        } else if (actionMode == "stop_vpn") {
+            startService(Intent(this, NexusVpnService::class.java).apply {
+                action = NexusVpnService.ACTION_STOP
+            })
+        } else if (actionMode == "start_vpn" || java.io.File(filesDir, "nexus-mesh/mesh-config.json").exists()) {
+            requestMeshVpnConsentAndStart()
         }
 
         val abiVer = NexusNativeAbi.hostAbiVersion()
@@ -325,11 +353,39 @@ class NexusHostActivity : Activity() {
         super.onPause()
     }
 
+    private fun requestMeshVpnConsentAndStart() {
+        val prep = VpnService.prepare(this)
+        if (prep != null) {
+            @Suppress("DEPRECATION")
+            startActivityForResult(prep, VPN_REQ_CODE)
+        } else {
+            ContextCompat.startForegroundService(
+                this,
+                Intent(this, NexusVpnService::class.java).apply {
+                    action = NexusVpnService.ACTION_START
+                }
+            )
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == VPN_REQ_CODE && resultCode == RESULT_OK) {
+            ContextCompat.startForegroundService(
+                this,
+                Intent(this, NexusVpnService::class.java).apply {
+                    action = NexusVpnService.ACTION_START
+                }
+            )
+        }
+    }
+
     override fun onDestroy() {
         workerThread.quitSafely()
         if (hostHandle > 0L) {
             NexusNativeAbi.hostNotifyLifecycle(hostHandle, 4 /* TERMINATING */)
-            NexusNativeAbi.hostShutdown(hostHandle)
+            // Keep shared HostSession alive while NexusVpnService owns the background mesh daemon.
             hostHandle = 0L
         }
         super.onDestroy()

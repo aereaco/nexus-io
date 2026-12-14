@@ -40,6 +40,10 @@ extern "C" {
 #define NEXUS_HOST_OP_MESH_RELEASE_PERIPHERAL_LEASE 16
 #define NEXUS_HOST_OP_MESH_SEND_DEVICE_FRAME        17
 #define NEXUS_HOST_OP_MESH_RECV_DEVICE_FRAME        18
+/* Optional capability-negotiated overlay opcode (advertised in Ping/PlatformCapabilities
+ * `abi_capabilities` as `"nxhb.v1.mesh_overlay"` when compiled with `net-vpn`; preserves
+ * 100% backward compatibility with the 24-byte NXHB v1 frame header). */
+#define NEXUS_HOST_OP_MESH_OVERLAY_STATUS           19
 
 /* AppLifecycleState */
 #define NEXUS_LIFECYCLE_LAUNCHING   0

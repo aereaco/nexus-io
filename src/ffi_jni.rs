@@ -20,12 +20,13 @@ use once_cell::sync::OnceCell;
 use std::collections::BTreeMap;
 use std::ffi::{c_void, CString};
 use std::os::raw::c_char;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::ffi::{
     dispatch_host_binary_frame, nexus_host_abi_version, nexus_host_init,
-    nexus_host_notify_lifecycle, nexus_host_register_adapter, nexus_host_shutdown, HostAbiStatus,
-    NexusPlatformAdapterVTable, NEXUS_HOST_ABI_VERSION,
+    nexus_host_notify_lifecycle, nexus_host_register_adapter, nexus_host_shutdown,
+    prepare_embedded_overlay_identity, stop_embedded_mesh_node, update_embedded_mobile_resources,
+    HostAbiStatus, NexusPlatformAdapterVTable, NEXUS_HOST_ABI_VERSION,
 };
 
 pub type JBoolean = u8;
@@ -47,6 +48,7 @@ pub const JNI_SLOT_DELETE_LOCAL_REF: usize = 23;
 pub const JNI_SLOT_GET_OBJECT_CLASS: usize = 31;
 pub const JNI_SLOT_GET_METHOD_ID: usize = 33;
 pub const JNI_SLOT_CALL_OBJECT_METHOD_A: usize = 36;
+pub const JNI_SLOT_CALL_BOOLEAN_METHOD_A: usize = 39;
 pub const JNI_SLOT_CALL_INT_METHOD_A: usize = 51;
 pub const JNI_SLOT_NEW_STRING_UTF: usize = 167;
 pub const JNI_SLOT_GET_ARRAY_LENGTH: usize = 171;
@@ -97,6 +99,12 @@ type CallObjectMethodAFn = unsafe extern "system" fn(
     method_id: JMethodId,
     args: *const JValue,
 ) -> JObject;
+type CallBooleanMethodAFn = unsafe extern "system" fn(
+    env: JniEnvPtr,
+    obj: JObject,
+    method_id: JMethodId,
+    args: *const JValue,
+) -> JBoolean;
 type CallIntMethodAFn = unsafe extern "system" fn(
     env: JniEnvPtr,
     obj: JObject,
@@ -641,4 +649,254 @@ pub unsafe extern "system" fn Java_io_aerea_nexus_host_NexusNativeAbi_hostShutdo
         }
     }
     rc
+}
+
+// =============================================================================
+// Stage 4: Android VpnService (`protect` + Dynamic Routes) & Embedded Learner Node
+// =============================================================================
+
+#[cfg(feature = "net-vpn")]
+struct JniVpnServiceBridge {
+    vm: JavaVmPtr,
+    global_vpn: JObject,
+    m_protect: JMethodId,
+    m_reconfigure_routes: Option<JMethodId>,
+}
+
+#[cfg(feature = "net-vpn")]
+unsafe impl Send for JniVpnServiceBridge {}
+#[cfg(feature = "net-vpn")]
+unsafe impl Sync for JniVpnServiceBridge {}
+
+#[cfg(feature = "net-vpn")]
+impl Drop for JniVpnServiceBridge {
+    fn drop(&mut self) {
+        unsafe {
+            if let Some(env) = attach_env(self.vm) {
+                if let Some(del_ptr) = jni_slot(env, JNI_SLOT_DELETE_GLOBAL_REF) {
+                    let del: DeleteGlobalRefFn = std::mem::transmute(del_ptr);
+                    del(env, self.global_vpn);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "net-vpn")]
+impl JniVpnServiceBridge {
+    fn protect_udp_fd(&self, fd: i32) -> anyhow::Result<()> {
+        unsafe {
+            let env = attach_env(self.vm)
+                .ok_or_else(|| anyhow::anyhow!("JNI attach_env failed during VpnService.protect"))?;
+            let call_bool: CallBooleanMethodAFn = std::mem::transmute(
+                jni_slot(env, JNI_SLOT_CALL_BOOLEAN_METHOD_A)
+                    .ok_or_else(|| anyhow::anyhow!("Missing JNI CallBooleanMethodA slot"))?,
+            );
+            let args = [JValue { i: fd as JInt }];
+            let ok = call_bool(env, self.global_vpn, self.m_protect, args.as_ptr());
+            if clear_exception_if_any(env) {
+                anyhow::bail!("Java exception thrown inside VpnService.protect({})", fd);
+            }
+            if ok == 0 {
+                anyhow::bail!("VpnService.protect({}) returned false", fd);
+            }
+            Ok(())
+        }
+    }
+
+    fn reconfigure_routes(&self, ips: &[std::net::IpAddr]) -> anyhow::Result<i32> {
+        let Some(mid) = self.m_reconfigure_routes else {
+            anyhow::bail!("reconfigureVpnRoutes(String) not present on VpnService");
+        };
+        let ip_list: Vec<String> = ips.iter().map(|ip| ip.to_string()).collect();
+        let json_str = serde_json::to_string(&ip_list)?;
+        unsafe {
+            let env = attach_env(self.vm)
+                .ok_or_else(|| anyhow::anyhow!("JNI attach_env failed during reconfigureVpnRoutes"))?;
+            let call_int: CallIntMethodAFn = std::mem::transmute(
+                jni_slot(env, JNI_SLOT_CALL_INT_METHOD_A)
+                    .ok_or_else(|| anyhow::anyhow!("Missing JNI CallIntMethodA slot"))?,
+            );
+            let Some(jstr) = make_jstring(env, &json_str) else {
+                anyhow::bail!("Failed creating JNI string for dynamic route list");
+            };
+            let args = [JValue { l: jstr }];
+            let new_fd = call_int(env, self.global_vpn, mid, args.as_ptr());
+            delete_local_ref(env, jstr);
+            if clear_exception_if_any(env) {
+                anyhow::bail!("Java exception thrown inside reconfigureVpnRoutes");
+            }
+            if new_fd < 0 {
+                anyhow::bail!("reconfigureVpnRoutes returned invalid fd {}", new_fd);
+            }
+            Ok(new_fd as i32)
+        }
+    }
+}
+
+/// `io.aerea.nexus.host.NexusNativeAbi.hostPrepareOverlayIdentity(configJson: ByteArray) -> ByteArray`
+#[no_mangle]
+pub unsafe extern "system" fn Java_io_aerea_nexus_host_NexusNativeAbi_hostPrepareOverlayIdentity(
+    env: JniEnvPtr,
+    _class: JClass,
+    config_json: JByteArray,
+) -> JByteArray {
+    let Some(cfg_bytes) = copy_from_jbyte_array(env, config_json) else {
+        return copy_to_jbyte_array(env, br#"{"ok":false,"error":"invalid configJson byte array"}"#);
+    };
+    let body = match prepare_embedded_overlay_identity(&cfg_bytes) {
+        Ok(v) => serde_json::to_vec(&v).unwrap_or_default(),
+        Err(e) => serde_json::to_vec(&serde_json::json!({ "ok": false, "error": e })).unwrap_or_default(),
+    };
+    copy_to_jbyte_array(env, &body)
+}
+
+/// `io.aerea.nexus.host.NexusNativeAbi.hostStartMeshNode(handle: Long, tunFd: Int, vpnServiceObj: Any, configJson: ByteArray) -> ByteArray`
+#[no_mangle]
+pub unsafe extern "system" fn Java_io_aerea_nexus_host_NexusNativeAbi_hostStartMeshNode(
+    env: JniEnvPtr,
+    _class: JClass,
+    handle: JLong,
+    tun_fd: JInt,
+    vpn_service_obj: JObject,
+    config_json: JByteArray,
+) -> JByteArray {
+    #[cfg(not(feature = "net-vpn"))]
+    {
+        let _ = (handle, tun_fd, vpn_service_obj, config_json);
+        return copy_to_jbyte_array(
+            env,
+            br#"{"ok":false,"error":"libnexus_io.so was compiled without net-vpn feature"}"#,
+        );
+    }
+    #[cfg(feature = "net-vpn")]
+    {
+        if handle <= 0 || vpn_service_obj.is_null() {
+            return copy_to_jbyte_array(
+                env,
+                br#"{"ok":false,"error":"invalid host handle or null VpnService object"}"#,
+            );
+        }
+        let Some(cfg_bytes) = copy_from_jbyte_array(env, config_json) else {
+            return copy_to_jbyte_array(env, br#"{"ok":false,"error":"invalid configJson"}"#);
+        };
+        let Some(get_vm_ptr) = jni_slot(env, JNI_SLOT_GET_JAVA_VM) else {
+            return copy_to_jbyte_array(env, br#"{"ok":false,"error":"JNI GetJavaVM missing"}"#);
+        };
+        let get_vm: GetJavaVmFn = std::mem::transmute(get_vm_ptr);
+        let mut vm: JavaVmPtr = std::ptr::null_mut();
+        if get_vm(env, &mut vm) != JNI_OK || vm.is_null() {
+            return copy_to_jbyte_array(env, br#"{"ok":false,"error":"JNI GetJavaVM failed"}"#);
+        }
+        let Some(new_gref_ptr) = jni_slot(env, JNI_SLOT_NEW_GLOBAL_REF) else {
+            return copy_to_jbyte_array(env, br#"{"ok":false,"error":"JNI NewGlobalRef missing"}"#);
+        };
+        let new_gref: NewGlobalRefFn = std::mem::transmute(new_gref_ptr);
+        let global_vpn = new_gref(env, vpn_service_obj);
+        if global_vpn.is_null() {
+            return copy_to_jbyte_array(env, br#"{"ok":false,"error":"JNI NewGlobalRef failed"}"#);
+        }
+        let Some(get_cls_ptr) = jni_slot(env, JNI_SLOT_GET_OBJECT_CLASS) else {
+            return copy_to_jbyte_array(env, br#"{"ok":false,"error":"JNI GetObjectClass missing"}"#);
+        };
+        let get_cls: GetObjectClassFn = std::mem::transmute(get_cls_ptr);
+        let clazz = get_cls(env, vpn_service_obj);
+        let m_protect = lookup_optional_method(env, clazz, "protect", "(I)Z");
+        let m_reconfig = lookup_optional_method(env, clazz, "reconfigureVpnRoutes", "(Ljava/lang/String;)I");
+        delete_local_ref(env, clazz);
+
+        let Some(m_protect) = m_protect else {
+            if let Some(del_ptr) = jni_slot(env, JNI_SLOT_DELETE_GLOBAL_REF) {
+                let del: DeleteGlobalRefFn = std::mem::transmute(del_ptr);
+                del(env, global_vpn);
+            }
+            return copy_to_jbyte_array(
+                env,
+                br#"{"ok":false,"error":"VpnService.protect(int) method not found via JNI -- failing closed"}"#,
+            );
+        };
+
+        let bridge = Arc::new(JniVpnServiceBridge {
+            vm,
+            global_vpn,
+            m_protect,
+            m_reconfigure_routes: m_reconfig,
+        });
+        let b_prot = bridge.clone();
+        let b_routes = bridge.clone();
+        let ext = crate::storage::wg_dataplane::ExternalTunConfig {
+            tun_fd: tun_fd as i32,
+            protect_socket: Arc::new(move |udp_fd| b_prot.protect_udp_fd(udp_fd)),
+            on_routes_changed: m_reconfig
+                .map(|_| Arc::new(move |ips: &[std::net::IpAddr]| b_routes.reconfigure_routes(ips))
+                    as crate::storage::wg_dataplane::RoutesChangedFn),
+        };
+        let body = match crate::ffi::start_embedded_mesh_node(handle as u64, &cfg_bytes, ext) {
+            Ok(v) => serde_json::to_vec(&v).unwrap_or_default(),
+            Err(e) => {
+                serde_json::to_vec(&serde_json::json!({ "ok": false, "error": e })).unwrap_or_default()
+            }
+        };
+        copy_to_jbyte_array(env, &body)
+    }
+}
+
+/// `io.aerea.nexus.host.NexusNativeAbi.hostNotifyNetworkChanged(handle: Long) -> Int`
+#[no_mangle]
+pub unsafe extern "system" fn Java_io_aerea_nexus_host_NexusNativeAbi_hostNotifyNetworkChanged(
+    _env: JniEnvPtr,
+    _class: JClass,
+    handle: JLong,
+) -> JInt {
+    #[cfg(not(feature = "net-vpn"))]
+    {
+        let _ = handle;
+        return HostAbiStatus::UnsupportedOnOs as JInt;
+    }
+    #[cfg(feature = "net-vpn")]
+    {
+        if handle <= 0 {
+            return HostAbiStatus::InvalidHandle as JInt;
+        }
+        match crate::ffi::notify_embedded_network_changed(handle as u64) {
+            Ok(()) => HostAbiStatus::Ok as JInt,
+            Err(_) => HostAbiStatus::InternalError as JInt,
+        }
+    }
+}
+
+/// `io.aerea.nexus.host.NexusNativeAbi.hostUpdateMobileResources(handle: Long, labelsJson: ByteArray) -> Int`
+#[no_mangle]
+pub unsafe extern "system" fn Java_io_aerea_nexus_host_NexusNativeAbi_hostUpdateMobileResources(
+    env: JniEnvPtr,
+    _class: JClass,
+    handle: JLong,
+    labels_json: JByteArray,
+) -> JInt {
+    if handle <= 0 {
+        return HostAbiStatus::InvalidHandle as JInt;
+    }
+    let Some(bytes) = copy_from_jbyte_array(env, labels_json) else {
+        return HostAbiStatus::InvalidPayload as JInt;
+    };
+    match update_embedded_mobile_resources(handle as u64, &bytes) {
+        Ok(()) => HostAbiStatus::Ok as JInt,
+        Err(_) => HostAbiStatus::InvalidPayload as JInt,
+    }
+}
+
+/// `io.aerea.nexus.host.NexusNativeAbi.hostStopMeshNode(handle: Long) -> Int`
+#[no_mangle]
+pub unsafe extern "system" fn Java_io_aerea_nexus_host_NexusNativeAbi_hostStopMeshNode(
+    _env: JniEnvPtr,
+    _class: JClass,
+    handle: JLong,
+) -> JInt {
+    if handle <= 0 {
+        return HostAbiStatus::InvalidHandle as JInt;
+    }
+    match stop_embedded_mesh_node(handle as u64) {
+        Ok(()) => HostAbiStatus::Ok as JInt,
+        Err(_) => HostAbiStatus::InternalError as JInt,
+    }
 }

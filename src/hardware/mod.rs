@@ -746,6 +746,12 @@ pub struct HardwareRegistry {
     platform_adapter: RwLock<Arc<dyn platform::PlatformAdapter>>,
 }
 
+impl std::fmt::Debug for HardwareRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HardwareRegistry").finish_non_exhaustive()
+    }
+}
+
 static GLOBAL_HW_REGISTRY: OnceLock<Arc<HardwareRegistry>> = OnceLock::new();
 
 impl HardwareRegistry {

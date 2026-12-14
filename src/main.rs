@@ -166,6 +166,11 @@ fn run_node_join_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         None => derive_default_raft_addr(&node_pub.mesh_addr)?,
     };
     let promote_voter = args.iter().any(|a| a == "--promote-voter");
+    let overlay_wg_pubkey = parse_flag_value(args, "", "--overlay-wg-pubkey");
+    let overlay_ipv4 = parse_flag_value(args, "", "--overlay-ipv4");
+    let overlay_ipv6 = parse_flag_value(args, "", "--overlay-ipv6");
+    let pq_kem_pubkey_b64 = parse_flag_value(args, "", "--pq-kem-pubkey");
+    let overlay_wg_endpoint = parse_flag_value(args, "", "--overlay-endpoint");
     let body = serde_json::json!({
         "node_id": node_pub.node_id,
         "identity_id": node_pub.identity_id,
@@ -175,7 +180,12 @@ fn run_node_join_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         "api_addr": node_pub.api_addr,
         "ed25519_pubkey": node_pub.ed25519_pubkey,
         "iroh_endpoint_id": serde_json::Value::Null,
-        "promote_voter": promote_voter
+        "promote_voter": promote_voter,
+        "overlay_wg_pubkey": overlay_wg_pubkey,
+        "overlay_ipv4": overlay_ipv4,
+        "overlay_ipv6": overlay_ipv6,
+        "pq_kem_pubkey_b64": pq_kem_pubkey_b64,
+        "overlay_wg_endpoint": overlay_wg_endpoint,
     });
     let (status, json) =
         cli_api_json_signed("POST", &api, "/api/v1/cluster/join", Some(&body), &op, args)?;

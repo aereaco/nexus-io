@@ -439,15 +439,33 @@ pub async fn mesh_db_exec(req: &mut Request, depot: &mut Depot, res: &mut Respon
 
 /// Replicate a single raw binary `WalFrame` (`Bytes` — O(1) refcount share across peer tasks,
 /// ZERO per-peer payload copy, ZERO JSON/base64!) from the OpenRaft leader to all healthy peers.
-/// Waits for majority quorum acknowledgment before returning!
+///
+/// Quorum safety invariant (Stage 4):
+/// - Majority quorum (`required_voter_acks`) is strictly computed over committed OpenRaft **voters**
+///   only (`voter_ids`), NEVER non-voting learners (such as mobile nodes like `galaxy-a53`).
+/// - Non-voting learners still receive the zero-copy WAL frame in real time best-effort without
+///   ever blocking or jeopardizing voter consensus quorum when disconnected/sleeping.
 pub async fn replicate_wal_frame_to_quorum(st: &Arc<DaemonState>, frame: Bytes) -> Result<usize> {
     let all_nodes = st.all_known_nodes();
-    let total_nodes = all_nodes.len().max(1);
-    let required_acks = (total_nodes / 2) + 1; // Includes self (1 local durable commit already succeeded)
+    let voter_ids: std::collections::BTreeSet<u64> = st
+        .openraft
+        .raft
+        .metrics()
+        .borrow()
+        .membership_config
+        .voter_ids()
+        .collect();
+    let voter_count = if voter_ids.is_empty() {
+        all_nodes.len().max(1)
+    } else {
+        voter_ids.len()
+    };
+    let required_voter_acks = (voter_count / 2) + 1; // Includes self (1 local durable commit)
 
-    let mut acks = 1usize;
-    if total_nodes <= 1 {
-        return Ok(acks);
+    let mut voter_acks = 1usize;
+    let mut total_acks = 1usize;
+    if all_nodes.len() <= 1 {
+        return Ok(total_acks);
     }
 
     // Ensure genesis bootstrap keys are durably committed in OpenRaft `key_registry` before
@@ -457,21 +475,24 @@ pub async fn replicate_wal_frame_to_quorum(st: &Arc<DaemonState>, frame: Bytes) 
 
     let node_kid = st.current_node_key_id();
     let node_sk = st.current_privkey();
-    let mut join_set = tokio::task::JoinSet::new();
+    let mut voter_set = tokio::task::JoinSet::new();
+    let mut learner_set = tokio::task::JoinSet::new();
 
     for entry in all_nodes {
         if entry.node_id == st.node_id {
             continue;
         }
+        let is_voter = voter_ids.is_empty() || voter_ids.contains(&entry.raft_node_id);
         let frame_share = frame.clone(); // O(1) atomic refcount bump — zero byte copy!
         let url = st.peer_api_url(&entry.api_addr);
         let kid = node_kid.clone();
         let sk = node_sk.clone();
         let tls = st.tls_client.clone();
         let nid = entry.node_id.clone();
-        join_set.spawn(async move {
+        let timeout_ms = if is_voter { 2500 } else { 800 };
+        let fut = async move {
             let res = tokio::time::timeout(
-                Duration::from_millis(2500),
+                Duration::from_millis(timeout_ms),
                 client::daemon_api_bytes_signed_tls(
                     "POST",
                     &url,
@@ -497,28 +518,50 @@ pub async fn replicate_wal_frame_to_quorum(st: &Arc<DaemonState>, frame: Bytes) 
                 Ok(Err(e)) => Err(anyhow!("Peer '{}' unreachable: {}", nid, e)),
                 Err(_) => Err(anyhow!("Peer '{}' WAL apply timeout", nid)),
             }
-        });
+        };
+        if is_voter {
+            voter_set.spawn(fut);
+        } else {
+            learner_set.spawn(fut);
+        }
     }
 
     let mut peer_errors = Vec::new();
-    while let Some(joined) = join_set.join_next().await {
+    while let Some(joined) = voter_set.join_next().await {
         match joined {
-            Ok(Ok(_)) => acks += 1,
+            Ok(Ok(_)) => {
+                voter_acks += 1;
+                total_acks += 1;
+            }
             Ok(Err(e)) => peer_errors.push(e.to_string()),
             Err(e) => peer_errors.push(format!("join error: {}", e)),
         }
     }
 
-    if acks < required_acks {
+    if voter_acks < required_voter_acks {
         anyhow::bail!(
-            "Nexus-DB replication quorum not reached: acks={} < required={} (total_nodes={}); peer_errors=[{}]",
-            acks,
-            required_acks,
-            total_nodes,
+            "Nexus-DB replication quorum not reached: voter_acks={} < required={} (voters={}); peer_errors=[{}]",
+            voter_acks,
+            required_voter_acks,
+            voter_count,
             peer_errors.join("; ")
         );
     }
-    Ok(acks)
+
+    // Best-effort bounded wait for online non-voting learners (e.g. mobile Galaxy A53) so live
+    // learners apply synchronously when reachable while disconnected learners never stall voters!
+    if !learner_set.is_empty() {
+        let _ = tokio::time::timeout(Duration::from_millis(250), async {
+            while let Some(joined) = learner_set.join_next().await {
+                if let Ok(Ok(_)) = joined {
+                    total_acks += 1;
+                }
+            }
+        })
+        .await;
+    }
+
+    Ok(total_acks)
 }
 
 /// Catch up a follower's local `NexusDb` from the current OpenRaft leader via raw binary WAL batch

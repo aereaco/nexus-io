@@ -1901,6 +1901,19 @@ pub struct ClusterJoinRequest {
     pub iroh_endpoint_id: Option<String>,
     #[serde(default)]
     pub promote_voter: bool,
+    /// Stage 4: Optional PQ-WireGuard overlay enrollment metadata so a dynamically joining
+    /// node (e.g. mobile learner `galaxy-a53`) is admitted into OpenRaft `overlay_peers` and
+    /// live `boringtun` tables BEFORE OpenRaft `add_learner` dials its overlay `raft_addr`!
+    #[serde(default)]
+    pub overlay_wg_pubkey: Option<String>,
+    #[serde(default)]
+    pub overlay_ipv4: Option<String>,
+    #[serde(default)]
+    pub overlay_ipv6: Option<String>,
+    #[serde(default)]
+    pub pq_kem_pubkey_b64: Option<String>,
+    #[serde(default)]
+    pub overlay_wg_endpoint: Option<String>,
 }
 
 #[handler]
@@ -1957,10 +1970,10 @@ pub async fn api_cluster_join(req: &mut Request, depot: &mut Depot, res: &mut Re
         api_addr: payload.api_addr.clone(),
         ed25519_pubkey: payload.ed25519_pubkey.clone(),
         iroh_endpoint_id: payload.iroh_endpoint_id.clone(),
-        overlay_wg_pubkey: None,
-        overlay_wg_endpoint: None,
-        overlay_ipv6: None,
-        overlay_ipv4: None,
+        overlay_wg_pubkey: payload.overlay_wg_pubkey.clone(),
+        overlay_wg_endpoint: payload.overlay_wg_endpoint.clone(),
+        overlay_ipv6: payload.overlay_ipv6.clone(),
+        overlay_ipv4: payload.overlay_ipv4.clone(),
     };
     st.register_dynamic_node(bootstrap_entry.clone());
 
@@ -1982,7 +1995,43 @@ pub async fn api_cluster_join(req: &mut Request, depot: &mut Depot, res: &mut Re
         })
         .await;
 
-    // 2. Add as OpenRaft learner (blocking=true so log catches up), and optionally promote to voter
+    // Stage 4: If WireGuard overlay metadata was supplied, commit `UpdateOverlayPeer` into
+    // OpenRaft BEFORE `add_learner` so all cluster nodes admit the joining peer into live
+    // `boringtun` tables immediately!
+    let has_overlay_join = if let (Some(wg_pk), Some(v4), Some(v6)) = (
+        payload.overlay_wg_pubkey.as_ref(),
+        payload.overlay_ipv4.as_ref(),
+        payload.overlay_ipv6.as_ref(),
+    ) {
+        let meta = crate::mesh::openraft_proto::OverlayPeerMetadata {
+            node_id: payload.node_id.clone(),
+            wg_pubkey: wg_pk.clone(),
+            mesh_ipv4: v4.clone(),
+            mesh_ipv6: v6.clone(),
+            pq_kem_alg: crate::security::KemAlgorithm::XWing768,
+            pq_kem_pubkey_b64: payload.pq_kem_pubkey_b64.clone().unwrap_or_default(),
+            public_endpoint: payload.overlay_wg_endpoint.clone(),
+            local_endpoint: payload.overlay_wg_endpoint.clone(),
+            nat_type: "mobile_nat".to_string(),
+            pq_posture: crate::storage::wireguard::WireGuardPqPosture::ClassicalOnly,
+            overlay_enabled: true,
+            updated_at_ms: now_ms(),
+        };
+        let _ = st
+            .openraft
+            .raft
+            .client_write(NexusRaftCommand::UpdateOverlayPeer { peer: meta })
+            .await;
+        #[cfg(feature = "net-vpn")]
+        crate::daemon::mesh_overlay::reconcile_live_wg_peers(&st);
+        true
+    } else {
+        false
+    };
+
+    // 2. Add as OpenRaft learner (non-blocking for dynamic overlay joins so OpenRaft streams
+    //    log/snapshot asynchronously as soon as the peer's WireGuard handshake completes!),
+    //    and optionally promote to voter.
     let raft_node = NexusRaftNode {
         node_id_str: payload.node_id.clone(),
         addr: payload.raft_addr.clone(),
@@ -1992,7 +2041,7 @@ pub async fn api_cluster_join(req: &mut Request, depot: &mut Depot, res: &mut Re
     if let Err(e) = st
         .openraft
         .raft
-        .add_learner(payload.raft_node_id, raft_node, true)
+        .add_learner(payload.raft_node_id, raft_node, !has_overlay_join)
         .await
     {
         res.status_code(StatusCode::BAD_GATEWAY);
