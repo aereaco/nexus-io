@@ -726,6 +726,10 @@ impl JniVpnServiceBridge {
             if clear_exception_if_any(env) {
                 anyhow::bail!("Java exception thrown inside reconfigureVpnRoutes");
             }
+            // `-2` is the explicit host sentinel meaning routes are already identical (no-op).
+            if new_fd == -2 {
+                return Ok(-2);
+            }
             if new_fd < 0 {
                 anyhow::bail!("reconfigureVpnRoutes returned invalid fd {}", new_fd);
             }

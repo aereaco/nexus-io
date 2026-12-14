@@ -1543,6 +1543,35 @@ impl LiveWgTunnel {
         Ok(rekeyed)
     }
 
+    /// Atomically upsert a batch of peers (e.g. initial cluster bootstrap) and reconcile OS/VPN
+    /// host routes ONCE with the complete peer set so external TUN hosts (Android `VpnService`)
+    /// never churn `tun0 -> tun1 -> tun2` one peer at a time during startup!
+    pub fn sync_peers_batch(&self, specs: Vec<engine::WgPeerSpec>) -> Result<()> {
+        let mut all_added = Vec::new();
+        let mut to_handshake = Vec::new();
+        let active_ips = {
+            let mut eng = self
+                .engine
+                .lock()
+                .map_err(|_| anyhow!("WgPacketEngine lock poisoned"))?;
+            for spec in specs {
+                let node_id = spec.node_id.clone();
+                all_added.extend_from_slice(&spec.allowed_ips);
+                if eng.upsert_peer(spec)? {
+                    to_handshake.push(node_id);
+                }
+            }
+            eng.all_active_peer_ips()
+        };
+        if !all_added.is_empty() || !active_ips.is_empty() {
+            self.reconcile_peer_host_routes(&all_added, &active_ips);
+        }
+        for node_id in to_handshake {
+            self.initiate_handshake(&node_id);
+        }
+        Ok(())
+    }
+
     pub fn remove_peer(&self, node_id: &str) -> bool {
         let (removed, active_ips) = self
             .engine
@@ -1668,7 +1697,9 @@ impl LiveWgTunnel {
             if *installed != desired {
                 #[cfg(unix)]
                 if let Ok(new_fd) = on_routes(&desired) {
-                    if self.replace_external_tun(new_fd).is_ok() {
+                    // `-2` is the host sentinel meaning "active TUN already has this exact route set;
+                    // keep the existing tun_fd open without bouncing the VPN interface".
+                    if new_fd == -2 || self.replace_external_tun(new_fd).is_ok() {
                         *installed = desired;
                     }
                 }

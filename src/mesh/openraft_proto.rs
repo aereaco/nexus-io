@@ -3134,6 +3134,13 @@ pub enum RaftWireResponse {
     AuthRejected { reason: String },
 }
 
+/// Binary wire framing magic for `SignedRaftEnvelope` (`NXRE` + v1) and `SignedRaftResponseEnvelope` (`NXRR` + v1).
+/// Eliminates `serde_json`'s ~3.8× `[u8]` integer-array expansion over WAN/mobile WireGuard links
+/// while remaining 100% backward-compatible with legacy JSON envelopes (`{...}`).
+const RAFT_REQ_WIRE_MAGIC: &[u8; 4] = b"NXRE";
+const RAFT_RESP_WIRE_MAGIC: &[u8; 4] = b"NXRR";
+const RAFT_WIRE_VERSION: u8 = 1;
+
 /// Every OpenRaft wire RPC is signed over its exact raw wire payload bytes (verify-before-parse)
 /// by the sender's enrolled Ed25519 node identity key.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3162,6 +3169,60 @@ impl SignedRaftEnvelope {
             rpc_bytes,
             signature_b64,
         })
+    }
+
+    /// Encode into compact binary wire format (`NXRE` v1) — zero JSON `[u8]` integer-array bloat.
+    pub fn encode_wire(&self) -> Result<Vec<u8>> {
+        let sig_bytes = self.signature_b64.as_bytes();
+        let sig_len = u16::try_from(sig_bytes.len())
+            .map_err(|_| anyhow!("Raft envelope signature exceeds u16::MAX"))?;
+        let rpc_len = u32::try_from(self.rpc_bytes.len())
+            .map_err(|_| anyhow!("Raft envelope payload exceeds u32::MAX"))?;
+        let mut out = Vec::with_capacity(4 + 1 + 8 + 2 + sig_bytes.len() + 4 + self.rpc_bytes.len());
+        out.extend_from_slice(RAFT_REQ_WIRE_MAGIC);
+        out.push(RAFT_WIRE_VERSION);
+        out.extend_from_slice(&self.sender_node_id.to_be_bytes());
+        out.extend_from_slice(&sig_len.to_be_bytes());
+        out.extend_from_slice(sig_bytes);
+        out.extend_from_slice(&rpc_len.to_be_bytes());
+        out.extend_from_slice(&self.rpc_bytes);
+        Ok(out)
+    }
+
+    /// Decode either compact binary `NXRE` v1 or legacy JSON `SignedRaftEnvelope`.
+    pub fn decode_wire(bytes: &[u8]) -> Result<Self> {
+        if bytes.starts_with(RAFT_REQ_WIRE_MAGIC) {
+            if bytes.len() < 4 + 1 + 8 + 2 + 4 {
+                anyhow::bail!("Truncated NXRE Raft request frame ({} bytes)", bytes.len());
+            }
+            if bytes[4] != RAFT_WIRE_VERSION {
+                anyhow::bail!("Unsupported NXRE Raft request version {}", bytes[4]);
+            }
+            let sender_node_id = u64::from_be_bytes(bytes[5..13].try_into()?);
+            let sig_len = u16::from_be_bytes(bytes[13..15].try_into()?) as usize;
+            let sig_end = 15 + sig_len;
+            if bytes.len() < sig_end + 4 {
+                anyhow::bail!("Truncated NXRE Raft signature field");
+            }
+            let signature_b64 = std::str::from_utf8(&bytes[15..sig_end])
+                .context("Non-UTF8 signature in NXRE frame")?
+                .to_string();
+            let rpc_len = u32::from_be_bytes(bytes[sig_end..sig_end + 4].try_into()?) as usize;
+            let rpc_start = sig_end + 4;
+            if rpc_start + rpc_len != bytes.len() {
+                anyhow::bail!(
+                    "NXRE Raft frame length mismatch: header declares {} payload bytes, got {}",
+                    rpc_len,
+                    bytes.len().saturating_sub(rpc_start)
+                );
+            }
+            return Ok(Self {
+                sender_node_id,
+                rpc_bytes: bytes[rpc_start..].to_vec(),
+                signature_b64,
+            });
+        }
+        Ok(serde_json::from_slice(bytes)?)
     }
 
     pub fn verify_and_decode(&self, enrolled_pubkey: &str) -> Result<RaftWireRpc> {
@@ -3204,6 +3265,60 @@ impl SignedRaftResponseEnvelope {
             resp_bytes,
             signature_b64,
         })
+    }
+
+    /// Encode into compact binary wire format (`NXRR` v1) — zero JSON `[u8]` integer-array bloat.
+    pub fn encode_wire(&self) -> Result<Vec<u8>> {
+        let sig_bytes = self.signature_b64.as_bytes();
+        let sig_len = u16::try_from(sig_bytes.len())
+            .map_err(|_| anyhow!("Raft response signature exceeds u16::MAX"))?;
+        let resp_len = u32::try_from(self.resp_bytes.len())
+            .map_err(|_| anyhow!("Raft response payload exceeds u32::MAX"))?;
+        let mut out = Vec::with_capacity(4 + 1 + 8 + 2 + sig_bytes.len() + 4 + self.resp_bytes.len());
+        out.extend_from_slice(RAFT_RESP_WIRE_MAGIC);
+        out.push(RAFT_WIRE_VERSION);
+        out.extend_from_slice(&self.responder_node_id.to_be_bytes());
+        out.extend_from_slice(&sig_len.to_be_bytes());
+        out.extend_from_slice(sig_bytes);
+        out.extend_from_slice(&resp_len.to_be_bytes());
+        out.extend_from_slice(&self.resp_bytes);
+        Ok(out)
+    }
+
+    /// Decode either compact binary `NXRR` v1 or legacy JSON `SignedRaftResponseEnvelope`.
+    pub fn decode_wire(bytes: &[u8]) -> Result<Self> {
+        if bytes.starts_with(RAFT_RESP_WIRE_MAGIC) {
+            if bytes.len() < 4 + 1 + 8 + 2 + 4 {
+                anyhow::bail!("Truncated NXRR Raft response frame ({} bytes)", bytes.len());
+            }
+            if bytes[4] != RAFT_WIRE_VERSION {
+                anyhow::bail!("Unsupported NXRR Raft response version {}", bytes[4]);
+            }
+            let responder_node_id = u64::from_be_bytes(bytes[5..13].try_into()?);
+            let sig_len = u16::from_be_bytes(bytes[13..15].try_into()?) as usize;
+            let sig_end = 15 + sig_len;
+            if bytes.len() < sig_end + 4 {
+                anyhow::bail!("Truncated NXRR Raft response signature field");
+            }
+            let signature_b64 = std::str::from_utf8(&bytes[15..sig_end])
+                .context("Non-UTF8 signature in NXRR frame")?
+                .to_string();
+            let resp_len = u32::from_be_bytes(bytes[sig_end..sig_end + 4].try_into()?) as usize;
+            let resp_start = sig_end + 4;
+            if resp_start + resp_len != bytes.len() {
+                anyhow::bail!(
+                    "NXRR Raft response frame length mismatch: header declares {} payload bytes, got {}",
+                    resp_len,
+                    bytes.len().saturating_sub(resp_start)
+                );
+            }
+            return Ok(Self {
+                responder_node_id,
+                resp_bytes: bytes[resp_start..].to_vec(),
+                signature_b64,
+            });
+        }
+        Ok(serde_json::from_slice(bytes)?)
     }
 
     pub fn verify_and_decode(
@@ -3308,7 +3423,8 @@ pub async fn dispatch_signed_raft_request_full(
     raw_request_bytes: &[u8],
     authenticated_transport_node_id: Option<u64>,
 ) -> Result<Vec<u8>> {
-    let resp = match serde_json::from_slice::<SignedRaftEnvelope>(raw_request_bytes) {
+    let wire_is_binary = raw_request_bytes.starts_with(RAFT_REQ_WIRE_MAGIC);
+    let resp = match SignedRaftEnvelope::decode_wire(raw_request_bytes) {
         Err(e) => RaftWireResponse::AuthRejected {
             reason: format!("Malformed SignedRaftEnvelope: {}", e),
         },
@@ -3322,7 +3438,11 @@ pub async fn dispatch_signed_raft_request_full(
                         ),
                     };
                     let signed = SignedRaftResponseEnvelope::sign(local_node_id, &r, local_sk_b64)?;
-                    return Ok(serde_json::to_vec(&signed)?);
+                    return if wire_is_binary {
+                        signed.encode_wire()
+                    } else {
+                        Ok(serde_json::to_vec(&signed)?)
+                    };
                 }
             }
             let mut candidate_pks: Vec<String> = Vec::new();
@@ -3394,7 +3514,44 @@ pub async fn dispatch_signed_raft_request_full(
         }
     };
     let signed_resp = SignedRaftResponseEnvelope::sign(local_node_id, &resp, local_sk_b64)?;
-    Ok(serde_json::to_vec(&signed_resp)?)
+    if wire_is_binary {
+        signed_resp.encode_wire()
+    } else {
+        Ok(serde_json::to_vec(&signed_resp)?)
+    }
+}
+
+/// Exchange one length-prefixed signed Raft RPC frame on an already-connected `TcpStream`.
+async fn exchange_raft_frame_on_stream(
+    stream: &mut TcpStream,
+    payload: &[u8],
+    response_timeout: Duration,
+) -> Result<SignedRaftResponseEnvelope> {
+    if payload.len() > MAX_RAFT_FRAME_BYTES {
+        anyhow::bail!("Outbound Raft frame exceeds {} bytes", MAX_RAFT_FRAME_BYTES);
+    }
+    let len = (payload.len() as u32).to_be_bytes();
+    tokio::time::timeout(response_timeout, async {
+        stream.write_all(&len).await?;
+        stream.write_all(payload).await?;
+        stream.flush().await
+    })
+    .await
+    .context("Raft request write timed out")??;
+
+    let mut rlen = [0u8; 4];
+    tokio::time::timeout(response_timeout, stream.read_exact(&mut rlen))
+        .await
+        .context("Raft response header timed out")??;
+    let resp_len = u32::from_be_bytes(rlen) as usize;
+    if resp_len == 0 || resp_len > MAX_RAFT_FRAME_BYTES {
+        anyhow::bail!("Invalid Raft response frame length {}", resp_len);
+    }
+    let mut rbuf = vec![0u8; resp_len];
+    tokio::time::timeout(response_timeout, stream.read_exact(&mut rbuf))
+        .await
+        .context("Raft response body timed out")??;
+    SignedRaftResponseEnvelope::decode_wire(&rbuf)
 }
 
 /// Send a signed Raft request over local test TCP and verify the responder's Ed25519 signature!
@@ -3414,32 +3571,16 @@ pub async fn send_signed_raft_envelope_raw(
     addr: &str,
     env: &SignedRaftEnvelope,
 ) -> Result<SignedRaftResponseEnvelope> {
-    let payload = serde_json::to_vec(env)?;
+    let payload = env.encode_wire()?;
     if payload.len() > MAX_RAFT_FRAME_BYTES {
         anyhow::bail!("Outbound Raft frame exceeds {} bytes", MAX_RAFT_FRAME_BYTES);
     }
-    let mut stream = tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(addr))
+    let mut stream = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(addr))
         .await
         .context("Raft connect timed out")?
         .with_context(|| format!("Failed connecting to Raft peer '{}'", addr))?;
-    let len = (payload.len() as u32).to_be_bytes();
-    stream.write_all(&len).await?;
-    stream.write_all(&payload).await?;
-    stream.flush().await?;
-
-    let mut rlen = [0u8; 4];
-    tokio::time::timeout(Duration::from_secs(3), stream.read_exact(&mut rlen))
-        .await
-        .context("Raft response header timed out")??;
-    let resp_len = u32::from_be_bytes(rlen) as usize;
-    if resp_len == 0 || resp_len > MAX_RAFT_FRAME_BYTES {
-        anyhow::bail!("Invalid Raft response frame length {}", resp_len);
-    }
-    let mut rbuf = vec![0u8; resp_len];
-    tokio::time::timeout(Duration::from_secs(3), stream.read_exact(&mut rbuf))
-        .await
-        .context("Raft response body timed out")??;
-    Ok(serde_json::from_slice(&rbuf)?)
+    let _ = stream.set_nodelay(true);
+    exchange_raft_frame_on_stream(&mut stream, &payload, Duration::from_secs(8)).await
 }
 
 /// Backwards-compatible test helper (decodes response without requiring caller to supply responder pubkey).
@@ -3477,7 +3618,7 @@ pub async fn serve_authenticated_raft_listener(
 /// follower freshness tracking, and optional network-partition simulation (`partitioned` atomic).
 #[allow(clippy::too_many_arguments)]
 pub async fn serve_authenticated_raft_listener_full(
-    listener: TcpListener,
+    mut listener: TcpListener,
     local_node_id: u64,
     active_sk_b64: Arc<RwLock<String>>,
     raft: NexusRaft,
@@ -3486,9 +3627,29 @@ pub async fn serve_authenticated_raft_listener_full(
     freshness: Option<Arc<ConsensusFreshnessTracker>>,
     partitioned: Option<Arc<std::sync::atomic::AtomicBool>>,
 ) {
+    let bind_addr = listener.local_addr().ok();
+    let mut consecutive_accept_errs: u32 = 0;
     loop {
-        let Ok((mut stream, _)) = listener.accept().await else {
-            break;
+        let (mut stream, _) = match listener.accept().await {
+            Ok(pair) => {
+                consecutive_accept_errs = 0;
+                pair
+            }
+            Err(_) => {
+                consecutive_accept_errs = consecutive_accept_errs.saturating_add(1);
+                // If Android netd/VpnService destroyed the listening socket during a dynamic TUN
+                // rebuild, transparently rebind `bind_addr` so OpenRaft never stays unreachable.
+                if consecutive_accept_errs >= 3 {
+                    if let Some(addr) = bind_addr {
+                        if let Ok(rebound) = TcpListener::bind(addr).await {
+                            listener = rebound;
+                            consecutive_accept_errs = 0;
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
         };
         if let Some(ref p) = partitioned {
             if p.load(Ordering::Acquire) {
@@ -3501,37 +3662,70 @@ pub async fn serve_authenticated_raft_listener_full(
         let all_pks = peer_all_pubkeys.clone();
         let fresh = freshness.clone();
         let sk_lock = active_sk_b64.clone();
+        let part_flag = partitioned.clone();
+        let _ = stream.set_nodelay(true);
         tokio::spawn(async move {
-            let mut hlen = [0u8; 4];
-            if stream.read_exact(&mut hlen).await.is_err() {
-                return;
-            }
-            let frame_len = u32::from_be_bytes(hlen) as usize;
-            if frame_len == 0 || frame_len > MAX_RAFT_FRAME_BYTES {
-                return;
-            }
-            let mut buf = vec![0u8; frame_len];
-            if stream.read_exact(&mut buf).await.is_err() {
-                return;
-            }
-            let sk = sk_lock.read().map(|g| g.clone()).unwrap_or_default();
-            if let Ok(rbytes) = dispatch_signed_raft_request_full(
-                local_node_id,
-                &sk,
-                &raft,
-                &pubkeys,
-                all_pks.as_ref(),
-                fresh.as_ref(),
-                &buf,
-                None,
-            )
-            .await
-            {
-                let _ = stream
+            loop {
+                if part_flag
+                    .as_ref()
+                    .is_some_and(|p| p.load(Ordering::Acquire))
+                {
+                    break;
+                }
+                let mut hlen = [0u8; 4];
+                match tokio::time::timeout(Duration::from_secs(30), stream.read_exact(&mut hlen))
+                    .await
+                {
+                    Ok(Ok(_)) => {}
+                    _ => break,
+                }
+                if part_flag
+                    .as_ref()
+                    .is_some_and(|p| p.load(Ordering::Acquire))
+                {
+                    break;
+                }
+                let frame_len = u32::from_be_bytes(hlen) as usize;
+                if frame_len == 0 || frame_len > MAX_RAFT_FRAME_BYTES {
+                    break;
+                }
+                let mut buf = vec![0u8; frame_len];
+                match tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut buf))
+                    .await
+                {
+                    Ok(Ok(_)) => {}
+                    _ => break,
+                }
+                if part_flag
+                    .as_ref()
+                    .is_some_and(|p| p.load(Ordering::Acquire))
+                {
+                    break;
+                }
+                let sk = sk_lock.read().map(|g| g.clone()).unwrap_or_default();
+                let Ok(rbytes) = dispatch_signed_raft_request_full(
+                    local_node_id,
+                    &sk,
+                    &raft,
+                    &pubkeys,
+                    all_pks.as_ref(),
+                    fresh.as_ref(),
+                    &buf,
+                    None,
+                )
+                .await
+                else {
+                    break;
+                };
+                if stream
                     .write_all(&(rbytes.len() as u32).to_be_bytes())
-                    .await;
-                let _ = stream.write_all(&rbytes).await;
-                let _ = stream.flush().await;
+                    .await
+                    .is_err()
+                    || stream.write_all(&rbytes).await.is_err()
+                    || stream.flush().await.is_err()
+                {
+                    break;
+                }
             }
         });
     }
@@ -3554,11 +3748,15 @@ pub struct DynamicTcpRaftNetworkClient {
     partitioned: Arc<std::sync::atomic::AtomicBool>,
     target_id: u64,
     target_node: NexusRaftNode,
+    /// Persistent keepalive TCP stream reused across RPCs (avoids per-heartbeat SYN storms
+    /// and preserves TCP cwnd across WAN/mobile WireGuard links).
+    conn: Option<TcpStream>,
 }
 
 impl DynamicTcpRaftNetworkClient {
-    async fn send_verified(&self, rpc: RaftWireRpc) -> Result<RaftWireResponse> {
+    async fn send_verified(&mut self, rpc: RaftWireRpc) -> Result<RaftWireResponse> {
         if self.partitioned.load(Ordering::Acquire) {
+            self.conn = None;
             anyhow::bail!("Node {} Raft transport is partitioned", self.local_node_id);
         }
         let sk = self
@@ -3567,7 +3765,44 @@ impl DynamicTcpRaftNetworkClient {
             .map(|g| g.clone())
             .unwrap_or_default();
         let env = SignedRaftEnvelope::sign(self.local_node_id, rpc, &sk)?;
-        let signed_resp = send_signed_raft_envelope_raw(&self.target_node.addr, &env).await?;
+        let payload = env.encode_wire()?;
+        let rpc_timeout = Duration::from_secs(8);
+
+        let signed_resp = if let Some(ref mut stream) = self.conn {
+            match exchange_raft_frame_on_stream(stream, &payload, rpc_timeout).await {
+                Ok(resp) => resp,
+                Err(_) => {
+                    // Persistent socket went stale (peer restart / idle close) — reconnect once.
+                    self.conn = None;
+                    let mut fresh = tokio::time::timeout(
+                        Duration::from_secs(3),
+                        TcpStream::connect(&self.target_node.addr),
+                    )
+                    .await
+                    .context("Raft reconnect timed out")?
+                    .with_context(|| {
+                        format!("Failed reconnecting to Raft peer '{}'", self.target_node.addr)
+                    })?;
+                    let _ = fresh.set_nodelay(true);
+                    let resp = exchange_raft_frame_on_stream(&mut fresh, &payload, rpc_timeout).await?;
+                    self.conn = Some(fresh);
+                    resp
+                }
+            }
+        } else {
+            let mut fresh = tokio::time::timeout(
+                Duration::from_secs(3),
+                TcpStream::connect(&self.target_node.addr),
+            )
+            .await
+            .context("Raft connect timed out")?
+            .with_context(|| format!("Failed connecting to Raft peer '{}'", self.target_node.addr))?;
+            let _ = fresh.set_nodelay(true);
+            let resp = exchange_raft_frame_on_stream(&mut fresh, &payload, rpc_timeout).await?;
+            self.conn = Some(fresh);
+            resp
+        };
+
         let mut pks = self
             .peer_all_pubkeys
             .read()
@@ -3592,6 +3827,7 @@ impl RaftNetworkFactory<NexusRaftTypeConfig> for DynamicTcpRaftNetworkFactory {
             partitioned: self.partitioned.clone(),
             target_id: target,
             target_node: node.clone(),
+            conn: None,
         }
     }
 }
@@ -3976,7 +4212,7 @@ pub struct IrohRaftNetworkClient {
 impl IrohRaftNetworkClient {
     async fn send_verified(&self, rpc: RaftWireRpc) -> Result<RaftWireResponse> {
         let env = SignedRaftEnvelope::sign(self.local_node_id, rpc, &self.local_sk_b64)?;
-        let payload = serde_json::to_vec(&env)?;
+        let payload = env.encode_wire()?;
         let target_addr = self
             .peer_addrs
             .read()
@@ -4030,7 +4266,7 @@ impl IrohRaftNetworkClient {
             .await
             .context("Iroh OpenRaft response body timeout")??;
 
-        let signed_resp: SignedRaftResponseEnvelope = serde_json::from_slice(&rbuf)?;
+        let signed_resp = SignedRaftResponseEnvelope::decode_wire(&rbuf)?;
         signed_resp.verify_and_decode(self.target_id, &self.target_node.ed25519_pubkey)
     }
 }
@@ -4299,7 +4535,7 @@ impl IrohDaemonRaftNetworkClient {
             .map(|g| g.clone())
             .unwrap_or_default();
         let env = SignedRaftEnvelope::sign(self.local_node_id, rpc, &sk)?;
-        let payload = serde_json::to_vec(&env)?;
+        let payload = env.encode_wire()?;
 
         // Fail closed if peer has no enrolled Iroh EndpointId!
         let enrolled_expected_id = self
@@ -4369,7 +4605,7 @@ impl IrohDaemonRaftNetworkClient {
             .await
             .context("Iroh OpenRaft response body timeout")??;
 
-        let signed_resp: SignedRaftResponseEnvelope = serde_json::from_slice(&rbuf)?;
+        let signed_resp = SignedRaftResponseEnvelope::decode_wire(&rbuf)?;
         let mut pks = self
             .peer_all_pubkeys
             .read()
@@ -4609,9 +4845,11 @@ impl OpenRaftDaemonHandle {
             .with_peer_all_pubkeys(peer_all_pubkeys.clone());
 
         let mut cfg = openraft::Config {
-            heartbeat_interval: 150,
-            election_timeout_min: 350,
-            election_timeout_max: 650,
+            heartbeat_interval: 250,
+            election_timeout_min: 900,
+            election_timeout_max: 1_800,
+            max_payload_entries: 16,
+            snapshot_max_chunk_size: 128 * 1024,
             snapshot_policy: openraft::SnapshotPolicy::LogsSinceLast(snapshot_threshold.max(10)),
             max_in_snapshot_log_to_keep: 4,
             ..Default::default()
@@ -4696,9 +4934,11 @@ impl OpenRaftDaemonHandle {
             .with_peer_iroh_ids(peer_iroh_ids.clone());
 
         let mut cfg = openraft::Config {
-            heartbeat_interval: 150,
-            election_timeout_min: 350,
-            election_timeout_max: 650,
+            heartbeat_interval: 250,
+            election_timeout_min: 900,
+            election_timeout_max: 1_800,
+            max_payload_entries: 16,
+            snapshot_max_chunk_size: 128 * 1024,
             snapshot_policy: openraft::SnapshotPolicy::LogsSinceLast(snapshot_threshold.max(10)),
             max_in_snapshot_log_to_keep: 4,
             ..Default::default()
@@ -4805,4 +5045,211 @@ impl OpenRaftDaemonHandle {
 /// Helper to build a BTreeSet<u64> of voter IDs cleanly.
 pub fn voter_set(ids: &[u64]) -> BTreeSet<u64> {
     ids.iter().copied().collect()
+}
+
+#[cfg(test)]
+mod stage4_raft_wire_tests {
+    use super::*;
+
+    #[test]
+    fn binary_raft_wire_framing_eliminates_json_byte_array_bloat_and_preserves_legacy_decode() {
+        let (sk, pk) = nexus_db::auth::ed25519_generate_keypair();
+        // Simulate a realistic 16-entry AppendEntries payload (~16 KiB raw).
+        let big_payload = vec![b'A'; 16_384];
+        let fake_sig = ed25519_sign(&sk, &SignedRaftEnvelope::canonical_payload(3, &big_payload))
+            .expect("sign");
+        let env = SignedRaftEnvelope {
+            sender_node_id: 3,
+            rpc_bytes: big_payload.clone(),
+            signature_b64: fake_sig,
+        };
+
+        let bin_wire = env.encode_wire().expect("encode NXRE");
+        let json_wire = serde_json::to_vec(&env).expect("encode legacy JSON");
+
+        // Binary wire must be nearly 1:1 with raw payload (<1.02x), whereas JSON Vec<u8> is ~3x+.
+        assert!(
+            bin_wire.len() < big_payload.len() + 256,
+            "NXRE binary frame too large: {} vs payload {}",
+            bin_wire.len(),
+            big_payload.len()
+        );
+        assert!(
+            json_wire.len() > bin_wire.len() * 2,
+            "Expected NXRE ({}) to eliminate JSON Vec<u8> bloat ({})",
+            bin_wire.len(),
+            json_wire.len()
+        );
+
+        let decoded_bin = SignedRaftEnvelope::decode_wire(&bin_wire).expect("decode NXRE");
+        assert_eq!(decoded_bin.sender_node_id, 3);
+        assert_eq!(decoded_bin.rpc_bytes, big_payload);
+        assert_eq!(decoded_bin.signature_b64, env.signature_b64);
+
+        let decoded_legacy = SignedRaftEnvelope::decode_wire(&json_wire).expect("decode legacy");
+        assert_eq!(decoded_legacy.sender_node_id, 3);
+        assert_eq!(decoded_legacy.rpc_bytes, big_payload);
+
+        // Negative bounds check: truncated binary frame must fail cleanly.
+        assert!(SignedRaftEnvelope::decode_wire(&bin_wire[..bin_wire.len() - 1]).is_err());
+
+        // Response envelope roundtrip + Ed25519 verification.
+        let resp = RaftWireResponse::AppendEntries(Ok(AppendEntriesResponse::Success));
+        let signed_resp = SignedRaftResponseEnvelope::sign(4, &resp, &sk).expect("sign resp");
+        let resp_bin = signed_resp.encode_wire().expect("encode NXRR");
+        let resp_dec = SignedRaftResponseEnvelope::decode_wire(&resp_bin).expect("decode NXRR");
+        let verified = resp_dec.verify_and_decode(4, &pk).expect("verify NXRR");
+        assert!(matches!(
+            verified,
+            RaftWireResponse::AppendEntries(Ok(AppendEntriesResponse::Success))
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn learner_catches_up_120_entries_over_persistent_binary_tcp() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "nexus-stage4-raft-learner-{}",
+            security_now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+        // nexus_db::auth::ed25519_generate_keypair returns (secret_seed_b64url, public_key_b64url)
+        let keys: Vec<(String, String)> = (0..4)
+            .map(|_| nexus_db::auth::ed25519_generate_keypair())
+            .collect();
+        let mut init_pks = BTreeMap::new();
+        for i in 1..=3u64 {
+            init_pks.insert(i, keys[(i - 1) as usize].1.clone());
+        }
+
+        // Start 3 voters on ephemeral localhost ports.
+        let mut handles = Vec::new();
+        let mut nodes_map = BTreeMap::new();
+        for i in 1..=3u64 {
+            let db = open_raft_redb(&tmp_dir.join(format!("n{}.db", i))).expect("db");
+            let h = OpenRaftDaemonHandle::start_tcp_on_shared_db(
+                i,
+                "127.0.0.1:0",
+                db,
+                keys[(i - 1) as usize].0.clone(),
+                init_pks.clone(),
+                500,
+            )
+            .await
+            .expect("start voter");
+            nodes_map.insert(
+                i,
+                NexusRaftNode {
+                    node_id_str: format!("voter-{}", i),
+                    addr: h.raft_listen_addr.clone(),
+                    ed25519_pubkey: keys[(i - 1) as usize].1.clone(),
+                    iroh_endpoint_id: None,
+                },
+            );
+            handles.push(h);
+        }
+
+        handles[0].raft.initialize(nodes_map.clone()).await.expect("init 3-voter");
+
+        // Wait for elected leader.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let leader_idx = loop {
+            if let Some(pos) = handles
+                .iter()
+                .position(|h| h.raft.metrics().borrow().state == openraft::ServerState::Leader)
+            {
+                break pos;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "No leader elected");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+
+        // Commit 120 realistic overlay peer updates (larger than max_payload_entries=16 so multi-batch catch-up is proven).
+        for seq in 0..120u64 {
+            let meta = OverlayPeerMetadata {
+                node_id: format!("peer-{}", seq % 3),
+                wg_pubkey: format!("wg-pk-{}", seq),
+                mesh_ipv4: format!("100.64.0.{}", (seq % 200) + 1),
+                mesh_ipv6: format!("fdab:1d8c:348b::{}", seq + 1),
+                pq_kem_alg: crate::security::KemAlgorithm::XWing768,
+                pq_kem_pubkey_b64: "X".repeat(1600),
+                public_endpoint: Some(format!("198.51.100.1:{}", 50000 + seq)),
+                local_endpoint: None,
+                nat_type: "cone".to_string(),
+                pq_posture: crate::storage::wireguard::WireGuardPqPosture::ClassicalOnly,
+                overlay_enabled: true,
+                updated_at_ms: 1_700_000_000_000 + seq,
+            };
+            handles[leader_idx]
+                .raft
+                .client_write(NexusRaftCommand::UpdateOverlayPeer { peer: meta })
+                .await
+                .expect("write entry");
+        }
+        let target_applied = handles[leader_idx]
+            .raft
+            .metrics()
+            .borrow()
+            .last_applied
+            .map(|l| l.index)
+            .unwrap_or(0);
+        assert!(target_applied >= 120, "expected >=120 applied, got {}", target_applied);
+
+        // Now start node 4 (non-voting learner, matching Galaxy A53) and dynamically enroll it.
+        let mut learner_pks = init_pks.clone();
+        learner_pks.insert(4, keys[3].1.clone());
+        let db4 = open_raft_redb(&tmp_dir.join("n4.db")).expect("db4");
+        let learner = OpenRaftDaemonHandle::start_tcp_on_shared_db(
+            4,
+            "127.0.0.1:0",
+            db4,
+            keys[3].0.clone(),
+            learner_pks,
+            500,
+        )
+        .await
+        .expect("start learner");
+
+        handles[leader_idx].register_peer_pubkey(4, keys[3].1.clone());
+        handles[leader_idx]
+            .raft
+            .add_learner(
+                4,
+                NexusRaftNode {
+                    node_id_str: "galaxy-a53-sim".to_string(),
+                    addr: learner.raft_listen_addr.clone(),
+                    ed25519_pubkey: keys[3].1.clone(),
+                    iroh_endpoint_id: None,
+                },
+                false,
+            )
+            .await
+            .expect("add_learner");
+
+        // Learner MUST catch up to >= target_applied cleanly within 10s!
+        let sync_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let m = learner.raft.metrics().borrow().clone();
+            let la = m.last_applied.map(|l| l.index).unwrap_or(0);
+            if la >= target_applied {
+                assert_eq!(m.state, openraft::ServerState::Learner);
+                let voters: Vec<u64> = m.membership_config.membership().voter_ids().collect();
+                assert_eq!(voters, vec![1, 2, 3]);
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < sync_deadline,
+                "Learner failed to catch up: last_applied={}, target={}",
+                la,
+                target_applied
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        learner.shutdown().await;
+        for h in handles {
+            h.shutdown().await;
+        }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }

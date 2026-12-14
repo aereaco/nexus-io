@@ -4175,6 +4175,7 @@ pub async fn spawn_node_daemon(cfg: NodeDaemonConfig) -> Result<SpawnedDaemonHan
                 let prior_revoked = prior_applied_for_overlay
                     .as_ref()
                     .map(|s| &s.revoked_keys);
+                let mut initial_specs = Vec::new();
                 for (nid, bnode) in &cluster.nodes {
                     if nid == &node_entry.node_id {
                         continue;
@@ -4231,7 +4232,7 @@ pub async fn spawn_node_daemon(cfg: NodeDaemonConfig) -> Result<SpawnedDaemonHan
                         .cloned()
                         .or_else(|| bnode.overlay_wg_endpoint.clone())
                         .and_then(|s| s.parse::<std::net::SocketAddr>().ok());
-                    let _ = t.sync_peer(crate::storage::wg_dataplane::engine::WgPeerSpec {
+                    initial_specs.push(crate::storage::wg_dataplane::engine::WgPeerSpec {
                         node_id: nid.clone(),
                         pubkey,
                         allowed_ips,
@@ -4242,6 +4243,7 @@ pub async fn spawn_node_daemon(cfg: NodeDaemonConfig) -> Result<SpawnedDaemonHan
                         rotated_at_ms: local_overlay.psk_rotated_at_ms.get(nid).copied().unwrap_or(0),
                     });
                 }
+                let _ = t.sync_peers_batch(initial_specs);
                 let st_snap = t.snapshot().interface_state;
                 (Some(t), st_snap)
             }

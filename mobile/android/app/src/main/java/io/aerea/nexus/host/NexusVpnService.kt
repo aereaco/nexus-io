@@ -93,6 +93,9 @@ class NexusVpnService : VpnService() {
     private var localOverlayIpv6: String = ""
 
     @Volatile
+    private var installedPeerRoutes: Set<String> = emptySet()
+
+    @Volatile
     private var localNodeId: String = "galaxy-a53"
 
     @Volatile
@@ -304,34 +307,55 @@ class NexusVpnService : VpnService() {
             .allowFamily(OsConstants.AF_INET6)
 
         // Dynamic per-peer /32 and /128 host routes ONLY — never hijack phone internet traffic!
+        val normalized = linkedSetOf<String>()
         for (rawIp in peerIps) {
             val ip = rawIp.trim()
             if (ip.isEmpty() || ip == localOverlayIpv4 || ip == localOverlayIpv6) continue
             try {
                 val parsed = InetAddress.getByName(ip)
                 when (parsed) {
-                    is Inet4Address -> builder.addRoute(parsed, 32)
-                    is Inet6Address -> builder.addRoute(parsed, 128)
+                    is Inet4Address -> {
+                        builder.addRoute(parsed, 32)
+                        normalized.add(parsed.hostAddress ?: ip)
+                    }
+                    is Inet6Address -> {
+                        builder.addRoute(parsed, 128)
+                        normalized.add(parsed.hostAddress ?: ip)
+                    }
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "Skipping invalid peer route '$ip': ${e.message}")
             }
         }
         val pfd = builder.establish() ?: return -1
+        installedPeerRoutes = normalized
         return pfd.detachFd()
     }
 
     /**
      * Called directly from Rust (`ffi_jni.rs`) whenever OpenRaft peer membership or overlay IPs
      * change (peer join, leave, address update, or revocation). Rebuilds narrow per-peer `/32` &
-     * `/128` routes dynamically and returns the newly established detached `tunFd` for atomic swap!
+     * `/128` routes dynamically and returns the newly established detached `tunFd` for atomic swap,
+     * or `-2` when the active `tun0` already carries the exact requested route set!
      */
     fun reconfigureVpnRoutes(routesJson: String): Int {
         return try {
             val arr = JSONArray(routesJson)
             val ips = mutableListOf<String>()
+            val normalized = linkedSetOf<String>()
             for (i in 0 until arr.length()) {
-                ips.add(arr.getString(i))
+                val raw = arr.getString(i).trim()
+                if (raw.isEmpty() || raw == localOverlayIpv4 || raw == localOverlayIpv6) continue
+                ips.add(raw)
+                try {
+                    normalized.add(InetAddress.getByName(raw).hostAddress ?: raw)
+                } catch (_: Exception) {
+                    normalized.add(raw)
+                }
+            }
+            if (normalized == installedPeerRoutes && installedPeerRoutes.isNotEmpty()) {
+                Log.i(TAG, "Dynamic VPN routes unchanged (${normalized.size} peer host routes) — keeping existing tun0")
+                return -2
             }
             Log.i(TAG, "Dynamic VPN route update: ${ips.size} peer host route(s)")
             establishNarrowTunFd(ips)
