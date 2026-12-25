@@ -62,6 +62,39 @@ impl ConsensusMode {
             Self::BftSigned => "bft_signed",
         }
     }
+
+    /// Returns `true` when this mode incurs zero Byzantine multi-round overhead on the hot path.
+    pub const fn is_zero_bft_overhead_hot_path(self) -> bool {
+        matches!(self, Self::CftFastPath)
+    }
+}
+
+/// Pluggable consensus engine contract separating the zero-slowdown authoritative OpenRaft CFT
+/// control plane from optional, strictly opt-in per-zone Byzantine settlement engines.
+pub trait ConsensusEngineContract: Send + Sync {
+    fn engine_name(&self) -> &'static str;
+    fn mode(&self) -> ConsensusMode;
+    fn quorum_size(&self, total_voters: usize) -> usize {
+        self.mode().quorum_size(total_voters)
+    }
+    fn incurs_bft_hot_path_overhead(&self) -> bool {
+        !self.mode().is_zero_bft_overhead_hot_path()
+    }
+}
+
+/// Authoritative zero-slowdown OpenRaft CFT control-plane engine descriptor (1-RTT commit,
+/// PQ-authenticated wire envelopes, monotonic fencing, and cryptographic equivocation detection).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OpenRaftCftConsensusEngine;
+
+impl ConsensusEngineContract for OpenRaftCftConsensusEngine {
+    fn engine_name(&self) -> &'static str {
+        "openraft-cft-pq-authenticated"
+    }
+
+    fn mode(&self) -> ConsensusMode {
+        ConsensusMode::CftFastPath
+    }
 }
 
 /// Authorized coordination group member binding node, identity, organization, and public key.

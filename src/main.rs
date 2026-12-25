@@ -31,6 +31,9 @@ fn print_cli_help() {
     println!("  backup export|restore Export or fail-closed restore a PQ-signed NXBKUP01 archive");
     println!("  restore             Alias for `backup restore`");
     println!("  service install     Generate systemd, launchd, or Windows Service installation config");
+    println!("  completions <shell> Generate shell completions (bash, zsh, fish, powershell)");
+    println!("  mcp serve|init-config Run native MCP 2025-03-26 server (--stdio|--http) or generate IDE config");
+    println!("  lsp                 Run unified LSP 3.17 language server (nexus.toml, SurrealQL, Nexus-UX HTML)");
     println!("  economy             Query balances, ledger, disputes, attestations, or settle an epoch");
     println!("  start, serve        Start declarative manifest gateway");
     println!("  check               Validate a manifest without starting");
@@ -1679,6 +1682,161 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("{}", artifact.content);
             }
             return Ok(());
+        }
+        "completions" => {
+            let shell = args.get(2).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+            let cmds = "node operator signer cluster status mesh join db devices storage compute keys deploy inspect cell backup restore service completions economy mcp lsp start serve check init install version help";
+            match shell.as_str() {
+                "bash" => {
+                    println!(
+                        "_nexus_completions() {{\n    local cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n    if [[ $COMP_CWORD -eq 1 ]]; then\n        COMPREPLY=( $(compgen -W \"{cmds}\" -- \"$cur\") )\n    fi\n}}\ncomplete -F _nexus_completions nexus"
+                    );
+                }
+                "zsh" => {
+                    println!(
+                        "#compdef nexus\n_nexus() {{\n  local -a commands\n  commands=({cmds})\n  _describe 'command' commands\n}}\ncompdef _nexus nexus"
+                    );
+                }
+                "fish" => {
+                    for c in cmds.split_whitespace() {
+                        println!("complete -c nexus -n '__fish_use_subcommand' -a '{c}'");
+                    }
+                }
+                "powershell" | "pwsh" => {
+                    let quoted: Vec<String> = cmds
+                        .split_whitespace()
+                        .map(|c| format!("'{}'", c))
+                        .collect();
+                    println!(
+                        "Register-ArgumentCompleter -Native -CommandName nexus -ScriptBlock {{\n    param($wordToComplete, $commandAst, $cursorPosition)\n    @({list}) | Where-Object {{ $_ -like \"$wordToComplete*\" }} | ForEach-Object {{\n        [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)\n    }}\n}}",
+                        list = quoted.join(", ")
+                    );
+                }
+                _ => {
+                    eprintln!("Usage: nexus completions <bash|zsh|fish|powershell>");
+                    std::process::exit(2);
+                }
+            }
+            return Ok(());
+        }
+        "mcp" => {
+            #[cfg(feature = "ops-mcp")]
+            {
+                let sub = args.get(2).map(|s| s.as_str()).unwrap_or("serve");
+                match sub {
+                    "init-config" => {
+                        let editor = parse_flag_value(&args[3..], "-e", "--editor")
+                            .unwrap_or_else(|| "vscode".to_string());
+                        let api = parse_flag_value(&args[3..], "", "--api")
+                            .or_else(|| std::env::var("NEXUS_API_URL").ok())
+                            .unwrap_or_else(|| "https://127.0.0.1:8443".to_string());
+                        let out_dir = parse_flag_value(&args[3..], "-o", "--out-dir")
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+                        let allow_mutations = args[3..].iter().any(|a| a == "--allow-mutations");
+                        let bin = parse_flag_value(&args[3..], "", "--binary")
+                            .unwrap_or_else(|| "nexus".to_string());
+                        let written = nexus_mcp::write_editor_mcp_config(
+                            &editor,
+                            &bin,
+                            &api,
+                            allow_mutations,
+                            &out_dir,
+                        )?;
+                        println!("Wrote {} MCP config to {}", editor, written.display());
+                        return Ok(());
+                    }
+                    "serve" => {
+                        let allow_mutations = args[3..].iter().any(|a| a == "--allow-mutations");
+                        let http_bind = parse_flag_value(&args[3..], "", "--http");
+                        let api_url = parse_flag_value(&args[3..], "", "--api")
+                            .or_else(|| std::env::var("NEXUS_API_URL").ok())
+                            .unwrap_or_else(|| "http://127.0.0.1:8101".to_string());
+                        let op_opt = load_cli_operator_key(&args[3..]).ok();
+                        let tls_opt = load_cli_tls_config(&args[3..]).ok().flatten();
+
+                        struct SignedCliMcpBackend {
+                            api: String,
+                            op: Option<nexus_io::security::OperatorLocalIdentity>,
+                            tls: Option<nexus_io::daemon::client::DaemonTlsClientConfig>,
+                        }
+                        impl nexus_mcp::McpDaemonBackend for SignedCliMcpBackend {
+                            fn api_request<'a>(
+                                &'a self,
+                                method: &'a str,
+                                path_and_query: &'a str,
+                                body: Option<serde_json::Value>,
+                            ) -> std::pin::Pin<
+                                Box<
+                                    dyn std::future::Future<
+                                            Output = anyhow::Result<(u16, serde_json::Value)>,
+                                        > + Send
+                                        + 'a,
+                                >,
+                            > {
+                                Box::pin(async move {
+                                    let Some(ref op) = self.op else {
+                                        anyhow::bail!("Missing --operator-key (or NEXUS_OPERATOR_KEY) for live signed daemon call {} {}", method, path_and_query);
+                                    };
+                                    let (st, val) = nexus_io::daemon::client::daemon_api_json_signed_tls(
+                                        method,
+                                        &self.api,
+                                        path_and_query,
+                                        body.as_ref(),
+                                        &op.key_id,
+                                        &op.ed25519_privkey,
+                                        self.tls.as_ref(),
+                                    )
+                                    .await?;
+                                    Ok((st, val))
+                                })
+                            }
+                        }
+
+                        let mut cfg = nexus_mcp::McpServerConfig::default();
+                        cfg.allow_mutations = allow_mutations;
+                        if let Some(extra_origin) = parse_flag_value(&args[3..], "", "--allow-origin") {
+                            cfg.allowed_origins.push(extra_origin);
+                        }
+                        let backend = std::sync::Arc::new(SignedCliMcpBackend {
+                            api: api_url,
+                            op: op_opt,
+                            tls: tls_opt,
+                        });
+                        let server = std::sync::Arc::new(nexus_mcp::NexusMcpServer::new(cfg, backend));
+                        let rt = tokio::runtime::Runtime::new()?;
+                        if let Some(bind_str) = http_bind {
+                            let addr: std::net::SocketAddr = bind_str.parse()?;
+                            rt.block_on(server.serve_http(addr))?;
+                        } else {
+                            rt.block_on(server.serve_stdio())?;
+                        }
+                        return Ok(());
+                    }
+                    _ => {
+                        eprintln!("Usage: nexus mcp <serve [--stdio | --http 127.0.0.1:8787] [--allow-mutations] | init-config --editor <antigravity|vscode|cursor|claude|zed>>");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            #[cfg(not(feature = "ops-mcp"))]
+            {
+                eprintln!("This binary was compiled without the 'ops-mcp' feature.");
+                std::process::exit(2);
+            }
+        }
+        "lsp" => {
+            #[cfg(feature = "ops-lsp")]
+            {
+                let mut srv = nexus_lsp::NexusLspServer::new();
+                srv.run_stdio()?;
+                return Ok(());
+            }
+            #[cfg(not(feature = "ops-lsp"))]
+            {
+                eprintln!("This binary was compiled without the 'ops-lsp' feature.");
+                std::process::exit(2);
+            }
         }
         other => {
             eprintln!("❌ Unknown command '{}'", other);

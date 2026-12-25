@@ -3627,9 +3627,28 @@ pub async fn serve_authenticated_raft_listener_full(
     freshness: Option<Arc<ConsensusFreshnessTracker>>,
     partitioned: Option<Arc<std::sync::atomic::AtomicBool>>,
 ) {
+    struct ListenerShutdownGuard {
+        notify: Arc<tokio::sync::Notify>,
+        stopped: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl Drop for ListenerShutdownGuard {
+        fn drop(&mut self) {
+            self.stopped.store(true, Ordering::Release);
+            self.notify.notify_waiters();
+        }
+    }
+    let shutdown_notify = Arc::new(tokio::sync::Notify::new());
+    let shutdown_stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _shutdown_guard = ListenerShutdownGuard {
+        notify: shutdown_notify.clone(),
+        stopped: shutdown_stopped.clone(),
+    };
     let bind_addr = listener.local_addr().ok();
     let mut consecutive_accept_errs: u32 = 0;
     loop {
+        if raft.metrics().borrow().running_state.is_err() {
+            break;
+        }
         let (mut stream, _) = match listener.accept().await {
             Ok(pair) => {
                 consecutive_accept_errs = 0;
@@ -3663,25 +3682,34 @@ pub async fn serve_authenticated_raft_listener_full(
         let fresh = freshness.clone();
         let sk_lock = active_sk_b64.clone();
         let part_flag = partitioned.clone();
+        let conn_notify = shutdown_notify.clone();
+        let conn_stopped = shutdown_stopped.clone();
         let _ = stream.set_nodelay(true);
         tokio::spawn(async move {
             loop {
-                if part_flag
-                    .as_ref()
-                    .is_some_and(|p| p.load(Ordering::Acquire))
+                if conn_stopped.load(Ordering::Acquire)
+                    || raft.metrics().borrow().running_state.is_err()
+                    || part_flag
+                        .as_ref()
+                        .is_some_and(|p| p.load(Ordering::Acquire))
                 {
                     break;
                 }
                 let mut hlen = [0u8; 4];
-                match tokio::time::timeout(Duration::from_secs(30), stream.read_exact(&mut hlen))
-                    .await
-                {
+                let header_read = tokio::select! {
+                    biased;
+                    _ = conn_notify.notified() => break,
+                    res = tokio::time::timeout(Duration::from_secs(30), stream.read_exact(&mut hlen)) => res,
+                };
+                match header_read {
                     Ok(Ok(_)) => {}
                     _ => break,
                 }
-                if part_flag
-                    .as_ref()
-                    .is_some_and(|p| p.load(Ordering::Acquire))
+                if conn_stopped.load(Ordering::Acquire)
+                    || raft.metrics().borrow().running_state.is_err()
+                    || part_flag
+                        .as_ref()
+                        .is_some_and(|p| p.load(Ordering::Acquire))
                 {
                     break;
                 }
@@ -3690,15 +3718,20 @@ pub async fn serve_authenticated_raft_listener_full(
                     break;
                 }
                 let mut buf = vec![0u8; frame_len];
-                match tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut buf))
-                    .await
-                {
+                let body_read = tokio::select! {
+                    biased;
+                    _ = conn_notify.notified() => break,
+                    res = tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut buf)) => res,
+                };
+                match body_read {
                     Ok(Ok(_)) => {}
                     _ => break,
                 }
-                if part_flag
-                    .as_ref()
-                    .is_some_and(|p| p.load(Ordering::Acquire))
+                if conn_stopped.load(Ordering::Acquire)
+                    || raft.metrics().borrow().running_state.is_err()
+                    || part_flag
+                        .as_ref()
+                        .is_some_and(|p| p.load(Ordering::Acquire))
                 {
                     break;
                 }
@@ -3717,6 +3750,9 @@ pub async fn serve_authenticated_raft_listener_full(
                 else {
                     break;
                 };
+                if raft.metrics().borrow().running_state.is_err() {
+                    break;
+                }
                 if stream
                     .write_all(&(rbytes.len() as u32).to_be_bytes())
                     .await
@@ -3812,7 +3848,20 @@ impl DynamicTcpRaftNetworkClient {
         if !pks.contains(&self.target_node.ed25519_pubkey) {
             pks.push(self.target_node.ed25519_pubkey.clone());
         }
-        signed_resp.verify_and_decode_any(self.target_id, &pks)
+        let decoded = signed_resp.verify_and_decode_any(self.target_id, &pks)?;
+        // Never keep a persistent socket alive after a Fatal peer shutdown or AuthRejected error
+        // so the very next RPC reconnects cleanly to a restarted daemon instance on the same port.
+        let drop_conn = matches!(
+            &decoded,
+            RaftWireResponse::AuthRejected { .. }
+                | RaftWireResponse::AppendEntries(Err(RaftError::Fatal(_)))
+                | RaftWireResponse::InstallSnapshot(Err(RaftError::Fatal(_)))
+                | RaftWireResponse::Vote(Err(RaftError::Fatal(_)))
+        );
+        if drop_conn {
+            self.conn = None;
+        }
+        Ok(decoded)
     }
 }
 
@@ -4615,7 +4664,20 @@ impl IrohDaemonRaftNetworkClient {
         if !pks.contains(&self.target_node.ed25519_pubkey) {
             pks.push(self.target_node.ed25519_pubkey.clone());
         }
-        signed_resp.verify_and_decode_any(self.target_id, &pks)
+        let decoded = signed_resp.verify_and_decode_any(self.target_id, &pks)?;
+        // Never keep a persistent socket alive after a Fatal peer shutdown or AuthRejected error
+        // so the very next RPC reconnects cleanly to a restarted daemon instance on the same port.
+        let drop_conn = matches!(
+            &decoded,
+            RaftWireResponse::AuthRejected { .. }
+                | RaftWireResponse::AppendEntries(Err(RaftError::Fatal(_)))
+                | RaftWireResponse::InstallSnapshot(Err(RaftError::Fatal(_)))
+                | RaftWireResponse::Vote(Err(RaftError::Fatal(_)))
+        );
+        if drop_conn {
+            self.conn = None;
+        }
+        Ok(decoded)
     }
 }
 

@@ -982,3 +982,202 @@ pub fn ed25519_jwk(kid: &str, public_b64url: &str) -> serde_json::Value {
         "x": public_b64url,
     })
 }
+
+// =============================================================================
+// Standards X.509 / SPKI DER Public-Key Extraction & XML-DSig Verification
+// (RSA-SHA256, ECDSA-P256-SHA256, Ed25519 — zero external ASN.1/XML crates)
+// =============================================================================
+
+fn read_der_tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8])> {
+    if input.len() < 2 {
+        return Err(anyhow!("Truncated DER TLV"));
+    }
+    let tag = input[0];
+    let len_byte = input[1];
+    let (len, hdr_len) = if (len_byte & 0x80) == 0 {
+        (len_byte as usize, 2usize)
+    } else {
+        let count = (len_byte & 0x7f) as usize;
+        if count == 0 || count > 4 || input.len() < 2 + count {
+            return Err(anyhow!("Invalid DER length encoding"));
+        }
+        let mut l = 0usize;
+        for &b in &input[2..2 + count] {
+            l = (l << 8) | (b as usize);
+        }
+        (l, 2 + count)
+    };
+    if input.len() < hdr_len + len {
+        return Err(anyhow!("Truncated DER value"));
+    }
+    Ok((tag, &input[hdr_len..hdr_len + len], &input[hdr_len + len..]))
+}
+
+/// Extracted public key material from an X.509 certificate DER or raw SubjectPublicKeyInfo DER.
+#[derive(Debug, Clone)]
+pub enum SpkiPublicKey {
+    Rsa { n: Vec<u8>, e: Vec<u8> },
+    P256Sec1(Vec<u8>),
+    Ed25519([u8; 32]),
+}
+
+fn parse_spki_sequence(spki_body: &[u8]) -> Result<SpkiPublicKey> {
+    const OID_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
+    const OID_EC: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+    const OID_P256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+    const OID_ED25519: &[u8] = &[0x2b, 0x65, 0x70];
+
+    let (alg_tag, alg_body, rest) = read_der_tlv(spki_body)?;
+    if alg_tag != 0x30 {
+        return Err(anyhow!("SPKI missing AlgorithmIdentifier SEQUENCE"));
+    }
+    let (oid_tag, oid_bytes, alg_params) = read_der_tlv(alg_body)?;
+    if oid_tag != 0x06 {
+        return Err(anyhow!("SPKI AlgorithmIdentifier missing OID"));
+    }
+    let (bit_tag, bit_bytes, _) = read_der_tlv(rest)?;
+    if bit_tag != 0x03 || bit_bytes.is_empty() || bit_bytes[0] != 0 {
+        return Err(anyhow!("SPKI missing valid subjectPublicKey BIT STRING"));
+    }
+    let key_bits = &bit_bytes[1..];
+
+    if oid_bytes == OID_RSA {
+        let (seq_tag, seq_body, _) = read_der_tlv(key_bits)?;
+        if seq_tag != 0x30 {
+            return Err(anyhow!("Invalid RSAPublicKey SEQUENCE"));
+        }
+        let (n_tag, n_bytes, rem) = read_der_tlv(seq_body)?;
+        let (e_tag, e_bytes, _) = read_der_tlv(rem)?;
+        if n_tag != 0x02 || e_tag != 0x02 {
+            return Err(anyhow!("Invalid RSAPublicKey INTEGER fields"));
+        }
+        Ok(SpkiPublicKey::Rsa {
+            n: n_bytes.to_vec(),
+            e: e_bytes.to_vec(),
+        })
+    } else if oid_bytes == OID_EC {
+        let (curve_tag, curve_oid, _) = read_der_tlv(alg_params)?;
+        if curve_tag != 0x06 || curve_oid != OID_P256 {
+            return Err(anyhow!("Unsupported EC curve OID in SPKI (expected P-256)"));
+        }
+        Ok(SpkiPublicKey::P256Sec1(key_bits.to_vec()))
+    } else if oid_bytes == OID_ED25519 {
+        let arr: [u8; 32] = key_bits
+            .try_into()
+            .map_err(|_| anyhow!("Invalid Ed25519 SPKI key length"))?;
+        Ok(SpkiPublicKey::Ed25519(arr))
+    } else {
+        Err(anyhow!("Unsupported SPKI public key algorithm OID"))
+    }
+}
+
+/// Extract a verified `SpkiPublicKey` from either a raw SubjectPublicKeyInfo DER or a full X.509
+/// certificate DER (`Certificate -> TBSCertificate -> SubjectPublicKeyInfo`).
+pub fn extract_spki_from_der(der: &[u8]) -> Result<SpkiPublicKey> {
+    let (top_tag, top_body, _) = read_der_tlv(der)?;
+    if top_tag != 0x30 {
+        return Err(anyhow!("DER input is not a SEQUENCE"));
+    }
+    // 1. Try direct SubjectPublicKeyInfo DER first.
+    if let Ok(pk) = parse_spki_sequence(top_body) {
+        return Ok(pk);
+    }
+    // 2. Otherwise parse X.509 Certificate -> TBSCertificate -> SubjectPublicKeyInfo.
+    let (tbs_tag, mut cursor, _) = read_der_tlv(top_body)?;
+    if tbs_tag != 0x30 {
+        return Err(anyhow!("X.509 DER missing TBSCertificate SEQUENCE"));
+    }
+    // Optional explicit [0] version tag (`0xa0`)
+    if cursor.first() == Some(&0xa0) {
+        let (_, _, next) = read_der_tlv(cursor)?;
+        cursor = next;
+    }
+    // Skip: serialNumber, signature, issuer, validity, subject (5 fields)
+    for _ in 0..5 {
+        let (_, _, next) = read_der_tlv(cursor)?;
+        cursor = next;
+    }
+    let (spki_tag, spki_body, _) = read_der_tlv(cursor)?;
+    if spki_tag != 0x30 {
+        return Err(anyhow!("X.509 TBSCertificate missing SubjectPublicKeyInfo"));
+    }
+    parse_spki_sequence(spki_body)
+}
+
+/// Verify a raw SHA-256 / Ed25519 cryptographic signature (e.g. SAML 2.0 XML-DSig `<SignedInfo>`)
+/// using a DER-encoded X.509 certificate or SPKI public key.
+/// Supports RSA PKCS#1 v1.5 SHA-256, ECDSA P-256 SHA-256 (both RFC 4050 fixed 64-byte `r||s` and
+/// ASN.1 DER), and Ed25519.
+pub fn verify_spki_der_signature(spki_or_x509_der: &[u8], message: &[u8], sig_bytes: &[u8]) -> Result<bool> {
+    match extract_spki_from_der(spki_or_x509_der)? {
+        SpkiPublicKey::Rsa { n, e } => {
+            use rsa::pkcs1v15::{Signature, VerifyingKey};
+            use rsa::signature::Verifier;
+            use rsa::{BigUint, RsaPublicKey};
+            let pub_key = RsaPublicKey::new(BigUint::from_bytes_be(&n), BigUint::from_bytes_be(&e))
+                .map_err(|err| anyhow!("Invalid RSA public key: {}", err))?;
+            let sig = Signature::try_from(sig_bytes)
+                .map_err(|_| anyhow!("Invalid RSA signature length"))?;
+            let vk = VerifyingKey::<Sha256>::new(pub_key);
+            Ok(vk.verify(message, &sig).is_ok())
+        }
+        SpkiPublicKey::P256Sec1(sec1) => {
+            use p256::ecdsa::{signature::Verifier, Signature, VerifyingKey};
+            let vk = VerifyingKey::from_sec1_bytes(&sec1)
+                .map_err(|_| anyhow!("Invalid P-256 SEC1 public key"))?;
+            let sig = if sig_bytes.len() == 64 {
+                Signature::from_slice(sig_bytes)
+                    .map_err(|_| anyhow!("Invalid P-256 raw r||s signature"))?
+            } else {
+                Signature::from_der(sig_bytes)
+                    .map_err(|_| anyhow!("Invalid P-256 DER signature"))?
+            };
+            Ok(vk.verify(message, &sig).is_ok())
+        }
+        SpkiPublicKey::Ed25519(pk) => {
+            use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+            let vk = VerifyingKey::from_bytes(&pk)
+                .map_err(|_| anyhow!("Invalid Ed25519 public key"))?;
+            let sig = Signature::from_slice(sig_bytes)
+                .map_err(|_| anyhow!("Invalid Ed25519 signature length"))?;
+            Ok(vk.verify(message, &sig).is_ok())
+        }
+    }
+}
+
+/// Generate a P-256 keypair as `(secret_scalar_32b, spki_der)` and sign a message with ECDSA-SHA256
+/// (returns RFC 4050 64-byte `r||s` signature). Useful for standards XML-DSig / SAML 2.0 tests.
+pub fn ecdsa_p256_generate_spki_and_sign(message: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+    use p256::ecdsa::{signature::Signer, Signature, SigningKey};
+    let mut seed = [0u8; 32];
+    let u1 = Uuid::new_v4();
+    let u2 = Uuid::new_v4();
+    seed[..16].copy_from_slice(u1.as_bytes());
+    seed[16..].copy_from_slice(u2.as_bytes());
+    let sk = SigningKey::from_slice(&seed)
+        .map_err(|_| anyhow!("Failed to derive P-256 signing key"))?;
+    let vk = sk.verifying_key();
+    let sec1 = vk.to_encoded_point(false);
+    let sec1_bytes = sec1.as_bytes();
+    // Construct standard X.509 SubjectPublicKeyInfo DER for EC P-256:
+    // SEQUENCE { SEQUENCE { OID ecPublicKey, OID prime256v1 }, BIT STRING (0x00 || sec1) }
+    let mut alg_id = vec![
+        0x30, 0x13, // SEQUENCE len 19
+        0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, // id-ecPublicKey
+        0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, // prime256v1
+    ];
+    let mut bit_str = Vec::with_capacity(3 + sec1_bytes.len());
+    bit_str.push(0x03);
+    bit_str.push((1 + sec1_bytes.len()) as u8);
+    bit_str.push(0x00);
+    bit_str.extend_from_slice(sec1_bytes);
+    let total_len = alg_id.len() + bit_str.len();
+    let mut spki = Vec::with_capacity(2 + total_len);
+    spki.push(0x30);
+    spki.push(total_len as u8);
+    spki.append(&mut alg_id);
+    spki.append(&mut bit_str);
+
+    let sig: Signature = sk.sign(message);
+    Ok((spki, sig.to_bytes().to_vec()))
+}

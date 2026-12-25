@@ -8,6 +8,7 @@
 //! - Standard MySQL `OK`, `ERR`, `EOF`, `ColumnDefinition41`, and `ProtocolText::ResultsetRow` packets
 
 use anyhow::{anyhow, Result};
+use std::collections::HashMap;
 
 use crate::value::Value;
 use crate::NexusDb;
@@ -25,6 +26,8 @@ pub struct MySqlWireSession {
     pub connection_id: u32,
     pub require_auth: bool,
     pub authenticated: bool,
+    prepared_stmts: HashMap<u32, (String, usize)>,
+    next_stmt_id: u32,
     #[cfg(feature = "auth")]
     pub auth: Option<crate::auth::AuthContext>,
 }
@@ -39,6 +42,8 @@ impl MySqlWireSession {
             connection_id: 1,
             require_auth: false,
             authenticated: true,
+            prepared_stmts: HashMap::new(),
+            next_stmt_id: 1,
             #[cfg(feature = "auth")]
             auth: None,
         }
@@ -58,6 +63,8 @@ impl MySqlWireSession {
             connection_id,
             require_auth: true,
             authenticated: false,
+            prepared_stmts: HashMap::new(),
+            next_stmt_id: 1,
             #[cfg(feature = "auth")]
             auth: None,
         }
@@ -287,28 +294,139 @@ impl MySqlWireSession {
                     ));
                 }
                 let sql = String::from_utf8_lossy(&payload[1..]).trim().to_string();
-                let exec = {
-                    #[cfg(feature = "auth")]
-                    if let Some(ref auth) = self.auth {
-                        self.db.query_scoped_with_auth(
-                            &self.ns,
-                            &self.database,
-                            &sql,
-                            vec![],
-                            auth.clone(),
-                        )
-                    } else {
-                        self.db.query_scoped(&self.ns, &self.database, &sql, vec![])
-                    }
-                    #[cfg(not(feature = "auth"))]
-                    {
-                        self.db.query_scoped(&self.ns, &self.database, &sql, vec![])
-                    }
-                };
+                let upper = sql.to_ascii_uppercase();
+                // Standard MySQL client driver bootstrap queries (`mysql` CLI, mysql2, PyMySQL, mysql_async)
+                if upper.starts_with("SET NAMES") || upper.starts_with("SET CHARACTER SET") || upper.starts_with("SET SESSION") {
+                    return Ok((false, encode_ok_packet(next_seq, 0)));
+                }
+                if upper.contains("@@VERSION_COMMENT") {
+                    let mut row = std::collections::BTreeMap::new();
+                    row.insert("@@version_comment".to_string(), Value::String("NexusDb Multi-Model Engine".to_string()));
+                    return Ok((false, encode_resultset(next_seq, &[Value::Object(row)])));
+                }
+                if upper == "SELECT DATABASE()" || upper == "SELECT DATABASE();" {
+                    let mut row = std::collections::BTreeMap::new();
+                    row.insert("DATABASE()".to_string(), Value::String(self.database.clone()));
+                    return Ok((false, encode_resultset(next_seq, &[Value::Object(row)])));
+                }
+                let exec = self.execute_scoped_sql(&sql);
                 match exec {
                     Ok(rows) => Ok((false, encode_resultset(next_seq, &rows))),
                     Err(e) => Ok((false, encode_err_packet(next_seq, 1064, "42000", &e.to_string()))),
                 }
+            }
+            0x16 => {
+                // COM_STMT_PREPARE
+                if self.require_auth && !self.authenticated {
+                    return Ok((false, encode_err_packet(next_seq, 1045, "28000", "Authentication required")));
+                }
+                let sql = String::from_utf8_lossy(&payload[1..]).trim().to_string();
+                let param_count = sql.bytes().filter(|&b| b == b'?').count();
+                let stmt_id = self.next_stmt_id;
+                self.next_stmt_id = self.next_stmt_id.wrapping_add(1).max(1);
+                self.prepared_stmts.insert(stmt_id, (sql, param_count));
+
+                let mut out = Vec::new();
+                let mut ok = Vec::with_capacity(12);
+                ok.push(0x00); // COM_STMT_PREPARE_OK
+                ok.extend_from_slice(&stmt_id.to_le_bytes());
+                ok.extend_from_slice(&0u16.to_le_bytes()); // num_columns (resolved on execute)
+                ok.extend_from_slice(&(param_count as u16).to_le_bytes());
+                ok.push(0x00); // filler
+                ok.extend_from_slice(&0u16.to_le_bytes()); // warning_count
+                out.extend_from_slice(&Self::encode_packet(next_seq, &ok));
+                let mut s = next_seq.wrapping_add(1);
+                if param_count > 0 {
+                    for idx in 0..param_count {
+                        out.extend_from_slice(&encode_col_def(s, &format!("p{}", idx + 1), 0xFD));
+                        s = s.wrapping_add(1);
+                    }
+                    out.extend_from_slice(&encode_eof_packet(s));
+                }
+                Ok((false, out))
+            }
+            0x17 => {
+                // COM_STMT_EXECUTE (`[0x17][stmt_id:u32 LE][flags:u8][iter:u32 LE][null_bitmap][new_params_bound][types][values]`)
+                if self.require_auth && !self.authenticated {
+                    return Ok((false, encode_err_packet(next_seq, 1045, "28000", "Authentication required")));
+                }
+                if payload.len() < 10 {
+                    return Ok((false, encode_err_packet(next_seq, 1243, "HY000", "Truncated COM_STMT_EXECUTE")));
+                }
+                let stmt_id = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]);
+                let Some((template_sql, param_count)) = self.prepared_stmts.get(&stmt_id).cloned() else {
+                    return Ok((false, encode_err_packet(next_seq, 1243, "HY000", "Unknown prepared statement handler")));
+                };
+                let mut params = Vec::with_capacity(param_count);
+                if param_count > 0 {
+                    let bitmap_len = (param_count + 7) / 8;
+                    let mut pos = 10;
+                    let null_bitmap = payload.get(pos..pos + bitmap_len).unwrap_or(&[]);
+                    pos += bitmap_len;
+                    let mut types = vec![0xFDu8; param_count];
+                    if payload.get(pos).copied() == Some(1) {
+                        pos += 1;
+                        for t in types.iter_mut() {
+                            if pos + 2 <= payload.len() {
+                                *t = payload[pos];
+                                pos += 2;
+                            }
+                        }
+                    } else if pos < payload.len() {
+                        pos += 1;
+                    }
+                    for i in 0..param_count {
+                        let is_null = null_bitmap
+                            .get(i / 8)
+                            .map(|b| (b & (1 << (i % 8))) != 0)
+                            .unwrap_or(false);
+                        if is_null {
+                            params.push("NONE".to_string());
+                            continue;
+                        }
+                        match types[i] {
+                            0x08 if pos + 8 <= payload.len() => {
+                                let v = i64::from_le_bytes(payload[pos..pos + 8].try_into().unwrap());
+                                pos += 8;
+                                params.push(v.to_string());
+                            }
+                            0x03 if pos + 4 <= payload.len() => {
+                                let v = i32::from_le_bytes(payload[pos..pos + 4].try_into().unwrap());
+                                pos += 4;
+                                params.push(v.to_string());
+                            }
+                            _ => {
+                                if let Some((slen, consumed)) = decode_lenenc_int(&payload[pos..]) {
+                                    pos += consumed;
+                                    let end = (pos + slen as usize).min(payload.len());
+                                    let s = String::from_utf8_lossy(&payload[pos..end]).to_string();
+                                    pos = end;
+                                    params.push(format!("'{}'", s.replace('\'', "''")));
+                                } else {
+                                    params.push("NONE".to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut sql = template_sql;
+                for p in params {
+                    if let Some(qpos) = sql.find('?') {
+                        sql.replace_range(qpos..qpos + 1, &p);
+                    }
+                }
+                match self.execute_scoped_sql(&sql) {
+                    Ok(rows) => Ok((false, encode_resultset(next_seq, &rows))),
+                    Err(e) => Ok((false, encode_err_packet(next_seq, 1064, "42000", &e.to_string()))),
+                }
+            }
+            0x19 => {
+                // COM_STMT_CLOSE
+                if payload.len() >= 5 {
+                    let stmt_id = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]);
+                    self.prepared_stmts.remove(&stmt_id);
+                }
+                Ok((false, Vec::new()))
             }
             other => Ok((
                 false,
@@ -321,6 +439,62 @@ impl MySqlWireSession {
             )),
         }
     }
+
+    fn execute_scoped_sql(&self, sql: &str) -> Result<Vec<Value>> {
+        #[cfg(feature = "auth")]
+        if let Some(ref auth) = self.auth {
+            return self.db.query_scoped_with_auth(
+                &self.ns,
+                &self.database,
+                sql,
+                vec![],
+                auth.clone(),
+            );
+        }
+        self.db.query_scoped(&self.ns, &self.database, sql, vec![])
+    }
+}
+
+fn decode_lenenc_int(buf: &[u8]) -> Option<(u64, usize)> {
+    let first = *buf.first()?;
+    match first {
+        0..=250 => Some((first as u64, 1)),
+        0xFC if buf.len() >= 3 => Some((u16::from_le_bytes([buf[1], buf[2]]) as u64, 3)),
+        0xFD if buf.len() >= 4 => Some((
+            (buf[1] as u64) | ((buf[2] as u64) << 8) | ((buf[3] as u64) << 16),
+            4,
+        )),
+        0xFE if buf.len() >= 9 => Some((u64::from_le_bytes(buf[1..9].try_into().ok()?), 9)),
+        _ => None,
+    }
+}
+
+fn mysql_col_type_for_value(v: Option<&Value>) -> u8 {
+    match v {
+        Some(Value::Bool(_)) => 0x01,    // MYSQL_TYPE_TINY
+        Some(Value::Int(_)) => 0x08,     // MYSQL_TYPE_LONGLONG
+        Some(Value::Float(_)) => 0x05,   // MYSQL_TYPE_DOUBLE
+        Some(Value::Object(_)) | Some(Value::Array(_)) => 0xF5, // MYSQL_TYPE_JSON
+        _ => 0xFD,                       // MYSQL_TYPE_VAR_STRING
+    }
+}
+
+fn encode_col_def(seq: u8, col: &str, col_type: u8) -> Vec<u8> {
+    let mut def = Vec::new();
+    encode_lenenc_str("def", &mut def);
+    encode_lenenc_str("", &mut def); // schema
+    encode_lenenc_str("", &mut def); // table
+    encode_lenenc_str("", &mut def); // org_table
+    encode_lenenc_str(col, &mut def); // name
+    encode_lenenc_str(col, &mut def); // org_name
+    def.push(0x0c); // length of fixed-length fields
+    def.extend_from_slice(&0x21u16.to_le_bytes()); // charset utf8
+    def.extend_from_slice(&255u32.to_le_bytes()); // column_length
+    def.push(col_type);
+    def.extend_from_slice(&0u16.to_le_bytes()); // flags
+    def.push(0); // decimals
+    def.extend_from_slice(&0u16.to_le_bytes()); // filler
+    MySqlWireSession::encode_packet(seq, &def)
 }
 
 fn encode_lenenc_int(n: u64, out: &mut Vec<u8>) {
@@ -384,23 +558,13 @@ fn encode_resultset(mut seq: u8, rows: &[Value]) -> Vec<u8> {
     out.extend_from_slice(&MySqlWireSession::encode_packet(seq, &cnt));
     seq = seq.wrapping_add(1);
 
-    // 2. ColumnDefinition41 packets
+    // 2. ColumnDefinition41 packets with inferred MySQL column types
     for col in &cols {
-        let mut def = Vec::new();
-        encode_lenenc_str("def", &mut def);
-        encode_lenenc_str("", &mut def); // schema
-        encode_lenenc_str("", &mut def); // table
-        encode_lenenc_str("", &mut def); // org_table
-        encode_lenenc_str(col, &mut def); // name
-        encode_lenenc_str(col, &mut def); // org_name
-        def.push(0x0c); // length of fixed-length fields
-        def.extend_from_slice(&0x21u16.to_le_bytes()); // charset utf8
-        def.extend_from_slice(&255u32.to_le_bytes()); // column_length
-        def.push(0xFD); // MYSQL_TYPE_VAR_STRING
-        def.extend_from_slice(&0u16.to_le_bytes()); // flags
-        def.push(0); // decimals
-        def.extend_from_slice(&0u16.to_le_bytes()); // filler
-        out.extend_from_slice(&MySqlWireSession::encode_packet(seq, &def));
+        let sample = rows.first().and_then(|r| match r {
+            Value::Object(map) => map.get(col),
+            other => Some(other),
+        });
+        out.extend_from_slice(&encode_col_def(seq, col, mysql_col_type_for_value(sample)));
         seq = seq.wrapping_add(1);
     }
 
@@ -429,4 +593,52 @@ fn encode_resultset(mut seq: u8, rows: &[Value]) -> Vec<u8> {
     // 5. Final EOF
     out.extend_from_slice(&encode_eof_packet(seq));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mysqlwire_prepared_statements_and_driver_handshake() {
+        let db = NexusDb::open_mem();
+        let mut sess = MySqlWireSession::new(db, "ns_my", "db_my");
+
+        // Driver bootstrap queries
+        let (_, set_ok) = sess.handle_command(0, b"\x03SET NAMES utf8mb4").unwrap();
+        assert_eq!(set_ok[4], 0x00); // OK
+        let (_, ver) = sess.handle_command(0, b"\x03SELECT @@version_comment").unwrap();
+        assert!(String::from_utf8_lossy(&ver).contains("NexusDb Multi-Model Engine"));
+
+        // Seed record
+        let _ = sess
+            .handle_command(0, b"\x03CREATE widget:1 SET label = 'bolt', count = 9;")
+            .unwrap();
+
+        // COM_STMT_PREPARE
+        let (_, prep) = sess
+            .handle_command(0, b"\x16SELECT label, count FROM widget WHERE count = ?;")
+            .unwrap();
+        assert_eq!(prep[4], 0x00); // OK
+        let stmt_id = u32::from_le_bytes([prep[5], prep[6], prep[7], prep[8]]);
+        assert_eq!(stmt_id, 1);
+
+        // COM_STMT_EXECUTE with i64 param = 9
+        let mut exec = vec![0x17];
+        exec.extend_from_slice(&stmt_id.to_le_bytes());
+        exec.push(0x00); // flags
+        exec.extend_from_slice(&1u32.to_le_bytes()); // iteration_count
+        exec.push(0x00); // null_bitmap (1 param, not null)
+        exec.push(0x01); // new_params_bound_flag
+        exec.extend_from_slice(&[0x08, 0x00]); // MYSQL_TYPE_LONGLONG
+        exec.extend_from_slice(&9i64.to_le_bytes());
+        let (_, res) = sess.handle_command(0, &exec).unwrap();
+        assert!(String::from_utf8_lossy(&res).contains("bolt"));
+
+        // COM_STMT_CLOSE
+        let mut close = vec![0x19];
+        close.extend_from_slice(&stmt_id.to_le_bytes());
+        let (should_close, _) = sess.handle_command(0, &close).unwrap();
+        assert!(!should_close);
+    }
 }

@@ -25,6 +25,16 @@ pub struct ReconciliationState {
     pub reason: Option<String>,
 }
 
+/// Summary returned by `CasStore::scrub_and_repair_bucket`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScrubRepairReport {
+    pub scanned: usize,
+    pub verified: usize,
+    pub corrupted: usize,
+    pub repaired: usize,
+    pub unrecoverable: Vec<String>,
+}
+
 /// Summary returned by `CasStore::reconcile_on_boot`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReconciliationReport {
@@ -1155,12 +1165,128 @@ impl CasStore {
             .await?;
         Ok(true)
     }
+
+    /// Anti-entropy BLAKE3 scrub & automated peer repair for every content-addressed blob under
+    /// `prefix` (e.g. `"blobs/"`).
+    ///
+    /// For every stored object `<prefix><cid>`:
+    /// 1. Reads local bytes and verifies `blake3::hash(&bytes) == cid`.
+    /// 2. If corrupted or unreadable, invokes `peer_fetcher(cid)` to retrieve replacement bytes
+    ///    from a healthy mesh peer, re-verifies BLAKE3 fail-closed, and atomically repairs the
+    ///    corrupted local object in place.
+    /// 3. Never accepts unverified peer bytes — tampered peer responses are rejected and recorded
+    ///    in `report.unrecoverable`.
+    pub async fn scrub_and_repair_bucket<F, Fut>(
+        &self,
+        bucket: &str,
+        prefix: &str,
+        mut peer_fetcher: F,
+    ) -> Result<ScrubRepairReport>
+    where
+        F: FnMut(String) -> Fut,
+        Fut: std::future::Future<Output = Result<Option<Bytes>>>,
+    {
+        let mut report = ScrubRepairReport::default();
+        let keys = self.blobs.list_objects(bucket, Some(prefix)).await?;
+        for obj in keys {
+            let Some(cid) = obj.key.strip_prefix(prefix) else {
+                continue;
+            };
+            if cid.len() != 64 || !cid.bytes().all(|b| b.is_ascii_hexdigit()) {
+                continue;
+            }
+            report.scanned += 1;
+            match self.get_verified_blob(bucket, prefix, cid).await {
+                Ok(_) => {
+                    report.verified += 1;
+                }
+                Err(_) => {
+                    report.corrupted += 1;
+                    match peer_fetcher(cid.to_string()).await {
+                        Ok(Some(peer_bytes)) => {
+                            let peer_hash = blake3::hash(&peer_bytes).to_hex().to_string();
+                            if peer_hash == cid {
+                                self.blobs.put_object(bucket, &obj.key, peer_bytes).await?;
+                                report.repaired += 1;
+                            } else {
+                                report.unrecoverable.push(cid.to_string());
+                            }
+                        }
+                        _ => {
+                            report.unrecoverable.push(cid.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(report)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::db::Database;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cas_scrub_detects_bitrot_rejects_bad_peer_and_repairs_from_healthy_peer() {
+        let db_a = Arc::new(Database::open_mem());
+        let blobs_a = Arc::new(BlobBridge::new(db_a).await.unwrap());
+        let cas_a = CasStore::new(blobs_a.clone());
+
+        let db_b = Arc::new(Database::open_mem());
+        let blobs_b = Arc::new(BlobBridge::new(db_b).await.unwrap());
+        let cas_b = CasStore::new(blobs_b.clone());
+
+        let payload_ok = Bytes::from_static(b"nexus-healthy-blob-1");
+        let payload_rot = Bytes::from_static(b"nexus-corrupted-then-repaired-blob-2");
+
+        let cid_ok = cas_a.put_verified_blob("scrub", "blobs/", payload_ok.clone()).await.unwrap();
+        let cid_rot = cas_a.put_verified_blob("scrub", "blobs/", payload_rot.clone()).await.unwrap();
+        let cid_b = cas_b.put_verified_blob("scrub", "blobs/", payload_rot.clone()).await.unwrap();
+        assert_eq!(cid_rot, cid_b);
+
+        // Inject silent bit-rot into node A's local copy of `cid_rot`
+        blobs_a
+            .put_object("scrub", &format!("blobs/{}", cid_rot), Bytes::from_static(b"BITROT!"))
+            .await
+            .unwrap();
+        assert!(cas_a.get_verified_blob("scrub", "blobs/", &cid_rot).await.is_err());
+
+        // 1. Tampered peer bytes MUST be rejected fail-closed!
+        let bad_report = cas_a
+            .scrub_and_repair_bucket("scrub", "blobs/", |_cid| async {
+                Ok(Some(Bytes::from_static(b"FORGED-PEER-DATA")))
+            })
+            .await
+            .unwrap();
+        assert_eq!(bad_report.scanned, 2);
+        assert_eq!(bad_report.verified, 1);
+        assert_eq!(bad_report.corrupted, 1);
+        assert_eq!(bad_report.repaired, 0);
+        assert_eq!(bad_report.unrecoverable, vec![cid_rot.clone()]);
+
+        // 2. Healthy peer B supplies verified bytes -> node A heals automatically!
+        let cas_b_clone = cas_b.clone();
+        let heal_report = cas_a
+            .scrub_and_repair_bucket("scrub", "blobs/", move |cid| {
+                let peer = cas_b_clone.clone();
+                async move { peer.get_verified_blob("scrub", "blobs/", &cid).await.map(Some) }
+            })
+            .await
+            .unwrap();
+        assert_eq!(heal_report.scanned, 2);
+        assert_eq!(heal_report.verified, 1);
+        assert_eq!(heal_report.corrupted, 1);
+        assert_eq!(heal_report.repaired, 1);
+        assert!(heal_report.unrecoverable.is_empty());
+
+        // Verified read now succeeds with original exact bytes!
+        let healed = cas_a.get_verified_blob("scrub", "blobs/", &cid_rot).await.unwrap();
+        assert_eq!(healed, payload_rot);
+        let intact = cas_a.get_verified_blob("scrub", "blobs/", &cid_ok).await.unwrap();
+        assert_eq!(intact, payload_ok);
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn cas_store_enforces_3_state_deleting_barrier_recovery_and_fenced_leases() {

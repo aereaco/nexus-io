@@ -142,4 +142,30 @@ nexus node join --api http://127.0.0.1:8101 --node-pub ./node-2.pub.json --raft-
 nexus deploy --api http://127.0.0.1:8101 --cell-id hello --backend wasm --artifact ./hello.wasm
 nexus inspect --api http://127.0.0.1:8101 --cell-id hello
 nexus backup export --data-dir ./data-node-1 --out ./node-1.nxbkup
+
+# IDE & MCP Tooling (Native Rust — 0 extra runtimes; excluded from `core`/mobile profiles)
+nexus completions bash          # bash | zsh | fish | powershell
+nexus mcp init-config --editor vscode   # antigravity | vscode | cursor | claude | zed
+nexus mcp serve --stdio         # MCP 2025-03-26 stdio server (read-only by default)
+nexus mcp serve --http 127.0.0.1:8787   # Streamable HTTP + SSE (also serves Nexus-UX $mcp / data-debug)
+nexus lsp                       # Unified LSP 3.17 server (nexus.toml, .surql, Nexus-UX HTML)
 ```
+
+---
+
+## 5. Additional Verified Capabilities (Full Maturity & IDE/MCP Tooling)
+
+| Capability | Authoritative Source | Verification Evidence |
+| :--- | :--- | :--- |
+| **Persistent Raft TCP Peer-Restart Teardown** | `io/src/mesh/openraft_proto.rs` | `wsc_6` & `wsc_8` restart recovery suites pass cleanly; `ListenerShutdownGuard` + `Fatal` socket drop prevent stale sockets on peer reboot |
+| **Zero-Vulnerability RustSec Supply Chain** | `io/Cargo.toml`, `io/Cargo.lock`, `io/.cargo/audit.toml` | `wasmtime 51.0.2`, `wry 0.58.2`, `tao 0.38.0`; `cargo audit` passes with **0 vulnerabilities** |
+| **SCIM 2.0 Full RFC 7643/7644 Parity** | `io/src/iam/scim.rs` | Sorting (`sortBy`/`sortOrder`), pagination (`startIndex`/`count`), weak ETags (`W/"..."`) + `If-Match` 412 enforcement, `/scim/v2/Bulk` verified in `iam::scim::tests` |
+| **SAML 2.0 XML-DSig Exc-C14N Crypto** | `io/src/iam/federation.rs`, `io/crates/nexus-db/src/auth.rs` | Exclusive XML Canonicalization + SHA-256 `<DigestValue>` + RSA-SHA256 / ECDSA-P256-SHA256 / Ed25519 SPKI/X.509 signature verification verified in `iam::federation::tests` |
+| **Zero-Slowdown CFT Boundary (`ConsensusEngineContract`)** | `io/src/mesh/consensus.rs` | OpenRaft CFT remains 1-RTT 0%-BFT-overhead control plane; pluggable trait preserves future opt-in per-zone BFT settlement |
+| **PostgreSQL Extended Query & MySQL Prepared Statements** | `io/crates/nexus-db/src/pgwire.rs`, `mysqlwire.rs` | PG v3 `Parse`/`Bind`/`Describe`/`Execute`/`Sync`/`Close` + typed OIDs + `ParameterStatus`; MySQL `COM_STMT_PREPARE`/`EXECUTE`/`CLOSE` + driver bootstrap verified (`13/13` `nexus-db` tests) |
+| **CAS Bit-Rot Scrub & Peer Anti-Entropy Repair** | `io/src/storage/cas_store.rs` | `CasStore::scrub_and_repair_bucket()` detects BLAKE3 corruption, rejects forged peer data fail-closed, and heals from verified peers |
+| **Hard OS Kernel Isolation (Windows Job Objects + Linux cgroup v2)** | `io/src/compute/enforcement.rs` | Real Windows `CreateJobObjectW` hard CPU+memory caps (`HardIsolated`) + Linux delegated cgroup v2 (`cpu.max`, `memory.max`, `pids.max`, `cgroup.procs`) |
+| **iOS `NEPacketTunnelProvider` Mesh Host** | `io/mobile/ios/NexusPacketTunnelProvider.swift`, `Package.swift` | Per-peer `/32` IPv4 + `/128` IPv6 ULA split-tunneling, `NWPathMonitor` roaming hooks, unchanged-route no-op (CI Xcode build-verified; physical iPhone pending Apple hardware) |
+| **Native Rust MCP Server (`nexus-mcp`)** | `io/crates/nexus-mcp/`, `plugins/aerea-nexus/` | MCP 2025-03-26 `stdio` + Streamable HTTP/SSE (`/mcp` with Origin validation & Nexus-UX `$mcp`/`data-debug` bridge), read-only default + `--allow-mutations`, 19 tools, `init-config` |
+| **Unified Rust LSP (`nexus-lsp`) & Multi-IDE Tooling** | `io/crates/nexus-lsp/`, `schemas/`, `editors/` | LSP 3.17 backed by real `toml` + `nexus_db::parser::parse_surql` + Nexus-UX directive validators, canonical JSON Schemas, VS Code/Antigravity extension (`editors/vscode/`), Neovim, Zed & JetBrains configs |
+| **One-Command SHA-256 Installers & Shell Completions** | `io/scripts/install.sh`, `io/scripts/install.ps1`, `io/src/main.rs` | Fail-closed `SHA256SUMS.txt` verification + `nexus completions <bash\|zsh\|fish\|powershell>` |

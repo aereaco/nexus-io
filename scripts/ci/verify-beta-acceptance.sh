@@ -47,11 +47,16 @@ cargo test --no-default-features --features "core,exec-wasm,exec-gpu,hw-all" --l
 cargo test --no-default-features --features "core,hw-all" --lib hardware::drivers::ble_gatt::tests -- --nocapture
 cargo test --no-default-features --features "core,exec-wasm,exec-gpu,hw-all" --test beta_product_e2e -- --test-threads=1 --nocapture
 
-echo "=== [9/9] CLI Binary Smoke (--version & help) ==="
-cargo build --no-default-features --features "core,exec-wasm,exec-gpu,hw-all" --bin nexus
+echo "=== [9/9] Native MCP/LSP Crates & CLI Binary Smoke (--version, help, completions, mcp, lsp) ==="
+cargo test -p nexus-mcp -- --nocapture
+cargo test -p nexus-lsp -- --nocapture
+cargo build --no-default-features --features "core,exec-wasm,exec-gpu,hw-all,ops-mcp,ops-lsp" --bin nexus
 ./target/debug/nexus --version
 ./target/debug/nexus help | grep -q "node join"
 ./target/debug/nexus help | grep -q "devices"
 ./target/debug/nexus help | grep -q "db query|status"
+./target/debug/nexus help | grep -q "mcp serve"
+./target/debug/nexus help | grep -q "completions"
+./target/debug/nexus completions bash | grep -q "_nexus_completions"
 
 echo "=== ALL NEXUS-IO BETA ACCEPTANCE SUITES PASSED ==="

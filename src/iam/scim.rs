@@ -20,7 +20,87 @@ pub const SCIM_SCHEMA_USER: &str = "urn:ietf:params:scim:schemas:core:2.0:User";
 pub const SCIM_SCHEMA_GROUP: &str = "urn:ietf:params:scim:schemas:core:2.0:Group";
 pub const SCIM_SCHEMA_LIST: &str = "urn:ietf:params:scim:api:messages:2.0:ListResponse";
 pub const SCIM_SCHEMA_PATCH: &str = "urn:ietf:params:scim:api:messages:2.0:PatchOp";
+pub const SCIM_SCHEMA_BULK_REQ: &str = "urn:ietf:params:scim:api:messages:2.0:BulkRequest";
+pub const SCIM_SCHEMA_BULK_RESP: &str = "urn:ietf:params:scim:api:messages:2.0:BulkResponse";
 pub const SCIM_SCHEMA_SPC: &str = "urn:ietf:params:scim:schemas:core:2.0:ServiceProviderConfig";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScimMeta {
+    pub resource_type: String,
+    pub version: String,
+    pub created_at_ms: u64,
+    pub last_modified_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScimQueryOptions {
+    pub org_id: Option<String>,
+    pub filter: Option<String>,
+    pub sort_by: Option<String>,
+    pub sort_order: Option<String>,
+    pub start_index: Option<usize>,
+    pub count: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScimBulkOperation {
+    pub method: String,
+    pub path: String,
+    #[serde(default)]
+    pub bulk_id: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub data: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScimBulkRequest {
+    #[serde(default)]
+    pub schemas: Vec<String>,
+    #[serde(default)]
+    pub fail_on_errors: Option<usize>,
+    #[serde(rename = "Operations", alias = "operations")]
+    pub operations: Vec<ScimBulkOperation>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScimBulkOperationResult {
+    pub method: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bulk_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScimBulkResponse {
+    pub schemas: Vec<String>,
+    #[serde(rename = "Operations")]
+    pub operations: Vec<ScimBulkOperationResult>,
+}
+
+pub fn compute_scim_etag(resource_type: &str, id: &str, updated_at_ms: u64, fingerprint: &str) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(resource_type.as_bytes());
+    hasher.update(b":");
+    hasher.update(id.as_bytes());
+    hasher.update(&updated_at_ms.to_be_bytes());
+    hasher.update(fingerprint.as_bytes());
+    let hex = hasher.finalize().to_hex();
+    format!("W/\"{}\"", &hex[..16])
+}
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -52,6 +132,39 @@ pub struct ScimUser {
     pub org_id: String,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
+    #[serde(default)]
+    pub meta: Option<ScimMeta>,
+}
+
+impl ScimUser {
+    pub fn etag(&self) -> String {
+        if let Some(ref m) = self.meta {
+            if !m.version.is_empty() {
+                return m.version.clone();
+            }
+        }
+        compute_scim_etag(
+            "User",
+            &self.id,
+            self.updated_at_ms,
+            &format!("{}:{}:{}", self.user_name, self.active, self.display_name.as_deref().unwrap_or("")),
+        )
+    }
+
+    pub fn refresh_meta(&mut self) {
+        let version = compute_scim_etag(
+            "User",
+            &self.id,
+            self.updated_at_ms,
+            &format!("{}:{}:{}", self.user_name, self.active, self.display_name.as_deref().unwrap_or("")),
+        );
+        self.meta = Some(ScimMeta {
+            resource_type: "User".to_string(),
+            version,
+            created_at_ms: self.created_at_ms,
+            last_modified_ms: self.updated_at_ms,
+        });
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -74,6 +187,39 @@ pub struct ScimGroup {
     pub members: Vec<ScimGroupMember>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
+    #[serde(default)]
+    pub meta: Option<ScimMeta>,
+}
+
+impl ScimGroup {
+    pub fn etag(&self) -> String {
+        if let Some(ref m) = self.meta {
+            if !m.version.is_empty() {
+                return m.version.clone();
+            }
+        }
+        compute_scim_etag(
+            "Group",
+            &self.id,
+            self.updated_at_ms,
+            &format!("{}:{}", self.display_name, self.members.len()),
+        )
+    }
+
+    pub fn refresh_meta(&mut self) {
+        let version = compute_scim_etag(
+            "Group",
+            &self.id,
+            self.updated_at_ms,
+            &format!("{}:{}", self.display_name, self.members.len()),
+        );
+        self.meta = Some(ScimMeta {
+            resource_type: "Group".to_string(),
+            version,
+            created_at_ms: self.created_at_ms,
+            last_modified_ms: self.updated_at_ms,
+        });
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -154,11 +300,11 @@ impl ScimService {
         serde_json::json!({
             "schemas": [SCIM_SCHEMA_SPC],
             "patch": { "supported": true },
-            "bulk": { "supported": false, "maxOperations": 0, "maxPayloadSize": 0 },
+            "bulk": { "supported": true, "maxOperations": 100, "maxPayloadSize": 1048576 },
             "filter": { "supported": true, "maxResults": 200 },
             "changePassword": { "supported": false },
-            "sort": { "supported": false },
-            "etag": { "supported": false },
+            "sort": { "supported": true },
+            "etag": { "supported": true },
             "authenticationSchemes": [
                 {
                     "type": "oauthbearertoken",
@@ -202,7 +348,7 @@ impl ScimService {
         let (ident, _) = self.idp.create_identity(&disp, primary_email).await?;
 
         let now = now_ms();
-        let user = ScimUser {
+        let mut user = ScimUser {
             schemas: vec![SCIM_SCHEMA_USER.into()],
             id: ident.identity_id.clone(),
             external_id,
@@ -213,7 +359,9 @@ impl ScimService {
             org_id: org_id.to_string(),
             created_at_ms: now,
             updated_at_ms: now,
+            meta: None,
         };
+        user.refresh_meta();
         let val = serde_json::to_value(&user)?;
         self.db
             .client
@@ -241,11 +389,10 @@ impl ScimService {
         Ok(rows.into_iter().next().and_then(parse_scim_user))
     }
 
-    /// List SCIM users with RFC 7644 `filter` support (`userName eq "..."` / `externalId eq "..."`).
-    pub async fn list_users(
+    /// List SCIM users with RFC 7644 `filter`, `sortBy`, `sortOrder`, `startIndex`, and `count`.
+    pub async fn list_users_with_options(
         &self,
-        org_id: Option<&str>,
-        filter: Option<&str>,
+        opts: &ScimQueryOptions,
     ) -> Result<ScimListResponse<ScimUser>> {
         self.ensure_tables().await?;
         let mut resp = self.db.client.query("SELECT * FROM sys_iam_scim_user").await?;
@@ -253,10 +400,10 @@ impl ScimService {
         let mut users: Vec<ScimUser> = rows
             .into_iter()
             .filter_map(parse_scim_user)
-            .filter(|u| org_id.map(|o| u.org_id == o).unwrap_or(true))
+            .filter(|u| opts.org_id.as_deref().map(|o| u.org_id == o).unwrap_or(true))
             .collect();
 
-        if let Some(raw_filter) = filter.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(raw_filter) = opts.filter.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let lower = raw_filter.to_ascii_lowercase();
             if let Some(pos) = lower.find(" eq ") {
                 let attr = raw_filter[..pos].trim().to_ascii_lowercase();
@@ -268,18 +415,84 @@ impl ScimService {
                     "username" => u.user_name.eq_ignore_ascii_case(val),
                     "externalid" => u.external_id.as_deref().map(|e| e == val).unwrap_or(false),
                     "id" => u.id == val,
+                    "active" => u.active.to_string().eq_ignore_ascii_case(val),
                     _ => true,
                 });
             }
         }
+
+        let desc = opts
+            .sort_order
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("descending"));
+        let sort_key = opts
+            .sort_by
+            .as_deref()
+            .unwrap_or("userName")
+            .to_ascii_lowercase();
+        users.sort_by(|a, b| {
+            let ord = match sort_key.as_str() {
+                "displayname" => a.display_name.cmp(&b.display_name),
+                "id" => a.id.cmp(&b.id),
+                "meta.created" | "createdatms" => a.created_at_ms.cmp(&b.created_at_ms),
+                "meta.lastmodified" | "updatedatms" => a.updated_at_ms.cmp(&b.updated_at_ms),
+                _ => a.user_name.to_ascii_lowercase().cmp(&b.user_name.to_ascii_lowercase()),
+            };
+            if desc { ord.reverse() } else { ord }
+        });
+
         let total = users.len();
+        let start_index = opts.start_index.unwrap_or(1).max(1);
+        let skip = start_index.saturating_sub(1);
+        let max_count = opts.count.unwrap_or(200).min(200);
+        let page: Vec<ScimUser> = users.into_iter().skip(skip).take(max_count).collect();
+        let items_per_page = page.len();
         Ok(ScimListResponse {
             schemas: vec![SCIM_SCHEMA_LIST.into()],
             total_results: total,
-            start_index: 1,
-            items_per_page: total,
-            resources: users,
+            start_index,
+            items_per_page,
+            resources: page,
         })
+    }
+
+    /// List SCIM users with RFC 7644 `filter` support (`userName eq "..."` / `externalId eq "..."`).
+    pub async fn list_users(
+        &self,
+        org_id: Option<&str>,
+        filter: Option<&str>,
+    ) -> Result<ScimListResponse<ScimUser>> {
+        self.list_users_with_options(&ScimQueryOptions {
+            org_id: org_id.map(String::from),
+            filter: filter.map(String::from),
+            ..Default::default()
+        })
+        .await
+    }
+
+    /// Apply RFC 7644 `PATCH` with optimistic concurrency ETag (`If-Match`) check.
+    pub async fn patch_user_if_match(
+        &self,
+        actor: &str,
+        id: &str,
+        if_match: Option<&str>,
+        patch: &ScimPatchRequest,
+    ) -> Result<ScimUser> {
+        let current = self
+            .get_user(id)
+            .await?
+            .ok_or_else(|| anyhow!("SCIM user '{}' not found", id))?;
+        if let Some(expected_etag) = if_match.map(str::trim).filter(|s| !s.is_empty() && *s != "*") {
+            let actual = current.etag();
+            if actual != expected_etag {
+                anyhow::bail!(
+                    "SCIM precondition failed (412): ETag mismatch expected={} actual={}",
+                    expected_etag,
+                    actual
+                );
+            }
+        }
+        self.patch_user(actor, id, patch).await
     }
 
     /// Apply RFC 7644 `PATCH` operations (`active`, `displayName`, `emails`).
@@ -341,6 +554,7 @@ impl ScimService {
         }
 
         user.updated_at_ms = now_ms();
+        user.refresh_meta();
         let val = serde_json::to_value(&user)?;
         self.db
             .client
@@ -398,7 +612,7 @@ impl ScimService {
             anyhow::bail!("SCIM group displayName must be non-empty");
         }
         let now = now_ms();
-        let group = ScimGroup {
+        let mut group = ScimGroup {
             schemas: vec![SCIM_SCHEMA_GROUP.into()],
             id: format!("sgrp_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
             external_id,
@@ -407,7 +621,9 @@ impl ScimService {
             members,
             created_at_ms: now,
             updated_at_ms: now,
+            meta: None,
         };
+        group.refresh_meta();
         let val = serde_json::to_value(&group)?;
         self.db
             .client
@@ -491,6 +707,7 @@ impl ScimService {
             }
         }
         group.updated_at_ms = now_ms();
+        group.refresh_meta();
         let val = serde_json::to_value(&group)?;
         self.db
             .client
@@ -521,6 +738,101 @@ impl ScimService {
             .append_audit(&group.org_id, actor, "scim.group.delete", id, "ok", &group.display_name)
             .await;
         Ok(true)
+    }
+
+    /// Execute RFC 7644 `/scim/v2/Bulk` operations (`POST`/`PATCH`/`DELETE` on `/Users` and `/Groups`)
+    /// with `failOnErrors` threshold enforcement and per-operation ETag (`version`) concurrency checks.
+    pub async fn execute_bulk(
+        &self,
+        actor: &str,
+        org_id: &str,
+        req: &ScimBulkRequest,
+    ) -> Result<ScimBulkResponse> {
+        if req.operations.len() > 100 {
+            anyhow::bail!("SCIM Bulk request exceeds maxOperations (100)");
+        }
+        let max_errors = req.fail_on_errors.unwrap_or(usize::MAX);
+        let mut error_count = 0usize;
+        let mut results = Vec::with_capacity(req.operations.len());
+
+        for op in &req.operations {
+            let method = op.method.trim().to_ascii_uppercase();
+            let path = op.path.trim();
+            let outcome: Result<(String, Option<String>, Option<String>)> = match (method.as_str(), path) {
+                ("POST", "/Users") => {
+                    let uname = op.data["userName"].as_str().unwrap_or_default();
+                    let disp = op.data["displayName"].as_str().map(String::from);
+                    let ext = op.data["externalId"].as_str().map(String::from);
+                    let emails: Vec<ScimEmail> = serde_json::from_value(op.data["emails"].clone()).unwrap_or_default();
+                    let active = op.data["active"].as_bool().unwrap_or(true);
+                    self.create_user(actor, org_id, uname, disp, ext, emails, active)
+                        .await
+                        .map(|u| ("201".to_string(), Some(format!("/scim/v2/Users/{}", u.id)), Some(u.etag())))
+                }
+                ("PATCH", p) if p.starts_with("/Users/") => {
+                    let id = p.trim_start_matches("/Users/");
+                    match serde_json::from_value::<ScimPatchRequest>(op.data.clone()) {
+                        Ok(patch) => self
+                            .patch_user_if_match(actor, id, op.version.as_deref(), &patch)
+                            .await
+                            .map(|u| ("200".to_string(), Some(format!("/scim/v2/Users/{}", u.id)), Some(u.etag()))),
+                        Err(e) => Err(anyhow!("Invalid PATCH payload: {}", e)),
+                    }
+                }
+                ("DELETE", p) if p.starts_with("/Users/") => {
+                    let id = p.trim_start_matches("/Users/");
+                    self.delete_user(actor, id)
+                        .await
+                        .map(|ok| (if ok { "204" } else { "404" }.to_string(), Some(format!("/scim/v2/Users/{}", id)), None))
+                }
+                ("POST", "/Groups") => {
+                    let dname = op.data["displayName"].as_str().unwrap_or_default();
+                    let ext = op.data["externalId"].as_str().map(String::from);
+                    let members: Vec<ScimGroupMember> = serde_json::from_value(op.data["members"].clone()).unwrap_or_default();
+                    self.create_group(actor, org_id, dname, ext, members)
+                        .await
+                        .map(|g| ("201".to_string(), Some(format!("/scim/v2/Groups/{}", g.id)), Some(g.etag())))
+                }
+                ("DELETE", p) if p.starts_with("/Groups/") => {
+                    let id = p.trim_start_matches("/Groups/");
+                    self.delete_group(actor, id)
+                        .await
+                        .map(|ok| (if ok { "204" } else { "404" }.to_string(), Some(format!("/scim/v2/Groups/{}", id)), None))
+                }
+                _ => Err(anyhow!("Unsupported SCIM Bulk operation: {} {}", method, path)),
+            };
+
+            match outcome {
+                Ok((status, location, version)) => results.push(ScimBulkOperationResult {
+                    method,
+                    bulk_id: op.bulk_id.clone(),
+                    version,
+                    location,
+                    status,
+                    response: None,
+                }),
+                Err(e) => {
+                    error_count += 1;
+                    let code = if e.to_string().contains("412") { "412" } else { "400" };
+                    results.push(ScimBulkOperationResult {
+                        method,
+                        bulk_id: op.bulk_id.clone(),
+                        version: None,
+                        location: None,
+                        status: code.to_string(),
+                        response: Some(serde_json::json!({ "detail": e.to_string() })),
+                    });
+                    if error_count >= max_errors {
+                        break;
+                    }
+                }
+            }
+        }
+
+        Ok(ScimBulkResponse {
+            schemas: vec![SCIM_SCHEMA_BULK_RESP.into()],
+            operations: results,
+        })
     }
 
     /// Helper verifying that SCIM deprovisioning never destroys the underlying personal identity.
@@ -637,5 +949,96 @@ mod tests {
         assert!(sessions.validate_session(&org_tok).await.unwrap().is_none());
         assert!(sessions.validate_session(&personal_tok).await.unwrap().is_some());
         assert!(scim.identity_is_active(&u.id).await);
+
+        // RFC 7644 ETag optimistic concurrency (`If-Match`), sorting, pagination & Bulk operations
+        let spc = ScimService::service_provider_config();
+        assert_eq!(spc["bulk"]["supported"], true);
+        assert_eq!(spc["sort"]["supported"], true);
+        assert_eq!(spc["etag"]["supported"], true);
+
+        let bulk = scim
+            .execute_bulk(
+                "okta-scim",
+                &org.org_id,
+                &ScimBulkRequest {
+                    schemas: vec![SCIM_SCHEMA_BULK_REQ.into()],
+                    fail_on_errors: Some(2),
+                    operations: vec![
+                        ScimBulkOperation {
+                            method: "POST".into(),
+                            path: "/Users".into(),
+                            bulk_id: Some("b1".into()),
+                            version: None,
+                            data: serde_json::json!({ "userName": "alice@acme.example", "displayName": "Alice" }),
+                        },
+                        ScimBulkOperation {
+                            method: "POST".into(),
+                            path: "/Users".into(),
+                            bulk_id: Some("b2".into()),
+                            version: None,
+                            data: serde_json::json!({ "userName": "zoe@acme.example", "displayName": "Zoe" }),
+                        },
+                    ],
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(bulk.operations.len(), 2);
+        assert_eq!(bulk.operations[0].status, "201");
+        let alice_etag = bulk.operations[0].version.clone().unwrap();
+        assert!(alice_etag.starts_with("W/\""));
+
+        // Sorted pagination (`sortBy=userName`, `sortOrder=descending`, `startIndex=1`, `count=2`)
+        let page1 = scim
+            .list_users_with_options(&ScimQueryOptions {
+                org_id: Some(org.org_id.clone()),
+                sort_by: Some("userName".into()),
+                sort_order: Some("descending".into()),
+                start_index: Some(1),
+                count: Some(2),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(page1.total_results, 3);
+        assert_eq!(page1.items_per_page, 2);
+        assert_eq!(page1.resources[0].user_name, "zoe@acme.example");
+
+        // Stale ETag MUST fail closed with 412 precondition failed!
+        let alice_id = bulk.operations[0].location.as_deref().unwrap().trim_start_matches("/scim/v2/Users/");
+        assert!(scim
+            .patch_user_if_match(
+                "okta-scim",
+                alice_id,
+                Some("W/\"stale000000000000\""),
+                &ScimPatchRequest {
+                    schemas: vec![SCIM_SCHEMA_PATCH.into()],
+                    operations: vec![ScimPatchOperation {
+                        op: "replace".into(),
+                        path: Some("displayName".into()),
+                        value: serde_json::json!("Hijacked"),
+                    }],
+                },
+            )
+            .await
+            .is_err());
+        // Matching ETag succeeds and rotates the ETag version
+        let updated_alice = scim
+            .patch_user_if_match(
+                "okta-scim",
+                alice_id,
+                Some(&alice_etag),
+                &ScimPatchRequest {
+                    schemas: vec![SCIM_SCHEMA_PATCH.into()],
+                    operations: vec![ScimPatchOperation {
+                        op: "replace".into(),
+                        path: Some("displayName".into()),
+                        value: serde_json::json!("Alice Updated"),
+                    }],
+                },
+            )
+            .await
+            .unwrap();
+        assert_ne!(updated_alice.etag(), alice_etag);
     }
 }

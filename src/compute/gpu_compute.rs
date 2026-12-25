@@ -262,6 +262,39 @@ pub fn enumerate_gpu_adapters() -> Vec<GpuAdapterSummary> {
     Vec::new()
 }
 
+/// Probe real kernel-exposed VRAM counters on Linux DRM devices (`/sys/class/drm/card*/device/mem_info_vram_*`)
+/// matching PCI vendor/device IDs (supports AMD `amdgpu` and DRM drivers with zero external crates).
+#[cfg(all(feature = "exec-gpu", target_os = "linux"))]
+fn probe_linux_drm_vram(vendor_id: u32, device_id: u32) -> Option<(u64, u64)> {
+    let entries = std::fs::read_dir("/sys/class/drm").ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with("card") || name.contains('-') {
+            continue;
+        }
+        let dev = entry.path().join("device");
+        let v_hex = std::fs::read_to_string(dev.join("vendor")).ok()?;
+        let d_hex = std::fs::read_to_string(dev.join("device")).ok()?;
+        let v = u32::from_str_radix(v_hex.trim().trim_start_matches("0x"), 16).ok()?;
+        let d = u32::from_str_radix(d_hex.trim().trim_start_matches("0x"), 16).ok()?;
+        if v == vendor_id && d == device_id {
+            let total: u64 = std::fs::read_to_string(dev.join("mem_info_vram_total"))
+                .ok()?
+                .trim()
+                .parse()
+                .ok()?;
+            let used: u64 = std::fs::read_to_string(dev.join("mem_info_vram_used"))
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(0);
+            if total > 0 {
+                return Some((total, total.saturating_sub(used)));
+            }
+        }
+    }
+    None
+}
+
 /// Convert discovered `wgpu` adapters into `GpuInfo` telemetry records for 4D placement.
 #[cfg(feature = "exec-gpu")]
 pub fn discover_wgpu_gpu_info() -> Vec<crate::compute::telemetry::GpuInfo> {
@@ -275,12 +308,20 @@ pub fn discover_wgpu_gpu_info() -> Vec<crate::compute::telemetry::GpuInfo> {
         if !seen_hw.insert((a.vendor_id, a.device_id, a.name.clone())) {
             continue;
         }
+        #[cfg(target_os = "linux")]
+        let measured = probe_linux_drm_vram(a.vendor_id, a.device_id);
+        #[cfg(not(target_os = "linux"))]
+        let measured: Option<(u64, u64)> = None;
+
+        let (vram_total, vram_free, vram_measured) = match measured {
+            Some((total, free)) => (total, free, true),
+            None => (a.estimated_vram_bytes, a.estimated_vram_bytes, false),
+        };
         out.push(crate::compute::telemetry::GpuInfo {
             name: format!("{} ({})", a.name, a.backend),
-            vram_total: a.estimated_vram_bytes,
-            vram_free: a.estimated_vram_bytes,
-            // Explicitly mark wgpu buffer-limit estimate as unmeasured (not live OS free-VRAM counter!)
-            vram_measured: false,
+            vram_total,
+            vram_free,
+            vram_measured,
             backend: Some(a.backend),
         });
     }

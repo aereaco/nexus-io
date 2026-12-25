@@ -29,7 +29,7 @@ PY
 
 echo "=== [2/5] Module Isolation Check (core must not pull optional GUI/WASM/GPU/Shell crates) ==="
 CORE_TREE="$(cargo tree --no-default-features --features core --prefix none --edges normal)"
-for forbidden in "wasmtime " "wry " "tao " "nvml-wrapper " "nu-engine "; do
+for forbidden in "wasmtime " "wry " "tao " "nvml-wrapper " "nu-engine " "nexus-mcp " "nexus-lsp "; do
   if echo "$CORE_TREE" | grep -q "^${forbidden}"; then
     echo "ERROR: Forbidden optional crate '${forbidden}' leaked into 'core' profile!" >&2
     exit 1

@@ -30,7 +30,8 @@ let package = Package(
                 "build-xcframework.sh"
             ],
             sources: [
-                "NexusHostViewController.swift"
+                "NexusHostViewController.swift",
+                "NexusPacketTunnelProvider.swift"
             ]
         )
     ]

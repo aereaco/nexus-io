@@ -29,6 +29,8 @@ pub struct PgWireSession {
     pub require_auth: bool,
     pub authenticated: bool,
     pub pending_user: Option<String>,
+    prepared_stmts: HashMap<String, String>,
+    portals: HashMap<String, (String, Vec<Option<String>>)>,
     #[cfg(feature = "auth")]
     pub auth: Option<crate::auth::AuthContext>,
 }
@@ -43,6 +45,8 @@ impl PgWireSession {
             require_auth: false,
             authenticated: true,
             pending_user: None,
+            prepared_stmts: HashMap::new(),
+            portals: HashMap::new(),
             #[cfg(feature = "auth")]
             auth: None,
         }
@@ -62,6 +66,8 @@ impl PgWireSession {
             require_auth: true,
             authenticated: false,
             pending_user: Some(user.into()),
+            prepared_stmts: HashMap::new(),
+            portals: HashMap::new(),
             #[cfg(feature = "auth")]
             auth: None,
         }
@@ -159,6 +165,7 @@ impl PgWireSession {
         out.push(b'R');
         out.extend_from_slice(&8i32.to_be_bytes());
         out.extend_from_slice(&0i32.to_be_bytes());
+        write_startup_parameters(&mut out);
         write_ready_for_query(&mut out);
         out
     }
@@ -248,6 +255,7 @@ impl PgWireSession {
                             out.push(b'R');
                             out.extend_from_slice(&8i32.to_be_bytes());
                             out.extend_from_slice(&0i32.to_be_bytes());
+                            write_startup_parameters(&mut out);
                             write_ready_for_query(&mut out);
                         }
                         Err(e) => {
@@ -298,6 +306,131 @@ impl PgWireSession {
                 }
                 write_ready_for_query(&mut out);
             }
+            b'P' => {
+                // Extended Query Protocol: Parse (`stmt\0 query\0 num_param_oids:i16 ...`)
+                if self.require_auth && !self.authenticated {
+                    write_error_response("authentication required before Parse", &mut out);
+                    return Ok(out);
+                }
+                let mut parts = payload.splitn(3, |&b| b == 0);
+                let stmt_name = String::from_utf8_lossy(parts.next().unwrap_or_default()).to_string();
+                let query = String::from_utf8_lossy(parts.next().unwrap_or_default()).to_string();
+                self.prepared_stmts.insert(stmt_name, query);
+                write_msg(b'1', &[], &mut out); // ParseComplete
+            }
+            b'B' => {
+                // Extended Query Protocol: Bind (`portal\0 stmt\0 fmt_cnt:i16 ... param_cnt:i16 ...`)
+                if self.require_auth && !self.authenticated {
+                    write_error_response("authentication required before Bind", &mut out);
+                    return Ok(out);
+                }
+                let Some(p_end) = payload.iter().position(|&b| b == 0) else {
+                    write_error_response("Malformed Bind frame (missing portal)", &mut out);
+                    return Ok(out);
+                };
+                let portal = String::from_utf8_lossy(&payload[..p_end]).to_string();
+                let rest = &payload[p_end + 1..];
+                let Some(s_end) = rest.iter().position(|&b| b == 0) else {
+                    write_error_response("Malformed Bind frame (missing statement)", &mut out);
+                    return Ok(out);
+                };
+                let stmt = String::from_utf8_lossy(&rest[..s_end]).to_string();
+                let mut pos = s_end + 1;
+                let mut params: Vec<Option<String>> = Vec::new();
+                if rest.len() >= pos + 2 {
+                    let fmt_cnt = i16::from_be_bytes([rest[pos], rest[pos + 1]]) as usize;
+                    pos += 2 + fmt_cnt * 2;
+                }
+                if rest.len() >= pos + 2 {
+                    let param_cnt = i16::from_be_bytes([rest[pos], rest[pos + 1]]) as usize;
+                    pos += 2;
+                    for _ in 0..param_cnt {
+                        if rest.len() < pos + 4 {
+                            break;
+                        }
+                        let plen = i32::from_be_bytes([rest[pos], rest[pos + 1], rest[pos + 2], rest[pos + 3]]);
+                        pos += 4;
+                        if plen < 0 {
+                            params.push(None);
+                        } else {
+                            let ulen = plen as usize;
+                            let end = (pos + ulen).min(rest.len());
+                            params.push(Some(String::from_utf8_lossy(&rest[pos..end]).to_string()));
+                            pos = end;
+                        }
+                    }
+                }
+                self.portals.insert(portal, (stmt, params));
+                write_msg(b'2', &[], &mut out); // BindComplete
+            }
+            b'D' => {
+                // Extended Query Protocol: Describe (`'S'|'P'` + `name\0`)
+                let kind = payload.first().copied().unwrap_or(b'S');
+                let name = payload
+                    .get(1..)
+                    .map(|s| String::from_utf8_lossy(s.strip_suffix(&[0]).unwrap_or(s)).to_string())
+                    .unwrap_or_default();
+                if kind == b'S' {
+                    let q = self.prepared_stmts.get(&name).cloned().unwrap_or_default();
+                    let pcount = count_pg_placeholders(&q);
+                    let mut pd = Vec::with_capacity(2 + pcount * 4);
+                    pd.extend_from_slice(&(pcount as i16).to_be_bytes());
+                    for _ in 0..pcount {
+                        pd.extend_from_slice(&25i32.to_be_bytes()); // TEXT OID
+                    }
+                    write_msg(b't', &pd, &mut out); // ParameterDescription
+                }
+                write_msg(b'n', &[], &mut out); // NoData (resolved dynamically on Execute)
+            }
+            b'E' => {
+                // Extended Query Protocol: Execute (`portal\0 max_rows:i32`)
+                if self.require_auth && !self.authenticated {
+                    write_error_response("authentication required before Execute", &mut out);
+                    return Ok(out);
+                }
+                let p_end = payload.iter().position(|&b| b == 0).unwrap_or(payload.len());
+                let portal_name = String::from_utf8_lossy(&payload[..p_end]).to_string();
+                let Some((stmt_name, params)) = self.portals.get(&portal_name).cloned() else {
+                    write_error_response(&format!("Portal '{}' does not exist", portal_name), &mut out);
+                    return Ok(out);
+                };
+                let Some(raw_sql) = self.prepared_stmts.get(&stmt_name).cloned() else {
+                    write_error_response(&format!("Prepared statement '{}' does not exist", stmt_name), &mut out);
+                    return Ok(out);
+                };
+                let sql = substitute_pg_params(&raw_sql, &params);
+                let exec = self.execute_scoped_sql(&sql);
+                match exec {
+                    Ok(rows) => {
+                        encode_result_set(&rows, &mut out);
+                        write_command_complete(&format!("SELECT {}", rows.len()), &mut out);
+                    }
+                    Err(e) => {
+                        write_error_response(&e.to_string(), &mut out);
+                    }
+                }
+            }
+            b'C' => {
+                // Close (`'S'|'P'` + `name\0`)
+                let kind = payload.first().copied().unwrap_or(b'S');
+                let name = payload
+                    .get(1..)
+                    .map(|s| String::from_utf8_lossy(s.strip_suffix(&[0]).unwrap_or(s)).to_string())
+                    .unwrap_or_default();
+                if kind == b'S' {
+                    self.prepared_stmts.remove(&name);
+                } else if kind == b'P' {
+                    self.portals.remove(&name);
+                }
+                write_msg(b'3', &[], &mut out); // CloseComplete
+            }
+            b'H' => {
+                // Flush: no-op
+            }
+            b'S' => {
+                // Sync
+                write_ready_for_query(&mut out);
+            }
             b'X' => {
                 // Terminate
             }
@@ -311,6 +444,94 @@ impl PgWireSession {
         }
         Ok(out)
     }
+    fn execute_scoped_sql(&self, sql: &str) -> Result<Vec<Value>> {
+        #[cfg(feature = "auth")]
+        if let Some(ref auth) = self.auth {
+            return self.db.query_scoped_with_auth(
+                &self.ns,
+                &self.database,
+                sql,
+                vec![],
+                auth.clone(),
+            );
+        }
+        self.db.query_scoped(&self.ns, &self.database, sql, vec![])
+    }
+}
+
+fn pg_oid_for_value(v: Option<&Value>) -> i32 {
+    match v {
+        Some(Value::Bool(_)) => 16,     // BOOL
+        Some(Value::Int(_)) => 20,      // INT8
+        Some(Value::Float(_)) => 701,   // FLOAT8
+        Some(Value::Object(_)) | Some(Value::Array(_)) => 3802, // JSONB
+        _ => 25,                        // TEXT
+    }
+}
+
+fn count_pg_placeholders(sql: &str) -> usize {
+    let bytes = sql.as_bytes();
+    let mut max_idx = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            let mut j = i + 1;
+            let mut n = 0usize;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                n = n * 10 + (bytes[j] - b'0') as usize;
+                j += 1;
+            }
+            if j > i + 1 && n > max_idx {
+                max_idx = n;
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    max_idx
+}
+
+fn substitute_pg_params(sql: &str, params: &[Option<String>]) -> String {
+    let mut out = sql.to_string();
+    // Replace highest index first so `$10` isn't corrupted by `$1`.
+    for idx in (1..=params.len()).rev() {
+        let placeholder = format!("${}", idx);
+        let replacement = match &params[idx - 1] {
+            None => "NONE".to_string(),
+            Some(s) => {
+                if s.parse::<i64>().is_ok() || s.parse::<f64>().is_ok() || s == "true" || s == "false" {
+                    s.clone()
+                } else {
+                    format!("'{}'", s.replace('\'', "''"))
+                }
+            }
+        };
+        out = out.replace(&placeholder, &replacement);
+    }
+    out
+}
+
+fn write_startup_parameters(out: &mut Vec<u8>) {
+    for (k, v) in [
+        ("server_version", "16.0 (NexusDb)"),
+        ("client_encoding", "UTF8"),
+        ("server_encoding", "UTF8"),
+        ("DateStyle", "ISO, MDY"),
+        ("standard_conforming_strings", "on"),
+    ] {
+        let mut body = Vec::with_capacity(k.len() + v.len() + 2);
+        body.extend_from_slice(k.as_bytes());
+        body.push(0);
+        body.extend_from_slice(v.as_bytes());
+        body.push(0);
+        write_msg(b'S', &body, out);
+    }
+    // BackendKeyData ('K'): pid + secret_key
+    let mut bkd = Vec::with_capacity(8);
+    bkd.extend_from_slice(&1i32.to_be_bytes());
+    bkd.extend_from_slice(&0x4e58_4442i32.to_be_bytes());
+    write_msg(b'K', &bkd, out);
 }
 
 fn encode_result_set(rows: &[Value], out: &mut Vec<u8>) {
@@ -324,15 +545,20 @@ fn encode_result_set(rows: &[Value], out: &mut Vec<u8>) {
         return;
     }
 
-    // RowDescription ('T')
+    // RowDescription ('T') with real PG column OIDs inferred from row values
     let mut desc = Vec::new();
     desc.extend_from_slice(&(cols.len() as i16).to_be_bytes());
     for col in &cols {
+        let sample = rows.first().and_then(|r| match r {
+            Value::Object(map) => map.get(col),
+            other => Some(other),
+        });
+        let oid = pg_oid_for_value(sample);
         desc.extend_from_slice(col.as_bytes());
         desc.push(0);
         desc.extend_from_slice(&0i32.to_be_bytes()); // table OID
         desc.extend_from_slice(&0i16.to_be_bytes()); // attr num
-        desc.extend_from_slice(&25i32.to_be_bytes()); // TEXT OID = 25
+        desc.extend_from_slice(&oid.to_be_bytes());
         desc.extend_from_slice(&(-1i16).to_be_bytes()); // typelen
         desc.extend_from_slice(&(-1i32).to_be_bytes()); // typemod
         desc.extend_from_slice(&0i16.to_be_bytes()); // text format
@@ -393,4 +619,66 @@ fn write_msg(tag: u8, body: &[u8], out: &mut Vec<u8>) {
     out.push(tag);
     out.extend_from_slice(&((4 + body.len()) as i32).to_be_bytes());
     out.extend_from_slice(body);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        write_msg(tag, body, &mut out);
+        out
+    }
+
+    #[test]
+    fn pgwire_extended_query_protocol_and_typed_oids() {
+        let db = NexusDb::open_mem();
+        let mut sess = PgWireSession::new(db, "ns_pg", "db_pg");
+        let startup = sess.startup_response();
+        assert!(startup.contains(&b'S')); // ParameterStatus
+        assert!(startup.contains(&b'K')); // BackendKeyData
+        assert!(startup.contains(&b'Z')); // ReadyForQuery
+
+        // Seed record via Simple Query
+        let q = PgWireSession::encode_query_frame("CREATE item:1 SET name = 'alpha', qty = 42, active = true;");
+        let r = sess.handle_frame(&q).unwrap();
+        assert!(r.contains(&b'C'));
+
+        // Extended Query: Parse -> Bind ($1 = 42) -> Describe -> Execute -> Sync -> Close
+        let mut parse_body = Vec::new();
+        parse_body.extend_from_slice(b"s1\0");
+        parse_body.extend_from_slice(b"SELECT name, qty, active FROM item WHERE qty = $1;\0");
+        parse_body.extend_from_slice(&0i16.to_be_bytes());
+        let p_resp = sess.handle_frame(&frame(b'P', &parse_body)).unwrap();
+        assert_eq!(p_resp[0], b'1'); // ParseComplete
+
+        let mut bind_body = Vec::new();
+        bind_body.extend_from_slice(b"p1\0"); // portal
+        bind_body.extend_from_slice(b"s1\0"); // stmt
+        bind_body.extend_from_slice(&0i16.to_be_bytes()); // 0 param formats
+        bind_body.extend_from_slice(&1i16.to_be_bytes()); // 1 param
+        bind_body.extend_from_slice(&2i32.to_be_bytes()); // len "42"
+        bind_body.extend_from_slice(b"42");
+        bind_body.extend_from_slice(&0i16.to_be_bytes()); // 0 result formats
+        let b_resp = sess.handle_frame(&frame(b'B', &bind_body)).unwrap();
+        assert_eq!(b_resp[0], b'2'); // BindComplete
+
+        let d_resp = sess.handle_frame(&frame(b'D', b"Ss1\0")).unwrap();
+        assert_eq!(d_resp[0], b't'); // ParameterDescription
+
+        let mut exec_body = Vec::new();
+        exec_body.extend_from_slice(b"p1\0");
+        exec_body.extend_from_slice(&0i32.to_be_bytes());
+        let e_resp = sess.handle_frame(&frame(b'E', &exec_body)).unwrap();
+        assert!(e_resp.contains(&b'T')); // RowDescription
+        assert!(e_resp.contains(&b'D')); // DataRow
+        assert!(String::from_utf8_lossy(&e_resp).contains("alpha"));
+
+        let s_resp = sess.handle_frame(&frame(b'S', &[])).unwrap();
+        assert_eq!(s_resp[0], b'Z'); // ReadyForQuery
+
+        let c_resp = sess.handle_frame(&frame(b'C', b"Ss1\0")).unwrap();
+        assert_eq!(c_resp[0], b'3'); // CloseComplete
+    }
 }

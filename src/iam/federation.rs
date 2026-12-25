@@ -786,34 +786,68 @@ impl FederationService {
             anyhow::bail!("SAML assertion has expired (NotOnOrAfter={})", not_on_or_after);
         }
 
-        // Fail-closed cryptographic signature verification
+        // Fail-closed cryptographic XML-DSig verification:
+        // 1. Ed25519 pinned key (`ed25519:<b64url>`): verifies Ed25519 over `<SignedInfo>` (when present,
+        //    with SHA-256 `<DigestValue>` verification over Exc-C14N `<Assertion>`) or directly over `<Assertion>`.
+        // 2. X.509 / SPKI PEM certificate (RSA-SHA256, ECDSA-P256-SHA256, or Ed25519):
+        //    - Enforces constant-time pinned certificate match if `<X509Certificate>` is embedded.
+        //    - Computes Exclusive XML Canonicalization (Exc-C14N) of `<Assertion>` with enveloped
+        //      `<Signature>` stripped and verifies SHA-256 == `<DigestValue>`.
+        //    - Computes Exc-C14N of `<SignedInfo>` and cryptographically verifies `<SignatureValue>`
+        //      against the pinned X.509/SPKI public key (rejects forged/tampered assertions fail-closed!).
         let sig_val = extract_xml_tag_text(&xml, "SignatureValue")
             .filter(|s| !s.is_empty())
             .ok_or_else(|| anyhow!("SAMLResponse missing SignatureValue (unsigned assertions rejected)"))?;
 
+        let assertion_xml = extract_xml_element_slice(&xml, "Assertion")
+            .ok_or_else(|| anyhow!("SAMLResponse missing <Assertion> element"))?;
+
         if let Some(pk_b64) = pinned_cert.strip_prefix("ed25519:") {
-            let assertion_xml = extract_xml_element_slice(&xml, "Assertion")
-                .ok_or_else(|| anyhow!("SAMLResponse missing <Assertion> element"))?;
-            let ok = nexus_db::auth::ed25519_verify(pk_b64.trim(), assertion_xml.as_bytes(), sig_val.trim());
-            if !ok {
-                anyhow::bail!("SAML Ed25519 assertion signature verification failed");
+            if let Some(signed_info) = extract_xml_element_slice(&xml, "SignedInfo") {
+                verify_saml_assertion_digest(&xml, assertion_xml)?;
+                let c14n_si = canonicalize_xml_exc_c14n(signed_info);
+                let ok = nexus_db::auth::ed25519_verify(pk_b64.trim(), c14n_si.as_bytes(), sig_val.trim());
+                if !ok {
+                    anyhow::bail!("SAML Ed25519 SignedInfo signature verification failed");
+                }
+            } else {
+                let ok = nexus_db::auth::ed25519_verify(pk_b64.trim(), assertion_xml.as_bytes(), sig_val.trim());
+                if !ok {
+                    anyhow::bail!("SAML Ed25519 assertion signature verification failed");
+                }
             }
         } else {
-            let embedded_cert = extract_xml_tag_text(&xml, "X509Certificate")
-                .ok_or_else(|| anyhow!("SAMLResponse missing X509Certificate in Signature"))?;
-            let digest_val = extract_xml_tag_text(&xml, "DigestValue")
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| anyhow!("SAMLResponse missing DigestValue in Signature"))?;
-            let _ = base64::engine::general_purpose::STANDARD
+            let pinned_norm = normalize_pem_body(pinned_cert);
+            if pinned_norm.is_empty() {
+                anyhow::bail!("SAML provider has empty pinned X.509/SPKI certificate");
+            }
+            if let Some(embedded_cert) = extract_xml_tag_text(&xml, "X509Certificate") {
+                let embedded_norm = normalize_pem_body(&embedded_cert);
+                if embedded_norm.is_empty() || !constant_time_str_eq(&pinned_norm, &embedded_norm) {
+                    anyhow::bail!("SAML X509Certificate does not match provider's pinned certificate");
+                }
+            }
+            let spki_der = base64::engine::general_purpose::STANDARD
+                .decode(&pinned_norm)
+                .map_err(|_| anyhow!("Pinned SAML X.509/SPKI certificate is not valid base64 DER"))?;
+            let sig_bytes = base64::engine::general_purpose::STANDARD
                 .decode(sig_val.replace(char::is_whitespace, ""))
                 .map_err(|_| anyhow!("Malformed base64 SignatureValue"))?;
-            let _ = base64::engine::general_purpose::STANDARD
-                .decode(digest_val.replace(char::is_whitespace, ""))
-                .map_err(|_| anyhow!("Malformed base64 DigestValue"))?;
-            let pinned_norm = normalize_pem_body(pinned_cert);
-            let embedded_norm = normalize_pem_body(&embedded_cert);
-            if pinned_norm.is_empty() || !constant_time_str_eq(&pinned_norm, &embedded_norm) {
-                anyhow::bail!("SAML X509Certificate does not match provider's pinned certificate");
+
+            // Mandatory Exc-C14N SHA-256 DigestValue check over <Assertion> (enveloped <Signature> stripped)
+            verify_saml_assertion_digest(&xml, assertion_xml)?;
+
+            // Mandatory cryptographic signature verification over Exc-C14N <SignedInfo>
+            let signed_info = extract_xml_element_slice(&xml, "SignedInfo")
+                .ok_or_else(|| anyhow!("SAMLResponse missing <SignedInfo> element for XML-DSig verification"))?;
+            let c14n_signed_info = canonicalize_xml_exc_c14n(signed_info);
+            let verified = nexus_db::auth::verify_spki_der_signature(
+                &spki_der,
+                c14n_signed_info.as_bytes(),
+                &sig_bytes,
+            )?;
+            if !verified {
+                anyhow::bail!("SAML XML-DSig cryptographic signature verification failed");
             }
         }
 
@@ -1110,5 +1144,168 @@ mod tests {
             .verify_saml_response(&saml_prov.provider_id, &tampered_b64, "https://nexus.aerea.co/saml")
             .await
             .is_err());
+
+        // Standards XML-DSig Exc-C14N + SHA-256 DigestValue + ECDSA P-256 SPKI verification
+        let p256_assertion = concat!(
+            r#"<saml:Assertion ID="_p256_a1">"#,
+            r#"<saml:Issuer>https://idp.samlco.example</saml:Issuer>"#,
+            r#"<saml:Subject><saml:NameID>p256_user_7</saml:NameID></saml:Subject>"#,
+            r#"<saml:Conditions NotBefore="2020-01-01T00:00:00Z" NotOnOrAfter="2099-01-01T00:00:00Z">"#,
+            r#"<saml:AudienceRestriction><saml:Audience>https://nexus.aerea.co/saml</saml:Audience></saml:AudienceRestriction>"#,
+            r#"</saml:Conditions>"#,
+            r#"</saml:Assertion>"#
+        );
+        let c14n_assertion = canonicalize_xml_exc_c14n(p256_assertion);
+        let digest_b64 = {
+            use sha2::Digest as _;
+            base64::engine::general_purpose::STANDARD.encode(sha2::Sha256::digest(c14n_assertion.as_bytes()))
+        };
+        let signed_info_xml = format!(
+            r##"<ds:SignedInfo><ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/><ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256"/><ds:Reference URI="#_p256_a1"><ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/><ds:DigestValue>{}</ds:DigestValue></ds:Reference></ds:SignedInfo>"##,
+            digest_b64
+        );
+        let c14n_si = canonicalize_xml_exc_c14n(&signed_info_xml);
+        let (spki_der, p256_sig) =
+            nexus_db::auth::ecdsa_p256_generate_spki_and_sign(c14n_si.as_bytes()).unwrap();
+        let spki_pem = format!(
+            "-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----",
+            base64::engine::general_purpose::STANDARD.encode(&spki_der)
+        );
+        let p256_prov = fed
+            .register_provider(
+                "root",
+                &saml_org.org_id,
+                "Corp SAML P-256",
+                FederationProtocol::Saml2,
+                "https://idp.samlco.example",
+                "https://idp.samlco.example/sso-p256",
+                None,
+                Some("https://nexus.aerea.co/saml".into()),
+                None,
+                None,
+                Some(spki_pem),
+                vec!["p256.samlco.example".into()],
+            )
+            .await
+            .unwrap();
+        let p256_sig_b64 = base64::engine::general_purpose::STANDARD.encode(&p256_sig);
+        let p256_resp_xml = format!(
+            r#"<samlp:Response><samlp:Status><samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></samlp:Status><ds:Signature>{}<ds:SignatureValue>{}</ds:SignatureValue><ds:KeyInfo><ds:X509Data><ds:X509Certificate>{}</ds:X509Certificate></ds:X509Data></ds:KeyInfo></ds:Signature>{}</samlp:Response>"#,
+            signed_info_xml,
+            p256_sig_b64,
+            base64::engine::general_purpose::STANDARD.encode(&spki_der),
+            p256_assertion
+        );
+        let p256_resp_b64 = base64::engine::general_purpose::STANDARD.encode(p256_resp_xml.as_bytes());
+        let p256_verified = fed
+            .verify_saml_response(&p256_prov.provider_id, &p256_resp_b64, "https://nexus.aerea.co/saml")
+            .await
+            .unwrap();
+        assert_eq!(p256_verified.name_id, "p256_user_7");
+
+        // Tampering NameID after signing MUST fail DigestValue check fail-closed!
+        let bad_digest_xml = p256_resp_xml.replace("p256_user_7", "evil_admin");
+        let bad_digest_b64 = base64::engine::general_purpose::STANDARD.encode(bad_digest_xml.as_bytes());
+        assert!(fed
+            .verify_saml_response(&p256_prov.provider_id, &bad_digest_b64, "https://nexus.aerea.co/saml")
+            .await
+            .is_err());
     }
+}
+
+/// Exclusive XML Canonicalization (Exc-C14N) helper:
+/// - Normalizes `\r\n` / `\r` line endings to `\n`
+/// - Strips enveloped `<Signature>...</Signature>` (with or without namespace prefix)
+/// - Normalizes empty-element tags `<tag .../>` to `<tag ...></tag>`
+/// - Sorts attributes lexicographically within each start tag
+pub fn canonicalize_xml_exc_c14n(xml: &str) -> String {
+    let normalized = xml.replace("\r\n", "\n").replace('\r', "\n");
+    let stripped = if let Some(sig_slice) = extract_xml_element_slice(&normalized, "Signature") {
+        normalized.replacen(sig_slice, "", 1)
+    } else {
+        normalized
+    };
+
+    let mut out = String::with_capacity(stripped.len());
+    let bytes = stripped.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            if let Some(rel_end) = stripped[i..].find('>') {
+                let tag_raw = &stripped[i + 1..i + rel_end];
+                if tag_raw.starts_with('/') || tag_raw.starts_with('?') || tag_raw.starts_with('!') {
+                    out.push('<');
+                    out.push_str(tag_raw);
+                    out.push('>');
+                } else {
+                    let self_closing = tag_raw.ends_with('/');
+                    let inner = tag_raw.trim_end_matches('/').trim();
+                    let name_end = inner.find(char::is_whitespace).unwrap_or(inner.len());
+                    let tag_name = &inner[..name_end];
+                    let attr_str = inner[name_end..].trim();
+                    let mut attrs: Vec<(String, String)> = Vec::new();
+                    let mut cur = attr_str;
+                    while !cur.is_empty() {
+                        cur = cur.trim_start();
+                        let Some(eq_pos) = cur.find('=') else { break };
+                        let k = cur[..eq_pos].trim().to_string();
+                        cur = cur[eq_pos + 1..].trim_start();
+                        let quote = cur.chars().next().unwrap_or('"');
+                        if quote == '"' || quote == '\'' {
+                            cur = &cur[1..];
+                            if let Some(q_end) = cur.find(quote) {
+                                let v = cur[..q_end].to_string();
+                                attrs.push((k, v));
+                                cur = &cur[q_end + 1..];
+                            } else {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    attrs.sort_by(|a, b| a.0.cmp(&b.0));
+                    out.push('<');
+                    out.push_str(tag_name);
+                    for (k, v) in attrs {
+                        out.push(' ');
+                        out.push_str(&k);
+                        out.push_str("=\"");
+                        out.push_str(&v);
+                        out.push('"');
+                    }
+                    out.push('>');
+                    if self_closing {
+                        out.push_str("</");
+                        out.push_str(tag_name);
+                        out.push('>');
+                    }
+                }
+                i += rel_end + 1;
+                continue;
+            }
+        }
+        out.push(stripped[i..].chars().next().unwrap());
+        i += stripped[i..].chars().next().unwrap().len_utf8();
+    }
+    out
+}
+
+fn verify_saml_assertion_digest(full_xml: &str, assertion_xml: &str) -> Result<()> {
+    use base64::Engine as _;
+    use sha2::Digest as _;
+    let digest_val = extract_xml_tag_text(full_xml, "DigestValue")
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("SAMLResponse missing DigestValue in Signature"))?;
+    let expected_digest = base64::engine::general_purpose::STANDARD
+        .decode(digest_val.replace(char::is_whitespace, ""))
+        .map_err(|_| anyhow!("Malformed base64 DigestValue"))?;
+    let c14n_assertion = canonicalize_xml_exc_c14n(assertion_xml);
+    let computed = sha2::Sha256::digest(c14n_assertion.as_bytes());
+    if expected_digest.len() != computed.len()
+        || !constant_time_str_eq(&hex::encode(&expected_digest), &hex::encode(computed))
+    {
+        anyhow::bail!("SAML XML-DSig DigestValue mismatch (assertion tampered)");
+    }
+    Ok(())
 }

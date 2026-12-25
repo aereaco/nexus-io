@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/nexus-db"]
+members = [".", "crates/nexus-db", "crates/nexus-mcp", "crates/nexus-lsp"]
 resolver = "2"
 
 [package]
@@ -18,7 +18,7 @@ crate-type = ["rlib", "cdylib", "staticlib"]
 # =============================================================================
 # Deployment Profiles (compose fabric `core` with optional `exec-*` / `gui-all`)
 # =============================================================================
-default = ["core", "exec-wasm"]
+default = ["core", "exec-wasm", "ops-mcp", "ops-lsp"]
 
 # Pure fabric participant (ADR-001): identity, IAM, mesh consensus & fencing,
 # NodeCapacityAuthority, CasStore + BlobBridge, Nexus-DB (core+auth+cbor+fts+vector+graphql+gql — 0 extra crates!).
@@ -160,7 +160,9 @@ ops-shell = [
 ]
 ops-k8s = ["dep:serde_norway"]
 ops-gpu = ["dep:nvml-wrapper"]
-ops-all = ["ops-shell", "ops-k8s", "ops-gpu"]
+ops-mcp = ["dep:nexus-mcp"]
+ops-lsp = ["dep:nexus-lsp"]
+ops-all = ["ops-shell", "ops-k8s", "ops-gpu", "ops-mcp", "ops-lsp"]
 
 # =============================================================================
 # Domain 7: GUI (OS-Autodetected Native WebView across Windows/macOS/Linux/Android/iOS)
@@ -182,6 +184,8 @@ hw-all = ["hw-audio", "hw-camera", "hw-embedded", "hw-bluetooth"]
 [dependencies]
 # 1. The Mind (100% MIT-licensed embedded nexus-db — all features controlled strictly via `db-*` flags)
 nexus-db = { path = "crates/nexus-db", default-features = false }
+nexus-mcp = { path = "crates/nexus-mcp", optional = true }
+nexus-lsp = { path = "crates/nexus-lsp", optional = true }
 redb = "2.4"
 openraft = { version = "0.9.26", features = ["serde", "storage-v2"] }
 tokio = { version = "1.0", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "fs", "macros", "signal", "process"] }
@@ -194,8 +198,8 @@ nu-parser = { version = "0.117.0", optional = true }
 nu-cmd-lang = { version = "0.117.0", optional = true }
 
 # 3. The Trampoline (Unified Wasmtime 51 / WASI Runtime — JS, TS, Python, SQLite, SurrealDB run as Wasm)
-wasmtime = { version = "51.0.0", optional = true, default-features = false, features = ["runtime", "threads"] }
-wasmtime-wasi = { version = "51.0.0", optional = true }
+wasmtime = { version = "51.0.2", optional = true, default-features = false, features = ["runtime", "threads"] }
+wasmtime-wasi = { version = "51.0.2", optional = true }
 # 3b. Vendor-Neutral Cross-OS GPU Compute (Vulkan / DX12 / Metal — gated behind `exec-gpu`)
 wgpu = { version = "24", optional = true, default-features = false, features = ["wgsl", "dx12", "metal"] }
 
@@ -240,15 +244,15 @@ uuid = { version = "1.6", features = ["v4"] }
 toml = "0.8"
 
 [target.'cfg(not(target_os = "ios"))'.dependencies]
-wasmtime = { version = "51.0.0", optional = true, default-features = false, features = ["cranelift", "runtime", "wat", "threads"] }
+wasmtime = { version = "51.0.2", optional = true, default-features = false, features = ["cranelift", "runtime", "wat", "threads"] }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 get_if_addrs = "0.5.3"
 nu-cli = { version = "0.117.0", optional = true }
 rustyline = { version = "15.0", optional = true }
 nvml-wrapper = { version = "0.10", optional = true }
-wry = { version = "0.51", optional = true }
-tao = { version = "0.33", optional = true }
+wry = { version = "0.58", optional = true }
+tao = { version = "0.38", optional = true }
 
 [target.'cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))'.dependencies]
 boringtun = { version = "0.7.1", optional = true, features = ["device"] }
