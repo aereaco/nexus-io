@@ -437,12 +437,56 @@ pub async fn mesh_db_exec(req: &mut Request, depot: &mut Depot, res: &mut Respon
 // 1. Term-Fenced Binary WAL Replication & Catch-Up Sync (ZCZS Raw Bytes)
 // =============================================================================
 
+/// Pure, deterministic quorum calculation for Nexus-DB WAL replication.
+///
+/// Fails closed if OpenRaft has no committed voter set or if the local node is not a
+/// committed voter — non-voting learners can NEVER satisfy or inflate write quorum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WalQuorumPlan {
+    pub voter_count: usize,
+    pub required_voter_acks: usize,
+}
+
+pub fn compute_wal_quorum_plan(
+    local_raft_id: u64,
+    voter_ids: &std::collections::BTreeSet<u64>,
+) -> Result<WalQuorumPlan> {
+    if voter_ids.is_empty() {
+        anyhow::bail!(
+            "Nexus-DB replication refused (fail-closed): OpenRaft committed voter set is empty"
+        );
+    }
+    if !voter_ids.contains(&local_raft_id) {
+        anyhow::bail!(
+            "Nexus-DB replication refused (fail-closed): local node {} is not a committed OpenRaft voter (voters={:?})",
+            local_raft_id,
+            voter_ids
+        );
+    }
+    let voter_count = voter_ids.len();
+    let required_voter_acks = (voter_count / 2) + 1;
+    Ok(WalQuorumPlan {
+        voter_count,
+        required_voter_acks,
+    })
+}
+
+/// Returns `true` iff `peer_raft_id` is explicitly present in the committed OpenRaft voter set.
+/// Non-voting learners ALWAYS return `false`.
+pub fn is_committed_wal_voter(
+    peer_raft_id: u64,
+    voter_ids: &std::collections::BTreeSet<u64>,
+) -> bool {
+    voter_ids.contains(&peer_raft_id)
+}
+
 /// Replicate a single raw binary `WalFrame` (`Bytes` — O(1) refcount share across peer tasks,
 /// ZERO per-peer payload copy, ZERO JSON/base64!) from the OpenRaft leader to all healthy peers.
 ///
 /// Quorum safety invariant (Stage 4):
 /// - Majority quorum (`required_voter_acks`) is strictly computed over committed OpenRaft **voters**
 ///   only (`voter_ids`), NEVER non-voting learners (such as mobile nodes like `galaxy-a53`).
+/// - Fails closed if the committed voter set is empty or does not contain the local node.
 /// - Non-voting learners still receive the zero-copy WAL frame in real time best-effort without
 ///   ever blocking or jeopardizing voter consensus quorum when disconnected/sleeping.
 pub async fn replicate_wal_frame_to_quorum(st: &Arc<DaemonState>, frame: Bytes) -> Result<usize> {
@@ -455,16 +499,21 @@ pub async fn replicate_wal_frame_to_quorum(st: &Arc<DaemonState>, frame: Bytes) 
         .membership_config
         .voter_ids()
         .collect();
-    let voter_count = if voter_ids.is_empty() {
-        all_nodes.len().max(1)
-    } else {
-        voter_ids.len()
-    };
-    let required_voter_acks = (voter_count / 2) + 1; // Includes self (1 local durable commit)
+    let quorum = compute_wal_quorum_plan(st.raft_node_id, &voter_ids)?;
+    let voter_count = quorum.voter_count;
+    let required_voter_acks = quorum.required_voter_acks;
 
-    let mut voter_acks = 1usize;
+    let mut voter_acks = 1usize; // Includes self (1 local durable commit)
     let mut total_acks = 1usize;
     if all_nodes.len() <= 1 {
+        if voter_acks < required_voter_acks {
+            anyhow::bail!(
+                "Nexus-DB replication quorum not reached: voter_acks={} < required={} (voters={}; no remote peers discovered)",
+                voter_acks,
+                required_voter_acks,
+                voter_count
+            );
+        }
         return Ok(total_acks);
     }
 
@@ -482,7 +531,7 @@ pub async fn replicate_wal_frame_to_quorum(st: &Arc<DaemonState>, frame: Bytes) 
         if entry.node_id == st.node_id {
             continue;
         }
-        let is_voter = voter_ids.is_empty() || voter_ids.contains(&entry.raft_node_id);
+        let is_voter = is_committed_wal_voter(entry.raft_node_id, &voter_ids);
         let frame_share = frame.clone(); // O(1) atomic refcount bump — zero byte copy!
         let url = st.peer_api_url(&entry.api_addr);
         let kid = node_kid.clone();
@@ -2338,5 +2387,55 @@ pub async fn mesh_db_snapshot(req: &mut Request, depot: &mut Depot, res: &mut Re
             res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
             res.render(Json(serde_json::json!({ "error": e.to_string() })));
         }
+    }
+}
+
+#[cfg(test)]
+mod wal_quorum_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn empty_voter_set_fails_closed() {
+        let voters = BTreeSet::new();
+        let err = compute_wal_quorum_plan(1, &voters).unwrap_err();
+        assert!(
+            err.to_string().contains("empty"),
+            "expected empty voter set error, got: {}",
+            err
+        );
+        assert!(!is_committed_wal_voter(1, &voters));
+        assert!(!is_committed_wal_voter(2, &voters));
+    }
+
+    #[test]
+    fn non_voter_local_node_fails_closed() {
+        let voters: BTreeSet<u64> = [1, 2, 3].into_iter().collect();
+        // Learner (raft_node_id = 4) cannot compute or lead a WAL write quorum
+        let err = compute_wal_quorum_plan(4, &voters).unwrap_err();
+        assert!(err.to_string().contains("not a committed OpenRaft voter"));
+    }
+
+    #[test]
+    fn single_node_committed_bootstrap_requires_one_ack() {
+        let voters: BTreeSet<u64> = [1].into_iter().collect();
+        let plan = compute_wal_quorum_plan(1, &voters).unwrap();
+        assert_eq!(plan.voter_count, 1);
+        assert_eq!(plan.required_voter_acks, 1);
+        assert!(is_committed_wal_voter(1, &voters));
+        assert!(!is_committed_wal_voter(2, &voters));
+    }
+
+    #[test]
+    fn three_voters_plus_learners_never_count_learners_toward_quorum() {
+        let voters: BTreeSet<u64> = [1, 2, 3].into_iter().collect();
+        let plan = compute_wal_quorum_plan(1, &voters).unwrap();
+        assert_eq!(plan.voter_count, 3);
+        assert_eq!(plan.required_voter_acks, 2);
+        // Voters classified strictly as voters; learners (4, 5) strictly excluded
+        assert!(is_committed_wal_voter(2, &voters));
+        assert!(is_committed_wal_voter(3, &voters));
+        assert!(!is_committed_wal_voter(4, &voters));
+        assert!(!is_committed_wal_voter(5, &voters));
     }
 }

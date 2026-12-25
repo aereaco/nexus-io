@@ -215,8 +215,9 @@ pub struct CellKey {
 }
 
 /// Universal compute workload executed by a `CellManager` actor.
-/// Wasmtime (`WasiModule`, `WasiCgi`, `JsOnWasm`) is the primary microkernel compute primitive;
-/// `NativeJs` (`quickrs-core`) is retained as a transitional path during the `quickjs.wasm` migration.
+/// Unifies Wasmtime microkernel workloads (`WasiModule`, `WasiCgi`, `JsOnWasm`) and
+/// backend-neutral `ExecutionManager` runtimes (`BackendRuntime`: `Wasm`, `Container`, `Vm`).
+/// `NativeJs` is retained only for backwards-compatible struct layouts.
 #[derive(Debug, Clone)]
 pub enum CellWorkload {
     NativeJs {
@@ -239,6 +240,12 @@ pub enum CellWorkload {
         module_bytes: Vec<u8>,
         doc_root: Option<std::path::PathBuf>,
         fuel_limit: u64,
+    },
+    /// Unified backend-neutral workload dispatched through `ExecutionManager` (`Wasm | Container | Vm`).
+    BackendRuntime {
+        spec: crate::execution::CellExecutionSpec,
+        auth: crate::execution::ExecutionAuthorization,
+        artifact_bytes: Vec<u8>,
     },
 }
 
@@ -333,6 +340,7 @@ struct ActiveCell {
 pub struct CellManager {
     engine: Arc<dyn StateEngine>,
     blobs: Arc<BlobBridge>,
+    execution: Arc<RwLock<Option<Arc<crate::execution::ExecutionManager>>>>,
     #[cfg(feature = "runtime-wasm")]
     crystal: Arc<crate::compute::crystal::CrystalEngine>,
     #[cfg(feature = "runtime-wasm")]
@@ -347,12 +355,18 @@ pub struct CellManager {
 const PERSISTED_CELLS_BUCKET: &str = "nexus-cell-workloads";
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-struct PersistedWasmWorkload {
+struct PersistedCellWorkload {
     app: String,
     cell_id: String,
-    kind: String, // "wasi_module" | "wasi_cgi"
+    kind: String, // "wasi_module" | "wasi_cgi" | "backend_runtime"
+    #[serde(default)]
     fuel_limit: u64,
+    #[serde(default)]
     module_b64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    spec: Option<crate::execution::CellExecutionSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auth: Option<crate::execution::ExecutionAuthorization>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -361,6 +375,8 @@ pub struct CellSummary {
     pub cell_id: String,
     pub state: String,
     pub is_wasm: bool,
+    #[serde(default)]
+    pub runtime_kind: String,
 }
 
 impl CellManager {
@@ -377,6 +393,7 @@ impl CellManager {
         Self {
             engine,
             blobs,
+            execution: Arc::new(RwLock::new(None)),
             #[cfg(feature = "runtime-wasm")]
             crystal,
             #[cfg(feature = "runtime-wasm")]
@@ -387,6 +404,52 @@ impl CellManager {
             states: Arc::new(RwLock::new(HashMap::new())),
             db_configs: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    /// Builder attaching a backend-neutral `ExecutionManager` (`Wasm | Container | Vm`) to this `CellManager`.
+    pub fn with_execution_manager(
+        self,
+        execution: Arc<crate::execution::ExecutionManager>,
+    ) -> Self {
+        Self {
+            execution: Arc::new(RwLock::new(Some(execution))),
+            ..self
+        }
+    }
+
+    /// Attach or replace the `ExecutionManager` used for `CellWorkload::BackendRuntime` cells.
+    pub async fn attach_execution_manager(
+        &self,
+        execution: Arc<crate::execution::ExecutionManager>,
+    ) {
+        *self.execution.write().await = Some(execution);
+    }
+
+    /// Inspect live backend execution status for a `BackendRuntime` cell via `ExecutionManager`.
+    pub async fn inspect_execution(
+        &self,
+        app: &str,
+        cell_id: &str,
+    ) -> Result<Option<crate::execution::ExecutionInstanceReport>> {
+        let key = CellKey {
+            app: app.to_string(),
+            cell_id: cell_id.to_string(),
+        };
+        let spec = {
+            let map = self.active.read().await;
+            match map.get(&key).map(|c| &c.workload) {
+                Some(CellWorkload::BackendRuntime { spec, .. }) => spec.clone(),
+                _ => return Ok(None),
+            }
+        };
+        let exec = self
+            .execution
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("ExecutionManager is not attached to CellManager"))?;
+        exec.inspect(spec.backend, &spec.cell_id, &spec.replica_id)
+            .await
     }
 
     /// Access the underlying `BlobBridge` for CAS manifest inspection and node identity.
@@ -545,8 +608,95 @@ impl CellManager {
             .await
     }
 
-    /// Wake (or reuse) any universal `CellWorkload` (`WasiModule`, `WasiCgi`, `JsOnWasm`, or `NativeJs`)
-    /// under `policy`, acquiring a single-writer CAS lease and hydrating hibernated snapshots for `Elastic` cells.
+    /// Durably persist a wakeable cell workload to `BlobBridge` BEFORE publishing to `self.active`.
+    /// Fails closed on any serialization, bucket, or CAS write error.
+    async fn persist_workload_durably(
+        &self,
+        app: &str,
+        cell_id: &str,
+        workload: &CellWorkload,
+    ) -> Result<()> {
+        use base64::Engine as _;
+        let persist_rec = match workload {
+            CellWorkload::WasiModule {
+                module_bytes,
+                fuel_limit,
+                ..
+            } => Some(PersistedCellWorkload {
+                app: app.to_string(),
+                cell_id: cell_id.to_string(),
+                kind: "wasi_module".to_string(),
+                fuel_limit: *fuel_limit,
+                module_b64: base64::engine::general_purpose::STANDARD.encode(module_bytes),
+                spec: None,
+                auth: None,
+            }),
+            CellWorkload::WasiCgi {
+                module_bytes,
+                fuel_limit,
+                ..
+            } => Some(PersistedCellWorkload {
+                app: app.to_string(),
+                cell_id: cell_id.to_string(),
+                kind: "wasi_cgi".to_string(),
+                fuel_limit: *fuel_limit,
+                module_b64: base64::engine::general_purpose::STANDARD.encode(module_bytes),
+                spec: None,
+                auth: None,
+            }),
+            CellWorkload::BackendRuntime {
+                spec,
+                auth,
+                artifact_bytes,
+            } => Some(PersistedCellWorkload {
+                app: app.to_string(),
+                cell_id: cell_id.to_string(),
+                kind: "backend_runtime".to_string(),
+                fuel_limit: 0,
+                module_b64: base64::engine::general_purpose::STANDARD.encode(artifact_bytes),
+                spec: Some(spec.clone()),
+                auth: Some(auth.clone()),
+            }),
+            CellWorkload::NativeJs { .. } | CellWorkload::JsOnWasm { .. } => None,
+        };
+        if let Some(rec) = persist_rec {
+            let bytes = serde_json::to_vec(&rec).map_err(|e| {
+                anyhow::anyhow!(
+                    "Failed to serialize persisted cell workload {}/{}: {}",
+                    app,
+                    cell_id,
+                    e
+                )
+            })?;
+            self.blobs
+                .create_bucket(PERSISTED_CELLS_BUCKET)
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "Failed to ensure persisted cells bucket '{}': {}",
+                        PERSISTED_CELLS_BUCKET,
+                        e
+                    )
+                })?;
+            let wkey = format!("workloads/{}/{}.json", app, cell_id);
+            self.blobs
+                .put_object(PERSISTED_CELLS_BUCKET, &wkey, bytes::Bytes::from(bytes))
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "Fail-closed persistence error for cell workload {}/{}: {}",
+                        app,
+                        cell_id,
+                        e
+                    )
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Wake (or reuse) any universal `CellWorkload` (`WasiModule`, `WasiCgi`, `JsOnWasm`,
+    /// `BackendRuntime` for `Wasm | Container | Vm`, or `NativeJs`) under `policy`,
+    /// persisting durably BEFORE publishing to `self.active`.
     pub async fn wake_workload(
         &self,
         app: &str,
@@ -559,10 +709,67 @@ impl CellManager {
             cell_id: cell_id.to_string(),
         };
 
-        if let Some(existing) = self.active.write().await.get_mut(&key) {
-            existing.last_active = Instant::now();
-            existing.workload = workload;
-            return Ok(());
+        // Pre-validate BackendRuntime backend availability BEFORE acquiring leases or persisting
+        let exec_mgr_for_backend = if let CellWorkload::BackendRuntime { spec, .. } = &workload {
+            let exec = self
+                .execution
+                .read()
+                .await
+                .clone()
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Cell {}/{} requires ExecutionManager for {:?} backend, but none is attached",
+                        app,
+                        cell_id,
+                        spec.backend
+                    )
+                })?;
+            if exec.get(spec.backend).is_none() {
+                anyhow::bail!(
+                    "Execution backend {:?} requested by cell {}/{} is not registered on this host",
+                    spec.backend,
+                    app,
+                    cell_id
+                );
+            }
+            Some(exec)
+        } else {
+            None
+        };
+
+        // Existing active cell: persist durably FIRST before updating live state
+        if self.active.read().await.contains_key(&key) {
+            if let Err(err) = self.persist_workload_durably(app, cell_id, &workload).await {
+                self.states
+                    .write()
+                    .await
+                    .insert(key, CellLifecycleState::Failed(err.to_string()));
+                crate::observability::global_metrics().inc_cell_failure();
+                return Err(err);
+            }
+            if let (
+                Some(exec),
+                CellWorkload::BackendRuntime {
+                    spec,
+                    auth,
+                    artifact_bytes,
+                },
+            ) = (&exec_mgr_for_backend, &workload)
+            {
+                if let Err(err) = exec.launch(spec, auth, artifact_bytes).await {
+                    self.states
+                        .write()
+                        .await
+                        .insert(key, CellLifecycleState::Failed(err.to_string()));
+                    crate::observability::global_metrics().inc_cell_failure();
+                    return Err(err);
+                }
+            }
+            if let Some(existing) = self.active.write().await.get_mut(&key) {
+                existing.last_active = Instant::now();
+                existing.workload = workload;
+                return Ok(());
+            }
         }
 
         let prev_state = self.cell_state(app, cell_id).await;
@@ -574,6 +781,7 @@ impl CellManager {
         self.states.write().await.insert(key.clone(), transition_state);
 
         let mut lease_etag = None;
+        let mut acquired_lease: Option<(String, String)> = None;
         if let CellPolicy::Elastic { lease_bucket, .. } = &policy {
             let _ = self.blobs.create_bucket(lease_bucket).await;
             let lease_key = format!("leases/{}/{}.lease", app, cell_id);
@@ -594,45 +802,58 @@ impl CellManager {
                 }
             };
             lease_etag = Some(etag);
+            acquired_lease = Some((lease_bucket.clone(), lease_key));
 
             // Hydrate snapshot from `BlobBridge` if the cell was previously hibernated
             let snap_key = format!("snapshots/{}/{}.json", app, cell_id);
             if let Some(snap) = self.blobs.get_object(lease_bucket, &snap_key).await? {
-                self.engine.import_snapshot(app, cell_id, snap).await?;
+                if let Err(err) = self.engine.import_snapshot(app, cell_id, snap).await {
+                    if let Some((b, lk)) = &acquired_lease {
+                        let _ = self.blobs.delete_object(b, lk).await;
+                    }
+                    self.states
+                        .write()
+                        .await
+                        .insert(key, CellLifecycleState::Failed(err.to_string()));
+                    crate::observability::global_metrics().inc_cell_failure();
+                    return Err(err);
+                }
             }
         }
 
-        let persist_rec = match &workload {
-            CellWorkload::WasiModule { module_bytes, fuel_limit, .. } => {
-                use base64::Engine as _;
-                Some(PersistedWasmWorkload {
-                    app: app.to_string(),
-                    cell_id: cell_id.to_string(),
-                    kind: "wasi_module".to_string(),
-                    fuel_limit: *fuel_limit,
-                    module_b64: base64::engine::general_purpose::STANDARD.encode(module_bytes),
-                })
+        // Fail-closed durable persistence BEFORE launching or publishing into `self.active`
+        if let Err(err) = self.persist_workload_durably(app, cell_id, &workload).await {
+            if let Some((b, lk)) = &acquired_lease {
+                let _ = self.blobs.delete_object(b, lk).await;
             }
-            CellWorkload::WasiCgi { module_bytes, fuel_limit, .. } => {
-                use base64::Engine as _;
-                Some(PersistedWasmWorkload {
-                    app: app.to_string(),
-                    cell_id: cell_id.to_string(),
-                    kind: "wasi_cgi".to_string(),
-                    fuel_limit: *fuel_limit,
-                    module_b64: base64::engine::general_purpose::STANDARD.encode(module_bytes),
-                })
-            }
-            _ => None,
-        };
-        if let Some(rec) = persist_rec {
-            if let Ok(bytes) = serde_json::to_vec(&rec) {
-                let _ = self.blobs.create_bucket(PERSISTED_CELLS_BUCKET).await;
-                let wkey = format!("workloads/{}/{}.json", app, cell_id);
-                let _ = self
-                    .blobs
-                    .put_object(PERSISTED_CELLS_BUCKET, &wkey, bytes::Bytes::from(bytes))
-                    .await;
+            self.states
+                .write()
+                .await
+                .insert(key, CellLifecycleState::Failed(err.to_string()));
+            crate::observability::global_metrics().inc_cell_failure();
+            return Err(err);
+        }
+
+        // Launch BackendRuntime workloads through the unified `ExecutionManager`
+        if let (
+            Some(exec),
+            CellWorkload::BackendRuntime {
+                spec,
+                auth,
+                artifact_bytes,
+            },
+        ) = (&exec_mgr_for_backend, &workload)
+        {
+            if let Err(err) = exec.launch(spec, auth, artifact_bytes).await {
+                if let Some((b, lk)) = &acquired_lease {
+                    let _ = self.blobs.delete_object(b, lk).await;
+                }
+                self.states
+                    .write()
+                    .await
+                    .insert(key, CellLifecycleState::Failed(err.to_string()));
+                crate::observability::global_metrics().inc_cell_failure();
+                return Err(err);
             }
         }
 
@@ -657,51 +878,119 @@ impl CellManager {
         Ok(())
     }
 
-    /// Restore all durably persisted Wasm cell workloads from `BlobBridge` on node boot.
+    /// Restore all durably persisted cell workloads from `BlobBridge` on node boot.
+    ///
+    /// Fail-closed contract:
+    /// - Empty/uninitialized bucket returns `Ok(0)`.
+    /// - Storage I/O errors, missing CAS blobs for listed keys, corrupt JSON, invalid Base64,
+    ///   unknown workload kinds, or wake failures return `Err(...)` instead of silently skipping.
     pub async fn restore_persisted_workloads(&self) -> Result<usize> {
         use base64::Engine as _;
-        let objects = match self.blobs.list_objects(PERSISTED_CELLS_BUCKET, Some("workloads/")).await {
-            Ok(list) => list,
-            Err(_) => return Ok(0),
-        };
+        let objects = self
+            .blobs
+            .list_objects(PERSISTED_CELLS_BUCKET, Some("workloads/"))
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "Fail-closed restore error listing persisted cell workloads: {}",
+                    e
+                )
+            })?;
+        if objects.is_empty() {
+            return Ok(0);
+        }
         let mut restored = 0usize;
         for meta in objects {
             if !meta.key.ends_with(".json") {
                 continue;
             }
-            let Ok(Some(raw)) = self.blobs.get_object(PERSISTED_CELLS_BUCKET, &meta.key).await else {
-                continue;
-            };
-            let Ok(rec) = serde_json::from_slice::<PersistedWasmWorkload>(&raw) else {
-                continue;
-            };
-            let Ok(module_bytes) = base64::engine::general_purpose::STANDARD.decode(&rec.module_b64) else {
-                continue;
-            };
+            let raw = self
+                .blobs
+                .get_object(PERSISTED_CELLS_BUCKET, &meta.key)
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "Fail-closed restore I/O error reading '{}': {}",
+                        meta.key,
+                        e
+                    )
+                })?
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Fail-closed restore error: persisted workload '{}' metadata exists but CAS blob is missing",
+                        meta.key
+                    )
+                })?;
+            let rec = serde_json::from_slice::<PersistedCellWorkload>(&raw).map_err(|e| {
+                anyhow::anyhow!(
+                    "Fail-closed restore error: corrupt persisted workload JSON in '{}': {}",
+                    meta.key,
+                    e
+                )
+            })?;
+            let module_bytes = base64::engine::general_purpose::STANDARD
+                .decode(&rec.module_b64)
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "Fail-closed restore error: corrupt base64 payload in '{}': {}",
+                        meta.key,
+                        e
+                    )
+                })?;
             let workload = match rec.kind.as_str() {
                 "wasi_cgi" => CellWorkload::WasiCgi {
                     module_bytes,
                     doc_root: None,
                     fuel_limit: rec.fuel_limit,
                 },
-                _ => CellWorkload::WasiModule {
+                "wasi_module" => CellWorkload::WasiModule {
                     module_bytes,
                     args: vec!["cell.wasm".to_string()],
                     env: Vec::new(),
                     preopen_dirs: Vec::new(),
                     fuel_limit: rec.fuel_limit,
                 },
+                "backend_runtime" => {
+                    let spec = rec.spec.ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Fail-closed restore error: '{}' missing backend_runtime spec",
+                            meta.key
+                        )
+                    })?;
+                    let auth = rec.auth.ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Fail-closed restore error: '{}' missing backend_runtime auth",
+                            meta.key
+                        )
+                    })?;
+                    CellWorkload::BackendRuntime {
+                        spec,
+                        auth,
+                        artifact_bytes: module_bytes,
+                    }
+                }
+                other => {
+                    anyhow::bail!(
+                        "Fail-closed restore error: unknown persisted workload kind '{}' in '{}'",
+                        other,
+                        meta.key
+                    );
+                }
             };
             // Clear any stale lease from a prior process lifecycle before re-waking
             let lease_key = format!("leases/{}/{}.lease", rec.app, rec.cell_id);
             let _ = self.blobs.delete_object("nexus-cells", &lease_key).await;
-            if self
-                .wake_workload(&rec.app, &rec.cell_id, CellPolicy::elastic_default(), workload)
+            self.wake_workload(&rec.app, &rec.cell_id, CellPolicy::elastic_default(), workload)
                 .await
-                .is_ok()
-            {
-                restored += 1;
-            }
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "Fail-closed restore error waking persisted cell {}/{}: {}",
+                        rec.app,
+                        rec.cell_id,
+                        e
+                    )
+                })?;
+            restored += 1;
         }
         Ok(restored)
     }
@@ -712,22 +1001,25 @@ impl CellManager {
         let states = self.states.read().await;
         let mut out = Vec::new();
         for (key, state) in states.iter() {
-            let is_wasm = active
-                .get(key)
-                .map(|c| {
-                    matches!(
-                        c.workload,
-                        CellWorkload::WasiModule { .. }
-                            | CellWorkload::WasiCgi { .. }
-                            | CellWorkload::JsOnWasm { .. }
-                    )
-                })
-                .unwrap_or(false);
+            let (is_wasm, runtime_kind) = match active.get(key).map(|c| &c.workload) {
+                Some(
+                    CellWorkload::WasiModule { .. }
+                    | CellWorkload::WasiCgi { .. }
+                    | CellWorkload::JsOnWasm { .. },
+                ) => (true, "wasm".to_string()),
+                Some(CellWorkload::BackendRuntime { spec, .. }) => (
+                    spec.backend == crate::execution::BackendKind::Wasm,
+                    spec.backend.canonical_tag().to_string(),
+                ),
+                Some(CellWorkload::NativeJs { .. }) => (false, "native_js".to_string()),
+                None => (false, "hibernated".to_string()),
+            };
             out.push(CellSummary {
                 app: key.app.clone(),
                 cell_id: key.cell_id.clone(),
                 state: format!("{:?}", state),
                 is_wasm,
+                runtime_kind,
             });
         }
         out.sort_by(|a, b| (&a.app, &a.cell_id).cmp(&(&b.app, &b.cell_id)));
@@ -1050,6 +1342,33 @@ impl CellManager {
                     body: out.into_bytes(),
                 })
             }
+            CellWorkload::BackendRuntime { spec, .. } => {
+                let exec = self
+                    .execution
+                    .read()
+                    .await
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("ExecutionManager is not attached to CellManager"))?;
+                let report = exec
+                    .inspect(spec.backend, &spec.cell_id, &spec.replica_id)
+                    .await?;
+                let running = report
+                    .as_ref()
+                    .map(|r| r.status == crate::execution::ExecutionStatus::Running)
+                    .unwrap_or(false);
+                let mut headers = std::collections::BTreeMap::new();
+                headers.insert("content-type".to_string(), "application/json".to_string());
+                Ok(CellHttpResponse {
+                    status: if running { 200 } else { 503 },
+                    headers,
+                    body: serde_json::to_vec(&serde_json::json!({
+                        "backend": spec.backend.canonical_tag(),
+                        "cell_id": spec.cell_id,
+                        "replica_id": spec.replica_id,
+                        "report": report,
+                    }))?,
+                })
+            }
         }
     }
 
@@ -1088,18 +1407,51 @@ impl CellManager {
             cell_id: cell_id.to_string(),
         };
 
-        let (policy, lease_etag) = {
+        let (policy, lease_etag, backend_stop) = {
             let map = self.active.read().await;
             let Some(cell) = map.get(&key) else {
                 return Ok(());
             };
-            (cell.policy.clone(), cell.lease_etag.clone())
+            let backend_stop = match &cell.workload {
+                CellWorkload::BackendRuntime { spec, auth, .. } => Some((
+                    spec.backend,
+                    spec.cell_id.clone(),
+                    spec.replica_id.clone(),
+                    auth.authorization_id.clone(),
+                    auth.canonical_digest(),
+                    auth.fencing_epoch,
+                )),
+                _ => None,
+            };
+            (cell.policy.clone(), cell.lease_etag.clone(), backend_stop)
         };
 
         self.states
             .write()
             .await
             .insert(key.clone(), CellLifecycleState::Hibernating);
+
+        if let Some((
+            backend_kind,
+            spec_cell_id,
+            replica_id,
+            lease_id,
+            lease_digest,
+            fencing_epoch,
+        )) = backend_stop
+        {
+            if let Some(exec) = self.execution.read().await.clone() {
+                exec.terminate(
+                    backend_kind,
+                    &spec_cell_id,
+                    &replica_id,
+                    &lease_id,
+                    &lease_digest,
+                    fencing_epoch,
+                )
+                .await?;
+            }
+        }
 
         if let CellPolicy::Elastic { lease_bucket, .. } = &policy {
             let snapshot = self.engine.export_snapshot(app, cell_id).await?;
@@ -1412,5 +1764,298 @@ mod tests {
         for t in tasks {
             t.await.unwrap();
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn restore_persisted_workloads_fails_closed_on_corrupt_json_and_base64() {
+        let db = Arc::new(Database::open_mem());
+        let blobs = Arc::new(BlobBridge::new(db.clone()).await.unwrap());
+        let manager = CellManager::new(db.clone(), blobs.clone());
+
+        // Empty bucket succeeds cleanly with 0 restored
+        assert_eq!(manager.restore_persisted_workloads().await.unwrap(), 0);
+
+        // Corrupt JSON record MUST fail closed (never silently skipped)
+        blobs.create_bucket(PERSISTED_CELLS_BUCKET).await.unwrap();
+        blobs
+            .put_object(
+                PERSISTED_CELLS_BUCKET,
+                "workloads/bad_app/corrupt.json",
+                bytes::Bytes::from_static(b"{not-valid-json"),
+            )
+            .await
+            .unwrap();
+        let err = manager.restore_persisted_workloads().await.unwrap_err();
+        assert!(
+            err.to_string().contains("corrupt persisted workload JSON"),
+            "expected corrupt JSON fail-closed error, got: {}",
+            err
+        );
+
+        // Replace with valid JSON containing invalid base64 -> MUST fail closed
+        blobs
+            .put_object(
+                PERSISTED_CELLS_BUCKET,
+                "workloads/bad_app/corrupt.json",
+                bytes::Bytes::from_static(
+                    br#"{"app":"bad_app","cell_id":"corrupt","kind":"wasi_module","fuel_limit":100,"module_b64":"!!!not-base64!!!"}"#,
+                ),
+            )
+            .await
+            .unwrap();
+        let err = manager.restore_persisted_workloads().await.unwrap_err();
+        assert!(
+            err.to_string().contains("corrupt base64 payload"),
+            "expected corrupt base64 fail-closed error, got: {}",
+            err
+        );
+
+        // Unknown workload kind -> MUST fail closed
+        blobs
+            .put_object(
+                PERSISTED_CELLS_BUCKET,
+                "workloads/bad_app/corrupt.json",
+                bytes::Bytes::from_static(
+                    br#"{"app":"bad_app","cell_id":"corrupt","kind":"unsupported_runtime","fuel_limit":100,"module_b64":"AA=="}"#,
+                ),
+            )
+            .await
+            .unwrap();
+        let err = manager.restore_persisted_workloads().await.unwrap_err();
+        assert!(
+            err.to_string().contains("unknown persisted workload kind"),
+            "expected unknown kind fail-closed error, got: {}",
+            err
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cell_manager_unifies_execution_manager_for_container_and_vm_workloads() {
+        use crate::execution::{
+            BackendKind, CellExecutionSpec, EnforcementProfile, ExecutionAuthorization,
+            ExecutionBackend, ExecutionBackendDescriptor, ExecutionInstanceReport,
+            ExecutionManager, ExecutionStatus, LifecycleOp, EXECUTION_CONTRACT_VERSION,
+        };
+        use std::collections::BTreeMap;
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::Mutex;
+
+        struct FakeExecBackend {
+            kind: BackendKind,
+            live: Mutex<HashMap<(String, String), ExecutionInstanceReport>>,
+        }
+
+        impl FakeExecBackend {
+            fn new(kind: BackendKind) -> Self {
+                Self {
+                    kind,
+                    live: Mutex::new(HashMap::new()),
+                }
+            }
+        }
+
+        impl ExecutionBackend for FakeExecBackend {
+            fn descriptor(&self) -> ExecutionBackendDescriptor {
+                ExecutionBackendDescriptor {
+                    contract_version: EXECUTION_CONTRACT_VERSION,
+                    backend: self.kind,
+                    runtime_name: format!("fake-{}", self.kind.canonical_tag()),
+                    runtime_version: "1.0.0".to_string(),
+                    supported_media_types: vec!["application/vnd.oci.image.layer.v1.tar".to_string()],
+                    enforcement: EnforcementProfile::default(),
+                    supported_ops: vec![
+                        LifecycleOp::Activate,
+                        LifecycleOp::Inspect,
+                        LifecycleOp::Terminate,
+                    ],
+                }
+            }
+
+            fn launch<'a>(
+                &'a self,
+                spec: &'a CellExecutionSpec,
+                auth: &'a ExecutionAuthorization,
+                _artifact_bytes: &'a [u8],
+            ) -> Pin<Box<dyn Future<Output = Result<ExecutionInstanceReport>> + Send + 'a>> {
+                Box::pin(async move {
+                    let report = ExecutionInstanceReport {
+                        cell_id: spec.cell_id.clone(),
+                        replica_id: spec.replica_id.clone(),
+                        instance_id: spec.instance_id.clone(),
+                        workload_id: spec.workload_id.clone(),
+                        resource_key: spec.resource_key.clone(),
+                        backend: self.kind,
+                        status: ExecutionStatus::Running,
+                        lease_id: auth.authorization_id.clone(),
+                        lease_digest: auth.canonical_digest(),
+                        fencing_epoch: auth.fencing_epoch,
+                        started_at_ms: auth.authorized_at_ms,
+                        stopped_at_ms: None,
+                        exit_code: None,
+                        memory_used_bytes: 1024,
+                        message: None,
+                    };
+                    self.live
+                        .lock()
+                        .unwrap()
+                        .insert((spec.cell_id.clone(), spec.replica_id.clone()), report.clone());
+                    Ok(report)
+                })
+            }
+
+            fn inspect<'a>(
+                &'a self,
+                cell_id: &'a str,
+                replica_id: &'a str,
+            ) -> Pin<Box<dyn Future<Output = Result<Option<ExecutionInstanceReport>>> + Send + 'a>> {
+                Box::pin(async move {
+                    Ok(self
+                        .live
+                        .lock()
+                        .unwrap()
+                        .get(&(cell_id.to_string(), replica_id.to_string()))
+                        .cloned())
+                })
+            }
+
+            fn terminate<'a>(
+                &'a self,
+                cell_id: &'a str,
+                replica_id: &'a str,
+                lease_id: &'a str,
+                lease_digest: &'a str,
+                fencing_epoch: u64,
+            ) -> Pin<Box<dyn Future<Output = Result<ExecutionInstanceReport>> + Send + 'a>> {
+                Box::pin(async move {
+                    let removed = self
+                        .live
+                        .lock()
+                        .unwrap()
+                        .remove(&(cell_id.to_string(), replica_id.to_string()));
+                    Ok(match removed {
+                        Some(mut r) => {
+                            r.status = ExecutionStatus::Stopped;
+                            r
+                        }
+                        None => ExecutionInstanceReport {
+                            cell_id: cell_id.to_string(),
+                            replica_id: replica_id.to_string(),
+                            instance_id: format!("stopped-{}", cell_id),
+                            workload_id: format!("wl-{}", cell_id),
+                            resource_key: format!("cell:{}", cell_id),
+                            backend: self.kind,
+                            status: ExecutionStatus::Stopped,
+                            lease_id: lease_id.to_string(),
+                            lease_digest: lease_digest.to_string(),
+                            fencing_epoch,
+                            started_at_ms: 0,
+                            stopped_at_ms: Some(1),
+                            exit_code: Some(0),
+                            memory_used_bytes: 0,
+                            message: None,
+                        },
+                    })
+                })
+            }
+
+            fn confirm_stopped(
+                &self,
+                _resource_key: &str,
+                _workload_id: &str,
+                _lease_id: &str,
+                _lease_digest: &str,
+                _fencing_epoch: u64,
+            ) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let db = Arc::new(Database::open_mem());
+        let blobs = Arc::new(BlobBridge::new(db.clone()).await.unwrap());
+        let mut exec = ExecutionManager::new();
+        exec.register_backend(Arc::new(FakeExecBackend::new(BackendKind::Container)));
+        let exec = Arc::new(exec);
+
+        let manager = CellManager::new(db.clone(), blobs.clone()).with_execution_manager(exec.clone());
+
+        let make_spec = |backend: BackendKind, cid: &str| CellExecutionSpec {
+            cell_id: cid.to_string(),
+            replica_id: "r1".to_string(),
+            instance_id: format!("inst-{}", cid),
+            workload_id: format!("wl-{}", cid),
+            backend,
+            artifact_cid: "blake3:test".to_string(),
+            artifact_media_type: "application/vnd.oci.image.layer.v1.tar".to_string(),
+            resource_key: format!("cell:{}", cid),
+            cpu_cores: 1,
+            ram_mb: 256,
+            gpu_vram_mb: 0,
+            entrypoint: None,
+            args: Vec::new(),
+            env: BTreeMap::new(),
+        };
+        let make_auth = |cid: &str| {
+            ExecutionAuthorization::from_committed_reservation(
+                "grp-1",
+                format!("cell:{}", cid),
+                format!("wl-{}", cid),
+                "node-1",
+                1,
+                format!("res-{}", cid),
+                1,
+                1_700_000_000_000,
+                60_000,
+            )
+        };
+
+        // 1. Unregistered VM backend MUST fail closed without publishing into `active`
+        let vm_err = manager
+            .wake_workload(
+                "infra",
+                "vm1",
+                CellPolicy::Pinned,
+                CellWorkload::BackendRuntime {
+                    spec: make_spec(BackendKind::Vm, "vm1"),
+                    auth: make_auth("vm1"),
+                    artifact_bytes: b"vm-image".to_vec(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(vm_err.to_string().contains("not registered"));
+        assert!(manager.list_cells().await.is_empty());
+
+        // 2. Registered Container backend wakes, persists durably, inspects as Running, and survives restore
+        manager
+            .wake_workload(
+                "infra",
+                "ctr1",
+                CellPolicy::elastic_default(),
+                CellWorkload::BackendRuntime {
+                    spec: make_spec(BackendKind::Container, "ctr1"),
+                    auth: make_auth("ctr1"),
+                    artifact_bytes: b"oci-layer".to_vec(),
+                },
+            )
+            .await
+            .unwrap();
+        let report = manager.inspect_execution("infra", "ctr1").await.unwrap().unwrap();
+        assert_eq!(report.backend, BackendKind::Container);
+        assert_eq!(report.status, ExecutionStatus::Running);
+        let summary = manager.list_cells().await;
+        assert_eq!(summary.len(), 1);
+        assert_eq!(summary[0].runtime_kind, "container");
+
+        // 3. Hibernate terminates live container instance cleanly via ExecutionManager
+        manager.hibernate("infra", "ctr1").await.unwrap();
+        assert!(exec.inspect(BackendKind::Container, "ctr1", "r1").await.unwrap().is_none());
+
+        // 4. Fresh CellManager restores the durably persisted Container cell and relaunches it
+        let manager2 = CellManager::new(db, blobs).with_execution_manager(exec.clone());
+        let restored = manager2.restore_persisted_workloads().await.unwrap();
+        assert_eq!(restored, 1);
+        let restored_report = manager2.inspect_execution("infra", "ctr1").await.unwrap().unwrap();
+        assert_eq!(restored_report.status, ExecutionStatus::Running);
     }
 }
