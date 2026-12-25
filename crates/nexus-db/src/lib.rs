@@ -982,6 +982,17 @@ impl NexusDb {
         self.storage.read_wal_since(after_lsn, limit)
     }
 
+    /// Return the lowest retained WAL LSN currently stored on disk/memory, if any.
+    pub fn wal_oldest_lsn(&self) -> Result<Option<u64>> {
+        self.storage.wal_oldest_lsn()
+    }
+
+    /// Prune retained WAL frames with `lsn <= up_to_lsn` while keeping `wal_head` intact.
+    pub fn prune_wal_through(&self, up_to_lsn: u64) -> Result<usize> {
+        let _write_guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.storage.prune_wal_through(up_to_lsn)
+    }
+
     /// Export a compact binary snapshot of `(term, lsn, all nexus_kv entries)`.
     pub fn export_binary_snapshot(&self) -> Result<Vec<u8>> {
         self.storage.export_binary_snapshot()

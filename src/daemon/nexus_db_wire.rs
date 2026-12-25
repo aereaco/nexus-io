@@ -34,7 +34,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 
-use crate::daemon::idp_plane::resolve_daemon_db_principal;
+use crate::daemon::idp_plane::{resolve_daemon_db_principal, resolve_tenant_session};
 use crate::daemon::nexus_db_plane::{
     execute_cluster_surql_with_auth, sync_follower_nexus_db_once,
 };
@@ -88,12 +88,15 @@ impl StreamCursor {
 
     /// Parse and strictly validate a cursor token for `(expected_group_id, expected_shard_id)`.
     ///
-    /// Accepts:
-    /// - Canonical `"{group_id}/{shard_id}:{term}:{lsn}"` (must match BOTH group & shard).
-    /// - Legacy `CommitPosition` `"{group_id}:{term}:{lsn}"` when `expected_shard_id == "default"`.
-    /// - Legacy shard `CommitPosition` `"{shard_id}:{term}:{lsn}"` when `expected_shard_id != "default"`.
-    ///
-    /// Rejects any mismatched group, mismatched shard, empty component, or malformed integer.
+    /// Authoritative cursor contract:
+    /// - `lsn` is the strictly monotonic per-shard commit sequence across leader term changes.
+    /// - `term` records the OpenRaft term at which `lsn` was committed and is validated against
+    ///   retained WAL history during `OrderedLiveStream::open()`.
+    /// - Canonical format `"{group_id}/{shard_id}:{term}:{lsn}"` is REQUIRED for all named shards
+    ///   and emitted for all streams.
+    /// - Legacy `CommitPosition` `"{group_id}:{term}:{lsn}"` is accepted ONLY for `default` shard
+    ///   where `group_id` is explicitly present in the token. Bare `"{shard_id}:{term}:{lsn}"`
+    ///   tokens without `group_id` are rejected fail-closed because they cannot prove their group.
     pub fn parse_for_stream(
         raw: &str,
         expected_group_id: &str,
@@ -149,7 +152,9 @@ impl StreamCursor {
             });
         }
 
-        // Backwards-compatible `CommitPosition` tokens without an explicit `/shard` delimiter.
+        // Legacy `CommitPosition` tokens (no `/shard` delimiter) are ONLY accepted on the default
+        // shard when the token explicitly carries `expected_group_id`. Named shards MUST carry
+        // canonical `{group_id}/{shard_id}:{term}:{lsn}` so group provenance is always proven!
         if expected_shard_id == DEFAULT_SHARD_ID {
             if scope_part != expected_group_id {
                 anyhow::bail!(
@@ -167,20 +172,13 @@ impl StreamCursor {
             });
         }
 
-        if scope_part != expected_shard_id {
-            anyhow::bail!(
-                "Stream cursor shard mismatch: got '{}', expected shard '{}' (group '{}')",
-                scope_part,
-                expected_shard_id,
-                expected_group_id
-            );
-        }
-        Ok(Self {
-            group_id: expected_group_id.to_string(),
-            shard_id: expected_shard_id.to_string(),
-            term,
-            lsn,
-        })
+        anyhow::bail!(
+            "Named shard '{}' requires canonical cursor '{}/{}:<term>:<lsn>' (got '{}')",
+            expected_shard_id,
+            expected_group_id,
+            expected_shard_id,
+            raw
+        )
     }
 }
 
@@ -254,12 +252,12 @@ impl OrderedLiveStream {
             None
         };
 
-        // 3. Initial follower/replica WAL catch-up before subscribing.
-        if let Some(ref desc) = shard_desc {
-            let _ = sync_shard_replica_once(st, desc).await;
+        // 3. Initial follower/replica WAL catch-up before subscribing (preserve sync errors for diagnostics).
+        let mut last_sync_err: Option<String> = if let Some(ref desc) = shard_desc {
+            sync_shard_replica_once(st, desc).await.err().map(|e| e.to_string())
         } else {
-            let _ = sync_follower_nexus_db_once(st).await;
-        }
+            sync_follower_nexus_db_once(st).await.err().map(|e| e.to_string())
+        };
 
         // 4. ATOMIC HANDOFF: Subscribe FIRST so zero concurrent commits fall between replay & live!
         let table_clean = if table.trim().is_empty() {
@@ -269,19 +267,41 @@ impl OrderedLiveStream {
         };
         let (live_id, rx) = target_db.subscribe_live(ns, db, table_clean);
 
+        // Helper closure-style cleanup: always kill subscription on any fail-closed error!
+        let fail = |status: StatusCode, msg: String| -> std::result::Result<Self, (StatusCode, String)> {
+            target_db.kill_live(&live_id);
+            Err((status, msg))
+        };
+
         // 5. Capture high-watermark AFTER subscribing; if follower lags behind `since.lsn`,
         //    run bounded catch-up so we never silently lose events or accept forged future cursors.
-        let (mut head_term, mut high_watermark) = target_db.wal_head().unwrap_or((0, 0));
+        let (mut head_term, mut high_watermark) = match target_db.wal_head() {
+            Ok(h) => h,
+            Err(e) => {
+                return fail(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed reading WAL head for '{}': {}", shard_id, e),
+                );
+            }
+        };
         if let Some(ref since) = since_cursor {
             if since.lsn > high_watermark {
                 let catchup_deadline = tokio::time::Instant::now() + Duration::from_millis(2_000);
                 while since.lsn > high_watermark && tokio::time::Instant::now() < catchup_deadline {
-                    if let Some(ref desc) = shard_desc {
-                        let _ = sync_shard_replica_once(st, desc).await;
+                    last_sync_err = if let Some(ref desc) = shard_desc {
+                        sync_shard_replica_once(st, desc).await.err().map(|e| e.to_string())
                     } else {
-                        let _ = sync_follower_nexus_db_once(st).await;
-                    }
-                    let (t, l) = target_db.wal_head().unwrap_or((0, 0));
+                        sync_follower_nexus_db_once(st).await.err().map(|e| e.to_string())
+                    };
+                    let (t, l) = match target_db.wal_head() {
+                        Ok(h) => h,
+                        Err(e) => {
+                            return fail(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                format!("Failed reading WAL head during catch-up: {}", e),
+                            );
+                        }
+                    };
                     head_term = t;
                     high_watermark = l;
                     if high_watermark >= since.lsn {
@@ -290,71 +310,212 @@ impl OrderedLiveStream {
                     tokio::time::sleep(Duration::from_millis(35)).await;
                 }
                 if since.lsn > high_watermark {
-                    target_db.kill_live(&live_id);
-                    return Err((
+                    let sync_detail = last_sync_err
+                        .map(|e| format!(" (last sync error: {})", e))
+                        .unwrap_or_default();
+                    return fail(
                         StatusCode::SERVICE_UNAVAILABLE,
                         format!(
-                            "Node WAL (lsn={}) is behind requested cursor '{}' (lsn={}); cannot resume without gap",
+                            "Node WAL (lsn={}) is behind requested cursor '{}' (lsn={}); cannot resume without gap{}",
                             high_watermark,
                             since.format_token(),
-                            since.lsn
+                            since.lsn,
+                            sync_detail
                         ),
-                    ));
+                    );
+                }
+            }
+
+            // 5b. Validate cursor `term` against WAL history:
+            //     - Reject impossible future terms (`since.term > head_term` when `head_term > 0`).
+            //     - If the frame at `since.lsn` is still retained in WAL, verify exact term equality
+            //       (prevents resuming against divergent/forged term history!).
+            if head_term > 0 && since.term > head_term {
+                return fail(
+                    StatusCode::CONFLICT,
+                    format!(
+                        "Stream cursor term {} exceeds committed WAL term {} on shard '{}'",
+                        since.term, head_term, shard_id
+                    ),
+                );
+            }
+            if since.lsn > 0 {
+                let check_frames = match target_db.read_wal_since(since.lsn - 1, 1) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        return fail(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("Failed reading WAL anchor at lsn {}: {}", since.lsn, e),
+                        );
+                    }
+                };
+                if let Some((anchor_lsn, anchor_raw)) = check_frames.first() {
+                    if *anchor_lsn == since.lsn {
+                        let anchor_frame = match WalFrame::decode_binary(anchor_raw) {
+                            Ok(f) => f,
+                            Err(e) => {
+                                return fail(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    format!(
+                                        "Corrupt WAL frame at cursor lsn {}: {}",
+                                        since.lsn, e
+                                    ),
+                                );
+                            }
+                        };
+                        if anchor_frame.term != since.term {
+                            return fail(
+                                StatusCode::CONFLICT,
+                                format!(
+                                    "Stream cursor term mismatch at lsn {}: cursor term={} != committed WAL term={}",
+                                    since.lsn, since.term, anchor_frame.term
+                                ),
+                            );
+                        }
+                    }
                 }
             }
         }
 
-        // 6. Replay committed WAL entries strictly in `(since.lsn, high_watermark]` in exact order.
+        // 6. FAIL-CLOSED WAL REPLAY strictly covering `(since.lsn, high_watermark]` with exact
+        //    contiguity, decode integrity, and high-watermark completion verification!
         let mut replay = VecDeque::new();
         if let Some(ref since) = since_cursor {
-            let mut cursor_lsn = since.lsn;
-            let table_norm = table_clean.to_ascii_lowercase();
-            while cursor_lsn < high_watermark {
-                let Ok(frames) = target_db.read_wal_since(cursor_lsn, 512) else {
-                    break;
+            if since.lsn < high_watermark {
+                let oldest_retained = match target_db.wal_oldest_lsn() {
+                    Ok(o) => o,
+                    Err(e) => {
+                        return fail(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("Failed reading WAL retention boundary: {}", e),
+                        );
+                    }
                 };
-                if frames.is_empty() {
-                    break;
+                let first_needed = since.lsn.saturating_add(1);
+                match oldest_retained {
+                    None => {
+                        return fail(
+                            StatusCode::GONE,
+                            format!(
+                                "Cursor '{}' (lsn={}) predates retained WAL history (WAL compacted at high_watermark={}); full re-seed required",
+                                since.format_token(),
+                                since.lsn,
+                                high_watermark
+                            ),
+                        );
+                    }
+                    Some(oldest) if oldest > first_needed => {
+                        return fail(
+                            StatusCode::GONE,
+                            format!(
+                                "Cursor '{}' (lsn={}) predates oldest retained WAL lsn {}; full re-seed required",
+                                since.format_token(),
+                                since.lsn,
+                                oldest
+                            ),
+                        );
+                    }
+                    Some(_) => {}
                 }
-                let mut advanced = false;
-                for (wal_lsn, raw_frame) in frames {
-                    if wal_lsn > high_watermark {
-                        break;
-                    }
-                    if wal_lsn > cursor_lsn {
-                        cursor_lsn = wal_lsn;
-                        advanced = true;
-                    }
-                    let Ok(frame) = WalFrame::decode_binary(&raw_frame) else {
-                        continue;
+
+                let mut cursor_lsn = since.lsn;
+                let table_norm = table_clean.to_ascii_lowercase();
+                while cursor_lsn < high_watermark {
+                    let frames = match target_db.read_wal_since(cursor_lsn, 512) {
+                        Ok(f) => f,
+                        Err(e) => {
+                            return fail(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                format!("WAL replay read failed after lsn {}: {}", cursor_lsn, e),
+                            );
+                        }
                     };
-                    let pos_token =
-                        StreamCursor::new(&st.group_id, &shard_id, frame.term, frame.lsn)
-                            .format_token();
-                    for (seq, ev) in frame.live_events.into_iter().enumerate() {
-                        if ev.ns == ns
-                            && ev.db == db
-                            && (table_norm == "*" || ev.table.eq_ignore_ascii_case(&table_norm))
-                        {
-                            let val_json = decode_value(&ev.result_bytes)
-                                .map(|v| v.to_json())
-                                .unwrap_or(serde_json::Value::Null);
-                            let action = format!("{:?}", ev.action).to_ascii_uppercase();
-                            replay.push_back(OrderedLiveEvent {
-                                live_id: live_id.clone(),
-                                commit_pos: pos_token.clone(),
-                                wal_term: frame.term,
-                                wal_lsn: frame.lsn,
-                                wal_seq: seq as u32,
-                                action,
-                                result: val_json,
-                                replay: true,
-                            });
+                    if frames.is_empty() {
+                        return fail(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!(
+                                "Incomplete WAL replay: stopped at lsn {} before high_watermark {}",
+                                cursor_lsn, high_watermark
+                            ),
+                        );
+                    }
+                    for (wal_lsn, raw_frame) in frames {
+                        if wal_lsn > high_watermark {
+                            break;
+                        }
+                        let expected_lsn = cursor_lsn.saturating_add(1);
+                        if wal_lsn != expected_lsn {
+                            return fail(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                format!(
+                                    "WAL replay gap detected: expected lsn {}, found lsn {}",
+                                    expected_lsn, wal_lsn
+                                ),
+                            );
+                        }
+                        let frame = match WalFrame::decode_binary(&raw_frame) {
+                            Ok(f) => f,
+                            Err(e) => {
+                                return fail(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    format!("Corrupt WAL frame at lsn {}: {}", wal_lsn, e),
+                                );
+                            }
+                        };
+                        if frame.lsn != wal_lsn {
+                            return fail(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                format!(
+                                    "WAL frame LSN mismatch: key lsn={} != payload lsn={}",
+                                    wal_lsn, frame.lsn
+                                ),
+                            );
+                        }
+                        cursor_lsn = wal_lsn;
+                        let pos_token =
+                            StreamCursor::new(&st.group_id, &shard_id, frame.term, frame.lsn)
+                                .format_token();
+                        for (seq, ev) in frame.live_events.into_iter().enumerate() {
+                            if ev.ns == ns
+                                && ev.db == db
+                                && (table_norm == "*" || ev.table.eq_ignore_ascii_case(&table_norm))
+                            {
+                                let val_json = match decode_value(&ev.result_bytes) {
+                                    Ok(v) => v.to_json(),
+                                    Err(e) => {
+                                        return fail(
+                                            StatusCode::INTERNAL_SERVER_ERROR,
+                                            format!(
+                                                "Corrupt WAL live event payload at lsn {} seq {}: {}",
+                                                frame.lsn, seq, e
+                                            ),
+                                        );
+                                    }
+                                };
+                                let action = format!("{:?}", ev.action).to_ascii_uppercase();
+                                replay.push_back(OrderedLiveEvent {
+                                    live_id: live_id.clone(),
+                                    commit_pos: pos_token.clone(),
+                                    wal_term: frame.term,
+                                    wal_lsn: frame.lsn,
+                                    wal_seq: seq as u32,
+                                    action,
+                                    result: val_json,
+                                    replay: true,
+                                });
+                            }
                         }
                     }
                 }
-                if !advanced {
-                    break;
+
+                if cursor_lsn != high_watermark {
+                    return fail(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!(
+                            "WAL replay did not reach captured high_watermark {} (stopped at {})",
+                            high_watermark, cursor_lsn
+                        ),
+                    );
                 }
             }
         }
@@ -530,14 +691,89 @@ pub async fn api_db_rpc_ws(req: &mut Request, depot: &mut Depot, res: &mut Respo
         return;
     }
 
-    let can_mutate = principal.can_write;
+    let bearer_token = req
+        .headers()
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let ws_principal = WsPrincipal {
+        is_operator: principal.is_operator,
+        actor_id: principal.actor_id,
+        can_write: principal.can_write,
+        bearer_token,
+    };
     let auth_ctx = principal.auth_ctx;
 
     let _ = WebSocketUpgrade::new()
         .upgrade(req, res, move |ws| {
-            handle_cluster_ws_session(ws, st, ns, db, can_mutate, auth_ctx)
+            handle_cluster_ws_session(ws, st, ns, db, ws_principal, auth_ctx)
         })
         .await;
+}
+
+#[derive(Debug, Clone)]
+struct WsPrincipal {
+    is_operator: bool,
+    actor_id: String,
+    can_write: bool,
+    bearer_token: Option<String>,
+}
+
+/// Live per-frame authorization & revocation re-check so a long-lived WebSocket connection NEVER
+/// retains mutation privileges after its operator key is revoked/demoted or its tenant session
+/// is revoked/expired!
+async fn verify_ws_mutation_still_authorized(
+    st: &Arc<DaemonState>,
+    principal: &WsPrincipal,
+) -> std::result::Result<(), String> {
+    if !principal.can_write {
+        return Err("Database mutation over WebSocket requires Deployer role".to_string());
+    }
+    if principal.is_operator {
+        let (_, applied) = st
+            .openraft
+            .state_machine
+            .read_applied_state()
+            .map_err(|e| format!("Failed reading committed key registry: {}", e))?;
+        if let Some((_, reason)) = applied.revoked_keys.get(&principal.actor_id) {
+            return Err(format!(
+                "Operator key '{}' has been revoked ({}); WebSocket mutation denied",
+                principal.actor_id, reason
+            ));
+        }
+        let Some(entry) = applied.key_registry.get(&principal.actor_id) else {
+            return Err(format!(
+                "Operator key '{}' is no longer present in committed key registry",
+                principal.actor_id
+            ));
+        };
+        if entry.revoked_at_index.is_some() {
+            return Err(format!(
+                "Operator key '{}' has been revoked; WebSocket mutation denied",
+                principal.actor_id
+            ));
+        }
+        if !matches!(
+            entry.operator_role,
+            Some(OperatorRole::Deployer | OperatorRole::ClusterAdmin)
+        ) {
+            return Err(format!(
+                "Operator key '{}' no longer holds Deployer/ClusterAdmin role",
+                principal.actor_id
+            ));
+        }
+        Ok(())
+    } else if let Some(ref token) = principal.bearer_token {
+        if resolve_tenant_session(st, token).await.is_none() {
+            return Err("Tenant session expired or revoked; WebSocket mutation denied".to_string());
+        }
+        Ok(())
+    } else {
+        Err("Missing live credential for WebSocket mutation".to_string())
+    }
 }
 
 struct WsLiveEntry {
@@ -602,7 +838,7 @@ async fn handle_cluster_ws_session(
     st: Arc<DaemonState>,
     ns: String,
     db: String,
-    can_mutate: bool,
+    ws_principal: WsPrincipal,
     auth_ctx: nexus_db::auth::AuthContext,
 ) {
     let (mut ws_tx, mut ws_rx) = ws.split();
@@ -628,7 +864,7 @@ async fn handle_cluster_ws_session(
                                 &mut session,
                                 &mut live_streams,
                                 req,
-                                can_mutate,
+                                &ws_principal,
                                 false,
                             )
                             .await
@@ -659,7 +895,7 @@ async fn handle_cluster_ws_session(
                                     &mut session,
                                     &mut live_streams,
                                     req,
-                                    can_mutate,
+                                    &ws_principal,
                                     true,
                                 )
                                 .await
@@ -719,7 +955,7 @@ async fn dispatch_cluster_ws_request(
     session: &mut nexus_db::rpc::RpcSession,
     live_streams: &mut HashMap<String, WsLiveEntry>,
     req: RpcRequest,
-    can_mutate: bool,
+    ws_principal: &WsPrincipal,
     use_cbor: bool,
 ) -> RpcResponse {
     let method_lower = req.method.trim().to_ascii_lowercase();
@@ -762,10 +998,11 @@ async fn dispatch_cluster_ws_request(
                 }
             }
             Err((status, msg)) => {
-                let code = if status == StatusCode::BAD_REQUEST {
-                    -32602
-                } else {
-                    -32000
+                let code = match status {
+                    StatusCode::BAD_REQUEST => -32602,
+                    StatusCode::GONE => -32010,
+                    StatusCode::CONFLICT => -32009,
+                    _ => -32000,
                 };
                 rpc_err(req.id, code, msg)
             }
@@ -785,7 +1022,7 @@ async fn dispatch_cluster_ws_request(
     }
 
     // 2. Intercept ALL mutating SurrealDB RPC methods so neither JSON-RPC nor CBOR can EVER
-    //    bypass `can_mutate` RBAC, shard routing, or OpenRaft leader WAL replication!
+    //    bypass live RBAC/revocation, shard routing, or OpenRaft leader WAL replication!
     match method_lower.as_str() {
         "query" => {
             let Some(sql) = req.params.first().and_then(|v| v.as_str()) else {
@@ -797,12 +1034,8 @@ async fn dispatch_cluster_ws_request(
                 Err(e) => return rpc_err(req.id, -32000, format!("SurrealQL parse error: {}", e)),
             };
             if is_mutating {
-                if !can_mutate {
-                    return rpc_err(
-                        req.id,
-                        -32003,
-                        "Database mutation over WebSocket requires Deployer role",
-                    );
+                if let Err(reason) = verify_ws_mutation_still_authorized(st, ws_principal).await {
+                    return rpc_err(req.id, -32003, reason);
                 }
                 let mut bindings: Vec<(String, DbValue)> = session
                     .vars
@@ -851,18 +1084,21 @@ async fn dispatch_cluster_ws_request(
         }
 
         "create" | "insert" | "insert_relation" | "relate" | "update" | "upsert" | "merge"
-        | "patch" | "delete" | "import" => {
-            if !can_mutate {
-                return rpc_err(
-                    req.id,
-                    -32003,
-                    format!(
-                        "Database mutation '{}' over WebSocket requires Deployer role",
-                        method_lower
-                    ),
-                );
+        | "patch" | "delete" | "import" | "run" => {
+            if let Err(reason) = verify_ws_mutation_still_authorized(st, ws_principal).await {
+                return rpc_err(req.id, -32003, reason);
             }
             return execute_cluster_ws_mutation_method(st, session, &method_lower, req).await;
+        }
+
+        "signup" => {
+            // `signup` executes record-creating `signup_sql`; never allow un-replicated local
+            // writes through daemon WebSocket — use `/api/v1/auth/register` instead!
+            return rpc_err(
+                req.id,
+                -32003,
+                "Account signup over daemon WebSocket is disabled; use POST /api/v1/auth/register",
+            );
         }
 
         "use" => {
@@ -878,7 +1114,15 @@ async fn dispatch_cluster_ws_request(
             return session.handle(req);
         }
 
-        _ => return session.handle(req),
+        // Purely read-only / session-state RPC methods (explicit allowlist: zero mutating fallthrough!)
+        "ping" | "health" | "version" | "signin" | "authenticate" | "invalidate" | "info"
+        | "let" | "unset" => return session.handle(req),
+
+        other => rpc_err(
+            req.id,
+            -32601,
+            format!("Unsupported WebSocket RPC method '{}'", other),
+        ),
     }
 }
 
@@ -1237,6 +1481,49 @@ async fn execute_cluster_ws_mutation_method(
                     result: Some(serde_json::json!({ "imported_statements": outcomes.len() })),
                     error: None,
                 },
+                Err(e) => rpc_err(id, -32000, e.to_string()),
+            }
+        }
+        "run" => {
+            let Some(fn_name) = params.first().and_then(|v| v.as_str()) else {
+                return rpc_err(id, -32602, "run requires function name (e.g. fn::foo)");
+            };
+            let args = params
+                .get(2)
+                .or_else(|| params.get(1))
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let mut arg_names = Vec::new();
+            let mut bindings = Vec::new();
+            for (i, a) in args.iter().enumerate() {
+                let pname = format!("a{}", i);
+                arg_names.push(format!("${}", pname));
+                bindings.push((pname, DbValue::from_json(&a)));
+            }
+            match execute_cluster_surql_with_auth(
+                st,
+                &session.ns,
+                &session.database,
+                &format!("RETURN {}({});", fn_name, arg_names.join(", ")),
+                bindings,
+                session.auth.clone(),
+            )
+            .await
+            {
+                Ok((outcomes, _)) => {
+                    let first = outcomes
+                        .into_iter()
+                        .next()
+                        .and_then(|o| o.result.into_iter().next())
+                        .map(|v| v.to_json())
+                        .unwrap_or(serde_json::Value::Null);
+                    RpcResponse {
+                        id,
+                        result: Some(first),
+                        error: None,
+                    }
+                }
                 Err(e) => rpc_err(id, -32000, e.to_string()),
             }
         }

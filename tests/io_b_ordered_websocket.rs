@@ -360,13 +360,15 @@ fn io_b_1_stream_cursor_strict_validation_and_shard_isolation() {
     assert_eq!(c2.shard_id, "shard-a");
     assert_eq!(c2.lsn, 17);
 
-    // Backwards-compatible legacy CommitPosition on matching group/shard
+    // Backwards-compatible legacy CommitPosition ONLY on default shard (carries group_id)
     let leg_def = StreamCursor::parse_for_stream("pool:beta:2:42", "pool:beta", DEFAULT_SHARD_ID)
         .expect("legacy default CommitPosition");
     assert_eq!(leg_def.lsn, 42);
-    let leg_sh = StreamCursor::parse_for_stream("shard-a:3:17", "pool:beta", "shard-a")
-        .expect("legacy shard CommitPosition");
-    assert_eq!(leg_sh.lsn, 17);
+    // Bare named-shard token omits group_id and MUST be rejected fail-closed!
+    assert!(
+        StreamCursor::parse_for_stream("shard-a:3:17", "pool:beta", "shard-a").is_err(),
+        "Bare named-shard cursor without group_id must fail closed"
+    );
 
     // STRICT REJECTIONS (never silently resume from wrong group, wrong shard, or junk!)
     assert!(StreamCursor::parse_for_stream("", "pool:beta", DEFAULT_SHARD_ID).is_err());
@@ -1024,4 +1026,312 @@ async fn io_b_6_cell_ws_uses_unified_cell_manager_invocation() {
     assert_eq!(resp.body, b"hello-cell-ws");
 
     let _ = BTreeSet::<String>::new();
+}
+
+#[tokio::test]
+async fn io_b_7_fail_closed_wal_compaction_410_term_mismatch_409_and_live_ws_revocation() {
+    let dir = TestDir::new("io-b-7");
+    let ports = pick_unique_ports(6);
+    let (admin, admin_pub) = init_operator_identity(
+        &dir.path().join("admin.key.json"),
+        Some(&dir.path().join("admin.pub.json")),
+        "op-admin",
+        "org-io-b7",
+        OperatorRole::ClusterAdmin,
+    )
+    .unwrap();
+    let (deployer, deployer_pub) = init_operator_identity(
+        &dir.path().join("deployer.key.json"),
+        Some(&dir.path().join("deployer.pub.json")),
+        "op-deployer",
+        "org-io-b7",
+        OperatorRole::Deployer,
+    )
+    .unwrap();
+
+    let mut node_ids = Vec::new();
+    let mut node_dirs = Vec::new();
+    let mut api_addrs = Vec::new();
+    let mut api_urls = Vec::new();
+    let mut node_pubs = Vec::new();
+    for i in 0..3 {
+        let nid = format!("node-{}", i + 1);
+        let ndir = dir.path().join(&nid);
+        let mesh_addr = format!("127.0.0.1:{}", ports[i * 2]);
+        let api_addr = format!("127.0.0.1:{}", ports[i * 2 + 1]);
+        let (_, npub) = init_node_identity(
+            &ndir,
+            &nid,
+            "org-io-b7",
+            &mesh_addr,
+            &api_addr,
+            Some(&dir.path().join(format!("{}.pub.json", nid))),
+        )
+        .unwrap();
+        node_ids.push(nid);
+        node_dirs.push(ndir);
+        api_addrs.push(api_addr.clone());
+        api_urls.push(format!("http://{}", api_addr));
+        node_pubs.push(npub);
+    }
+
+    let group_id = "pool:io-b-7";
+    let cluster_path = dir.path().join("cluster.json");
+    init_cluster_bootstrap_from_public(
+        &cluster_path,
+        group_id,
+        "org-io-b7",
+        &admin,
+        &node_pubs,
+        &[admin_pub, deployer_pub],
+        &[],
+    )
+    .unwrap();
+
+    let mut daemons = Vec::new();
+    for i in 0..3 {
+        let mut cfg = NodeDaemonConfig::minimal(
+            &node_ids[i],
+            cluster_path.clone(),
+            node_dirs[i].clone(),
+        );
+        cfg.dev_allow_insecure_http = true;
+        cfg.dev_allow_unsigned_artifacts = true;
+        daemons.push(spawn_node_daemon(cfg).await.expect("spawn daemon"));
+    }
+
+    // Wait for leader + follower
+    let mut leader_i = None;
+    let mut follower_i = None;
+    let start = tokio::time::Instant::now();
+    while start.elapsed() < Duration::from_secs(20) {
+        leader_i = None;
+        follower_i = None;
+        for (i, d) in daemons.iter().enumerate() {
+            let m = d.state.openraft.raft.metrics().borrow().clone();
+            let keys_ok = d
+                .state
+                .openraft
+                .state_machine
+                .read_applied_state()
+                .map(|(_, s)| s.key_registry.len() >= 5)
+                .unwrap_or(false);
+            if !keys_ok || m.current_leader.is_none() {
+                continue;
+            }
+            if m.state == ServerState::Leader && m.millis_since_quorum_ack.is_some() {
+                leader_i = Some(i);
+            } else if m.state == ServerState::Follower && follower_i.is_none() {
+                follower_i = Some(i);
+            }
+        }
+        if leader_i.is_some() && follower_i.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    let leader_i = leader_i.expect("leader");
+    let follower_i = follower_i.expect("follower");
+
+    // 1. Open long-lived WebSocket as `op-deployer` on follower and verify mutation + live cursor!
+    let mut dep_ws = connect_signed_ws(
+        &api_addrs[follower_i],
+        "nexus",
+        "main",
+        &deployer.key_id,
+        &deployer.ed25519_privkey,
+    )
+    .await;
+
+    ws_send_json(&mut dep_ws, &serde_json::json!({ "id": 1, "method": "live", "params": ["audit_ev"] })).await;
+    let _ = ws_recv_json(&mut dep_ws, 5000).await;
+
+    // Write 4 records through the open Deployer WebSocket & capture cursors for e1..e4
+    let mut cursors = Vec::new();
+    for seq in 1..=4u64 {
+        ws_send_json(
+            &mut dep_ws,
+            &serde_json::json!({ "id": 10 + seq, "method": "create", "params": [format!("audit_ev:e{}", seq), { "seq": seq }] }),
+        )
+        .await;
+        let m1 = ws_recv_json(&mut dep_ws, 5000).await;
+        let m2 = ws_recv_json(&mut dep_ws, 5000).await;
+        let push = if m1.get("id").is_none() || m1["id"].is_null() { m1 } else { m2 };
+        assert_eq!(push["result"]["result"]["seq"], seq);
+        cursors.push(push["result"]["commit_pos"].as_str().unwrap().to_string());
+    }
+
+    // 2. Verify `signup` and unknown methods fail closed (zero mutating fallthrough!)
+    ws_send_json(&mut dep_ws, &serde_json::json!({ "id": 50, "method": "signup", "params": [{}] })).await;
+    let su = ws_recv_json(&mut dep_ws, 5000).await;
+    assert_eq!(su["error"]["code"].as_i64(), Some(-32003), "signup must be blocked: {}", su);
+
+    ws_send_json(&mut dep_ws, &serde_json::json!({ "id": 51, "method": "evil_unknown", "params": [] })).await;
+    let unk = ws_recv_json(&mut dep_ws, 5000).await;
+    assert_eq!(unk["error"]["code"].as_i64(), Some(-32601), "unknown method must fail closed: {}", unk);
+
+    // 3. LONG-LIVED WEBSOCKET REVOCATION: Admin revokes `op-deployer` while `dep_ws` stays open!
+    let (rev_sc, rev_resp) = daemon_api_json_signed_tls(
+        "POST",
+        &api_urls[leader_i],
+        "/api/v1/keys/revoke",
+        Some(&serde_json::json!({
+            "key_id": deployer.key_id,
+            "reason": "compromised-session-test"
+        })),
+        &admin.key_id,
+        &admin.ed25519_privkey,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rev_sc, 200, "Key revocation failed: {}", rev_resp);
+
+    // Wait for revocation to replicate to the follower's OpenRaft state machine!
+    let rev_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < rev_deadline {
+        let is_rev = daemons[follower_i]
+            .state
+            .openraft
+            .state_machine
+            .read_applied_state()
+            .map(|(_, s)| s.revoked_keys.contains_key(&deployer.key_id))
+            .unwrap_or(false);
+        if is_rev {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    // Now try JSON-RPC `create`, CBOR `update`, and JSON-RPC `run` on the SAME already-open WS ->
+    // ALL MUST BE REJECTED with `-32003`!
+    ws_send_json(
+        &mut dep_ws,
+        &serde_json::json!({ "id": 60, "method": "create", "params": ["audit_ev:after_rev", { "seq": 99 }] }),
+    )
+    .await;
+    let rev_json = ws_recv_json(&mut dep_ws, 5000).await;
+    assert_eq!(
+        rev_json["error"]["code"].as_i64(),
+        Some(-32003),
+        "Revoked operator MUST NOT mutate over already-open JSON WS: {}",
+        rev_json
+    );
+
+    ws_send_cbor(
+        &mut dep_ws,
+        &serde_json::json!({ "id": 61, "method": "update", "params": ["audit_ev:e1", { "seq": 99 }] }),
+    )
+    .await;
+    let rev_cbor = ws_recv_cbor(&mut dep_ws, 5000).await;
+    assert_eq!(
+        rev_cbor["error"]["code"].as_i64(),
+        Some(-32003),
+        "Revoked operator MUST NOT mutate over already-open CBOR WS: {}",
+        rev_cbor
+    );
+
+    ws_send_json(
+        &mut dep_ws,
+        &serde_json::json!({ "id": 62, "method": "run", "params": ["fn::test"] }),
+    )
+    .await;
+    let rev_run = ws_recv_json(&mut dep_ws, 5000).await;
+    assert_eq!(
+        rev_run["error"]["code"].as_i64(),
+        Some(-32003),
+        "Revoked operator MUST NOT invoke `run` over already-open WS: {}",
+        rev_run
+    );
+    drop(dep_ws);
+
+    // 4. TERM MISMATCH (409 / -32009) on retained WAL anchor!
+    let c3 = StreamCursor::parse_for_stream(&cursors[2], group_id, DEFAULT_SHARD_ID).unwrap();
+    let wrong_term_cursor = StreamCursor::new(group_id, DEFAULT_SHARD_ID, c3.term + 7, c3.lsn).format_token();
+    let zero_term_cursor = StreamCursor::new(group_id, DEFAULT_SHARD_ID, 0, c3.lsn).format_token();
+
+    let mut admin_ws = connect_signed_ws(
+        &api_addrs[follower_i],
+        "nexus",
+        "main",
+        &admin.key_id,
+        &admin.ed25519_privkey,
+    )
+    .await;
+
+    for (idx, bad_cur) in [wrong_term_cursor.clone(), zero_term_cursor].iter().enumerate() {
+        ws_send_json(
+            &mut admin_ws,
+            &serde_json::json!({ "id": 70 + idx, "method": "live", "params": ["audit_ev", { "since_commit_pos": bad_cur }] }),
+        )
+        .await;
+        let term_err = ws_recv_json(&mut admin_ws, 5000).await;
+        assert_eq!(
+            term_err["error"]["code"].as_i64(),
+            Some(-32009),
+            "Mismatched cursor term '{}' MUST fail closed with -32009: {}",
+            bad_cur,
+            term_err
+        );
+    }
+
+    let (sse_409, _, _) = daemon_api_bytes_signed_tls(
+        "GET",
+        &api_urls[follower_i],
+        "/api/v1/db/live?ns=nexus&db=main&table=audit_ev&max_events=1&timeout_ms=2000",
+        None,
+        &[],
+        &[("Last-Event-ID".to_string(), wrong_term_cursor)],
+        &admin.key_id,
+        &admin.ed25519_privkey,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(sse_409, 409, "SSE with divergent cursor term must return 409 Conflict");
+
+    // 5. WAL COMPACTION -> FAIL CLOSED 410 GONE (-32010) instead of silently resuming with a gap!
+    let c2 = StreamCursor::parse_for_stream(&cursors[1], group_id, DEFAULT_SHARD_ID).unwrap();
+    let pruned = daemons[follower_i].state.nexus_db.prune_wal_through(c2.lsn).unwrap();
+    assert!(pruned >= 2, "Expected at least 2 WAL frames pruned, got {}", pruned);
+
+    // Resuming from cursor[0] (e1, before pruned e2) MUST fail closed with -32010 (WS) and 410 Gone (SSE)!
+    ws_send_json(
+        &mut admin_ws,
+        &serde_json::json!({ "id": 80, "method": "live", "params": ["audit_ev", { "since_commit_pos": cursors[0] }] }),
+    )
+    .await;
+    let gone_ws = ws_recv_json(&mut admin_ws, 5000).await;
+    assert_eq!(
+        gone_ws["error"]["code"].as_i64(),
+        Some(-32010),
+        "Compacted WAL cursor MUST fail closed with -32010 (410 Gone): {}",
+        gone_ws
+    );
+
+    let (sse_410, _, sse_410_body) = daemon_api_bytes_signed_tls(
+        "GET",
+        &api_urls[follower_i],
+        "/api/v1/db/live?ns=nexus&db=main&table=audit_ev&max_events=1&timeout_ms=2000",
+        None,
+        &[],
+        &[("Last-Event-ID".to_string(), cursors[0].clone())],
+        &admin.key_id,
+        &admin.ed25519_privkey,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        sse_410,
+        410,
+        "SSE with compacted WAL cursor MUST return 410 Gone, got {}: {}",
+        sse_410,
+        String::from_utf8_lossy(&sse_410_body)
+    );
+    drop(admin_ws);
+
+    for d in daemons {
+        d.shutdown().await;
+    }
 }

@@ -77,6 +77,12 @@ pub trait StorageBackend: Send + Sync {
     /// Read all persisted binary WAL frames with `lsn > after_lsn` in ascending LSN order.
     fn read_wal_since(&self, after_lsn: u64, limit: usize) -> Result<Vec<(u64, Vec<u8>)>>;
 
+    /// Return the lowest retained WAL LSN currently stored on disk/memory, if any.
+    fn wal_oldest_lsn(&self) -> Result<Option<u64>>;
+
+    /// Prune retained WAL frames with `lsn <= up_to_lsn` (preserving `wal_head` metadata).
+    fn prune_wal_through(&self, up_to_lsn: u64) -> Result<usize>;
+
     /// Export a compact binary snapshot of `(term, lsn, all nexus_kv entries)`.
     fn export_binary_snapshot(&self) -> Result<Vec<u8>>;
 
@@ -241,6 +247,14 @@ impl StorageBackend for StagingOverlay<'_> {
         self.base.read_wal_since(after_lsn, limit)
     }
 
+    fn wal_oldest_lsn(&self) -> Result<Option<u64>> {
+        self.base.wal_oldest_lsn()
+    }
+
+    fn prune_wal_through(&self, _up_to_lsn: u64) -> Result<usize> {
+        anyhow::bail!("prune_wal_through not supported on ephemeral StagingOverlay")
+    }
+
     fn export_binary_snapshot(&self) -> Result<Vec<u8>> {
         self.base.export_binary_snapshot()
     }
@@ -357,6 +371,21 @@ impl StorageBackend for MemStorage {
             .take(limit.max(1))
             .map(|(k, v)| (*k, v.clone()))
             .collect())
+    }
+
+    fn wal_oldest_lsn(&self) -> Result<Option<u64>> {
+        let wal = self.wal.read().unwrap();
+        Ok(wal.2.keys().next().copied())
+    }
+
+    fn prune_wal_through(&self, up_to_lsn: u64) -> Result<usize> {
+        let mut wal = self.wal.write().unwrap();
+        let keys: Vec<u64> = wal.2.range(..=up_to_lsn).map(|(k, _)| *k).collect();
+        let n = keys.len();
+        for k in keys {
+            wal.2.remove(&k);
+        }
+        Ok(n)
     }
 
     fn export_binary_snapshot(&self) -> Result<Vec<u8>> {
@@ -527,6 +556,31 @@ impl StorageBackend for RedbStorage {
             }
         }
         Ok(out)
+    }
+
+    fn wal_oldest_lsn(&self) -> Result<Option<u64>> {
+        let read_txn = self.db.begin_read()?;
+        let wal_tbl = read_txn.open_table(WAL_TABLE)?;
+        let oldest = wal_tbl.first()?.map(|(k, _)| k.value());
+        Ok(oldest)
+    }
+
+    fn prune_wal_through(&self, up_to_lsn: u64) -> Result<usize> {
+        let write_txn = self.db.begin_write()?;
+        let removed = {
+            let mut wal_tbl = write_txn.open_table(WAL_TABLE)?;
+            let mut to_del = Vec::new();
+            for item in wal_tbl.range(..=up_to_lsn)? {
+                let (k, _) = item?;
+                to_del.push(k.value());
+            }
+            for k in &to_del {
+                let _ = wal_tbl.remove(*k)?;
+            }
+            to_del.len()
+        };
+        write_txn.commit()?;
+        Ok(removed)
     }
 
     fn export_binary_snapshot(&self) -> Result<Vec<u8>> {

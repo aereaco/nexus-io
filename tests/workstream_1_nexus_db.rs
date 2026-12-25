@@ -33,6 +33,20 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 fn reserve_port() -> u16 {
+    let mut held = Vec::new();
+    for _ in 0..128 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let port = listener.local_addr().unwrap().port();
+        let derived_raft = if port <= 55_000 {
+            port + 10_000
+        } else {
+            port.saturating_sub(1_000)
+        };
+        if std::net::TcpListener::bind(("127.0.0.1", derived_raft)).is_ok() {
+            return port;
+        }
+        held.push(listener);
+    }
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
     listener.local_addr().unwrap().port()
 }
