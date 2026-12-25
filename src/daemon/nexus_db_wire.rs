@@ -564,54 +564,41 @@ impl OrderedLiveStream {
         loop {
             match self.rx.try_recv() {
                 Ok(notif) => {
-                    if notif.wal_lsn > 0 {
-                        // Suppress any committed event already covered by WAL replay or already emitted!
-                        if notif.wal_lsn <= self.replay_watermark_lsn {
-                            continue;
-                        }
-                        if notif.wal_lsn < self.last_emitted_lsn
-                            || (notif.wal_lsn == self.last_emitted_lsn
-                                && notif.wal_seq <= self.last_emitted_seq)
-                        {
-                            continue;
-                        }
-                        self.last_emitted_lsn = notif.wal_lsn;
-                        self.last_emitted_seq = notif.wal_seq;
-                        let pos_tok = StreamCursor::new(
-                            &self.group_id,
-                            &self.shard_id,
-                            notif.wal_term,
-                            notif.wal_lsn,
-                        )
-                        .format_token();
-                        let action = format!("{:?}", notif.action).to_ascii_uppercase();
-                        return Some(OrderedLiveEvent {
-                            live_id: self.live_id.clone(),
-                            commit_pos: pos_tok,
-                            wal_term: notif.wal_term,
-                            wal_lsn: notif.wal_lsn,
-                            wal_seq: notif.wal_seq,
-                            action,
-                            result: notif.result.to_json(),
-                            replay: false,
-                        });
-                    } else {
-                        // Non-WAL local event fallback (wal_lsn == 0)
-                        let (t, l) = self.target_db.wal_head().unwrap_or((0, 0));
-                        let pos_tok = StreamCursor::new(&self.group_id, &self.shard_id, t, l)
-                            .format_token();
-                        let action = format!("{:?}", notif.action).to_ascii_uppercase();
-                        return Some(OrderedLiveEvent {
-                            live_id: self.live_id.clone(),
-                            commit_pos: pos_tok,
-                            wal_term: t,
-                            wal_lsn: l,
-                            wal_seq: 0,
-                            action,
-                            result: notif.result.to_json(),
-                            replay: false,
-                        });
+                    // STRICT COMMITTED-STREAM ISOLATION: Never disguise uncommitted / local
+                    // non-WAL notifications (`wal_lsn == 0`) as resumable committed events!
+                    if notif.wal_lsn == 0 {
+                        continue;
                     }
+                    // Suppress any committed event already covered by WAL replay or already emitted!
+                    if notif.wal_lsn <= self.replay_watermark_lsn {
+                        continue;
+                    }
+                    if notif.wal_lsn < self.last_emitted_lsn
+                        || (notif.wal_lsn == self.last_emitted_lsn
+                            && notif.wal_seq <= self.last_emitted_seq)
+                    {
+                        continue;
+                    }
+                    self.last_emitted_lsn = notif.wal_lsn;
+                    self.last_emitted_seq = notif.wal_seq;
+                    let pos_tok = StreamCursor::new(
+                        &self.group_id,
+                        &self.shard_id,
+                        notif.wal_term,
+                        notif.wal_lsn,
+                    )
+                    .format_token();
+                    let action = format!("{:?}", notif.action).to_ascii_uppercase();
+                    return Some(OrderedLiveEvent {
+                        live_id: self.live_id.clone(),
+                        commit_pos: pos_tok,
+                        wal_term: notif.wal_term,
+                        wal_lsn: notif.wal_lsn,
+                        wal_seq: notif.wal_seq,
+                        action,
+                        result: notif.result.to_json(),
+                        replay: false,
+                    });
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => return None,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -722,16 +709,11 @@ struct WsPrincipal {
     bearer_token: Option<String>,
 }
 
-/// Live per-frame authorization & revocation re-check so a long-lived WebSocket connection NEVER
-/// retains mutation privileges after its operator key is revoked/demoted or its tenant session
-/// is revoked/expired!
-async fn verify_ws_mutation_still_authorized(
+/// Live per-frame session validity check for read/live/use operations on long-lived WebSockets.
+async fn verify_ws_session_still_valid(
     st: &Arc<DaemonState>,
     principal: &WsPrincipal,
 ) -> std::result::Result<(), String> {
-    if !principal.can_write {
-        return Err("Database mutation over WebSocket requires Deployer role".to_string());
-    }
     if principal.is_operator {
         let (_, applied) = st
             .openraft
@@ -740,7 +722,7 @@ async fn verify_ws_mutation_still_authorized(
             .map_err(|e| format!("Failed reading committed key registry: {}", e))?;
         if let Some((_, reason)) = applied.revoked_keys.get(&principal.actor_id) {
             return Err(format!(
-                "Operator key '{}' has been revoked ({}); WebSocket mutation denied",
+                "Operator key '{}' has been revoked ({}); WebSocket operation denied",
                 principal.actor_id, reason
             ));
         }
@@ -752,10 +734,44 @@ async fn verify_ws_mutation_still_authorized(
         };
         if entry.revoked_at_index.is_some() {
             return Err(format!(
-                "Operator key '{}' has been revoked; WebSocket mutation denied",
+                "Operator key '{}' has been revoked; WebSocket operation denied",
                 principal.actor_id
             ));
         }
+        Ok(())
+    } else if let Some(ref token) = principal.bearer_token {
+        if resolve_tenant_session(st, token).await.is_none() {
+            return Err("Tenant session expired or revoked; WebSocket operation denied".to_string());
+        }
+        Ok(())
+    } else {
+        Err("Missing live credential for WebSocket session".to_string())
+    }
+}
+
+/// Live per-frame authorization & revocation re-check so a long-lived WebSocket connection NEVER
+/// retains mutation privileges after its operator key is revoked/demoted or its tenant session
+/// is revoked/expired!
+async fn verify_ws_mutation_still_authorized(
+    st: &Arc<DaemonState>,
+    principal: &WsPrincipal,
+) -> std::result::Result<(), String> {
+    if !principal.can_write {
+        return Err("Database mutation over WebSocket requires Deployer role".to_string());
+    }
+    verify_ws_session_still_valid(st, principal).await?;
+    if principal.is_operator {
+        let (_, applied) = st
+            .openraft
+            .state_machine
+            .read_applied_state()
+            .map_err(|e| format!("Failed reading committed key registry: {}", e))?;
+        let Some(entry) = applied.key_registry.get(&principal.actor_id) else {
+            return Err(format!(
+                "Operator key '{}' is no longer present in committed key registry",
+                principal.actor_id
+            ));
+        };
         if !matches!(
             entry.operator_role,
             Some(OperatorRole::Deployer | OperatorRole::ClusterAdmin)
@@ -765,15 +781,8 @@ async fn verify_ws_mutation_still_authorized(
                 principal.actor_id
             ));
         }
-        Ok(())
-    } else if let Some(ref token) = principal.bearer_token {
-        if resolve_tenant_session(st, token).await.is_none() {
-            return Err("Tenant session expired or revoked; WebSocket mutation denied".to_string());
-        }
-        Ok(())
-    } else {
-        Err("Missing live credential for WebSocket mutation".to_string())
     }
+    Ok(())
 }
 
 struct WsLiveEntry {
@@ -962,6 +971,9 @@ async fn dispatch_cluster_ws_request(
 
     // 1. Live subscription management via transport-independent `OrderedLiveStream`!
     if method_lower == "live" {
+        if let Err(reason) = verify_ws_session_still_valid(st, ws_principal).await {
+            return rpc_err(req.id, -32003, reason);
+        }
         let Some(table) = req.params.first().and_then(|v| v.as_str()) else {
             return rpc_err(req.id, -32602, "live requires table name");
         };
@@ -1078,7 +1090,10 @@ async fn dispatch_cluster_ws_request(
                     Err(e) => rpc_err(req.id, -32000, e.to_string()),
                 };
             }
-            // Read-only query: ensure session points to the namespace's shard DB!
+            // Read-only query: verify live session validity and shard DB!
+            if let Err(reason) = verify_ws_session_still_valid(st, ws_principal).await {
+                return rpc_err(req.id, -32003, reason);
+            }
             sync_session_shard_db(st, session).await;
             return session.handle(req);
         }
@@ -1102,6 +1117,9 @@ async fn dispatch_cluster_ws_request(
         }
 
         "use" => {
+            if let Err(reason) = verify_ws_session_still_valid(st, ws_principal).await {
+                return rpc_err(req.id, -32003, reason);
+            }
             let resp = session.handle(req);
             if resp.error.is_none() {
                 sync_session_shard_db(st, session).await;
@@ -1110,6 +1128,9 @@ async fn dispatch_cluster_ws_request(
         }
 
         "select" | "export" | "graphql" => {
+            if let Err(reason) = verify_ws_session_still_valid(st, ws_principal).await {
+                return rpc_err(req.id, -32003, reason);
+            }
             sync_session_shard_db(st, session).await;
             return session.handle(req);
         }

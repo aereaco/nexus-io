@@ -22,7 +22,9 @@
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use nexus_db::rpc::{decode_cbor_value, encode_cbor_value};
-use nexus_io::daemon::client::{daemon_api_bytes_signed_tls, daemon_api_json_signed_tls};
+use nexus_io::daemon::client::{
+    daemon_api_bytes_signed_tls, daemon_api_json_signed_tls, daemon_api_raw_bytes_tls,
+};
 use nexus_io::daemon::nexus_db_wire::{StreamCursor, DEFAULT_SHARD_ID};
 use nexus_io::daemon::{
     init_cluster_bootstrap_from_public, spawn_node_daemon, NodeDaemonConfig, SpawnedDaemonHandle,
@@ -1334,4 +1336,272 @@ async fn io_b_7_fail_closed_wal_compaction_410_term_mismatch_409_and_live_ws_rev
     for d in daemons {
         d.shutdown().await;
     }
+}
+
+async fn connect_bearer_ws(api_addr: &str, ns: &str, db: &str, bearer_token: &str) -> TcpStream {
+    let ws_path = "/api/v1/db/rpc";
+    let ws_query = format!("ns={}&db={}", ns, db);
+    let mut tcp = TcpStream::connect(api_addr).await.unwrap();
+    let ws_key = B64.encode(b"nexus-tenant-ws!");
+    let req = format!(
+        "GET {}?{} HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {}\r\nSec-WebSocket-Version: 13\r\nAuthorization: Bearer {}\r\n\r\n",
+        ws_path, ws_query, api_addr, ws_key, bearer_token
+    );
+    tcp.write_all(req.as_bytes()).await.unwrap();
+    tcp.flush().await.unwrap();
+
+    let mut resp_buf = Vec::new();
+    let mut one = [0u8; 1];
+    while !resp_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+        tcp.read_exact(&mut one).await.unwrap();
+        resp_buf.push(one[0]);
+    }
+    let head = String::from_utf8_lossy(&resp_buf);
+    assert!(head.starts_with("HTTP/1.1 101"), "Expected 101 upgrade for bearer WS, got: {}", head);
+    tcp
+}
+
+#[tokio::test]
+async fn io_b_8_wal_lsn_zero_isolation_and_tenant_ws_namespace_and_session_revocation() {
+    let fx = ClusterFixture::start("io-b-8", "pool:io-b-8").await;
+    let (leader_i, follower_i) = fx.wait_leader_and_follower(None).await;
+
+    // 1. WAL_LSN == 0 ISOLATION: Subscribe via WebSocket `OrderedLiveStream`, publish a local
+    //    uncommitted `wal_lsn == 0` event directly on the follower's `LiveBroker`, followed by a
+    //    real WAL-committed write on the leader -> ONLY the WAL-committed write MUST be emitted!
+    let mut admin_ws = connect_signed_ws(
+        &fx.api_addrs[follower_i],
+        "nexus",
+        "main",
+        &fx.admin_kid,
+        &fx.admin_sk,
+    )
+    .await;
+    ws_send_json(
+        &mut admin_ws,
+        &serde_json::json!({ "id": 1, "method": "live", "params": ["iso_items"] }),
+    )
+    .await;
+    let _ = ws_recv_json(&mut admin_ws, 5000).await;
+
+    // Trigger a genuine local non-WAL write on the follower `NexusDb` (emits a `LiveNotification`
+    // with `wal_lsn == 0`, NOT committed through the cluster WAL)!
+    fx.daemons[follower_i]
+        .state
+        .nexus_db
+        .query_scoped(
+            "nexus",
+            "main",
+            "CREATE iso_items:ghost SET tag = 'uncommitted-lsn-zero';",
+            vec![],
+        )
+        .expect("local non-WAL write on follower");
+
+    // Commit a real replicated WAL write on the leader!
+    let (sc_real, _) = daemon_api_json_signed_tls(
+        "POST",
+        &fx.api_urls[leader_i],
+        "/api/v1/db/query",
+        Some(&serde_json::json!({
+            "ns": "nexus",
+            "db": "main",
+            "surql": "CREATE iso_items:real1 SET tag = 'committed-wal';"
+        })),
+        &fx.admin_kid,
+        &fx.admin_sk,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(sc_real, 200);
+
+    // The very first live push MUST be `committed-wal` (NEVER `uncommitted-lsn-zero`!)
+    let first_ev = ws_recv_json(&mut admin_ws, 5000).await;
+    assert_eq!(
+        first_ev["result"]["result"]["tag"],
+        "committed-wal",
+        "OrderedLiveStream MUST drop wal_lsn==0 notifications, got: {}",
+        first_ev
+    );
+    drop(admin_ws);
+
+    // 2. TENANT NAMESPACE ISOLATION & SESSION REVOCATION ON ALREADY-OPEN WEBSOCKET:
+    //    Register two tenants (`alice` and `bob`) via real `/api/v1/auth/register` + `/api/v1/auth/signin`.
+    let reg_alice_body = serde_json::to_vec(&serde_json::json!({
+        "email": "alice@io-b8.test",
+        "password": "StrongPassword!123",
+        "display_name": "Alice IO-B",
+        "org_slug": "alice_iob8",
+        "sig_alg": "ed25519"
+    }))
+    .unwrap();
+    let (sc_ra, _, body_ra) = daemon_api_raw_bytes_tls(
+        "POST",
+        &fx.api_urls[leader_i],
+        "/api/v1/auth/register",
+        Some("application/json"),
+        &reg_alice_body,
+        None,
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(sc_ra == 200 || sc_ra == 201, "register alice failed ({}): {}", sc_ra, String::from_utf8_lossy(&body_ra));
+    let ra_json: serde_json::Value = serde_json::from_slice(&body_ra).unwrap();
+    let alice_ns = ra_json["tenant_ns"].as_str().expect("alice tenant_ns").to_string();
+
+    let reg_bob_body = serde_json::to_vec(&serde_json::json!({
+        "email": "bob@io-b8.test",
+        "password": "StrongPassword!456",
+        "display_name": "Bob IO-B",
+        "org_slug": "bob_iob8",
+        "sig_alg": "ed25519"
+    }))
+    .unwrap();
+    let (sc_rb, _, body_rb) = daemon_api_raw_bytes_tls(
+        "POST",
+        &fx.api_urls[leader_i],
+        "/api/v1/auth/register",
+        Some("application/json"),
+        &reg_bob_body,
+        None,
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(sc_rb == 200 || sc_rb == 201, "register bob failed ({}): {}", sc_rb, String::from_utf8_lossy(&body_rb));
+    let rb_json: serde_json::Value = serde_json::from_slice(&body_rb).unwrap();
+    let bob_ns = rb_json["tenant_ns"].as_str().expect("bob tenant_ns").to_string();
+    assert_ne!(alice_ns, bob_ns);
+
+    // Sign in Alice to get a real Bearer `nxss_*` session token!
+    let signin_body = serde_json::to_vec(&serde_json::json!({
+        "email": "alice@io-b8.test",
+        "password": "StrongPassword!123"
+    }))
+    .unwrap();
+    let (sc_si, _, body_si) = daemon_api_raw_bytes_tls(
+        "POST",
+        &fx.api_urls[leader_i],
+        "/api/v1/auth/signin",
+        Some("application/json"),
+        &signin_body,
+        None,
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(sc_si, 200, "signin alice failed: {}", String::from_utf8_lossy(&body_si));
+    let si_json: serde_json::Value = serde_json::from_slice(&body_si).unwrap();
+    let alice_token = si_json["session_token"]
+        .as_str()
+        .or_else(|| si_json["token"].as_str())
+        .expect("alice session token")
+        .to_string();
+
+    // Open WebSocket on FOLLOWER as Alice scoped to `alice_ns`!
+    let mut alice_ws = connect_bearer_ws(&fx.api_addrs[follower_i], &alice_ns, "main", &alice_token).await;
+
+    // 2a. Alice CAN write inside her own `alice_ns`!
+    ws_send_json(
+        &mut alice_ws,
+        &serde_json::json!({ "id": 10, "method": "create", "params": ["notes:n1", { "body": "alice-private" }] }),
+    )
+    .await;
+    let ok_write = ws_recv_json(&mut alice_ws, 5000).await;
+    assert!(ok_write["error"].is_null(), "Alice own-namespace write must succeed: {}", ok_write);
+
+    // 2b. Cross-namespace isolation on already-open WS: Alice CANNOT `use` Bob's namespace OR `nexus::system`!
+    for forbidden_ns in [&bob_ns, &"nexus".to_string()] {
+        ws_send_json(
+            &mut alice_ws,
+            &serde_json::json!({ "id": 11, "method": "use", "params": [forbidden_ns, "main"] }),
+        )
+        .await;
+        let deny_use = ws_recv_json(&mut alice_ws, 5000).await;
+        assert!(
+            deny_use["error"].is_object(),
+            "Tenant MUST be blocked from switching WS namespace to '{}': {}",
+            forbidden_ns,
+            deny_use
+        );
+    }
+
+    // 2c. Revoke Alice's session via `POST /api/v1/auth/signout` while `alice_ws` stays open!
+    let signout_headers = vec![("Authorization".to_string(), format!("Bearer {}", alice_token))];
+    let (sc_so, _, body_so) = daemon_api_raw_bytes_tls(
+        "POST",
+        &fx.api_urls[leader_i],
+        "/api/v1/auth/signout",
+        Some("application/json"),
+        b"{}",
+        None,
+        &signout_headers,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(sc_so, 200, "signout alice failed: {}", String::from_utf8_lossy(&body_so));
+
+    // Wait briefly for follower WAL to apply the session revocation!
+    let _ = nexus_io::daemon::nexus_db_plane::sync_follower_nexus_db_once(&fx.daemons[follower_i].state).await;
+
+    // 2d. On the SAME already-open WebSocket: JSON mutation, CBOR mutation, `live`, and `select` MUST ALL fail closed (-32003)!
+    ws_send_json(
+        &mut alice_ws,
+        &serde_json::json!({ "id": 20, "method": "create", "params": ["notes:after_signout", { "body": "should-fail" }] }),
+    )
+    .await;
+    let rev_mut = ws_recv_json(&mut alice_ws, 5000).await;
+    assert_eq!(
+        rev_mut["error"]["code"].as_i64(),
+        Some(-32003),
+        "Revoked tenant session MUST NOT mutate via JSON WS: {}",
+        rev_mut
+    );
+
+    ws_send_cbor(
+        &mut alice_ws,
+        &serde_json::json!({ "id": 21, "method": "update", "params": ["notes:n1", { "body": "cbor-fail" }] }),
+    )
+    .await;
+    let rev_cbor = ws_recv_cbor(&mut alice_ws, 5000).await;
+    assert_eq!(
+        rev_cbor["error"]["code"].as_i64(),
+        Some(-32003),
+        "Revoked tenant session MUST NOT mutate via CBOR WS: {}",
+        rev_cbor
+    );
+
+    ws_send_json(
+        &mut alice_ws,
+        &serde_json::json!({ "id": 22, "method": "live", "params": ["notes"] }),
+    )
+    .await;
+    let rev_live = ws_recv_json(&mut alice_ws, 5000).await;
+    assert_eq!(
+        rev_live["error"]["code"].as_i64(),
+        Some(-32003),
+        "Revoked tenant session MUST NOT open `live` on already-open WS: {}",
+        rev_live
+    );
+
+    ws_send_json(
+        &mut alice_ws,
+        &serde_json::json!({ "id": 23, "method": "select", "params": ["notes"] }),
+    )
+    .await;
+    let rev_sel = ws_recv_json(&mut alice_ws, 5000).await;
+    assert_eq!(
+        rev_sel["error"]["code"].as_i64(),
+        Some(-32003),
+        "Revoked tenant session MUST NOT read via `select` on already-open WS: {}",
+        rev_sel
+    );
+    drop(alice_ws);
+
+    fx.shutdown_all().await;
 }
