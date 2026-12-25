@@ -394,6 +394,105 @@ async fn tls13_enforces_post_quantum_kx_and_blocks_classical_downgrade() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+/// Bounded, deterministic wait until OpenRaft has an active leader with quorum ack AND every
+/// required `key_id` is committed in BOTH OpenRaft's replicated `key_registry` AND each node's
+/// `DurableSecurityStore` across all daemons. Eliminates the virgin-boot race where
+/// `GET /api/v1/cluster/crypto` returns 200 via pre-seeded local `SYS_KEY_REGISTRY` before
+/// `bootstrap_task` commits `EnrollKey` into OpenRaft.
+async fn wait_for_replicated_key_registry_ready(
+    daemons: &[SpawnedDaemonHandle],
+    required_key_ids: &[&str],
+    timeout: Duration,
+) -> std::result::Result<(), String> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let mut leader_fresh = false;
+        let mut all_nodes_ready = true;
+        for d in daemons {
+            let m = d.state.openraft.raft.metrics().borrow().clone();
+            if m.current_leader.is_none() {
+                all_nodes_ready = false;
+                break;
+            }
+            if m.state == openraft::ServerState::Leader && m.millis_since_quorum_ack.is_some() {
+                leader_fresh = true;
+            }
+            let applied_ok = match d.state.openraft.state_machine.read_applied_state() {
+                Ok((_, applied)) => required_key_ids
+                    .iter()
+                    .all(|kid| applied.key_registry.contains_key(*kid)),
+                Err(_) => false,
+            };
+            if !applied_ok {
+                all_nodes_ready = false;
+                break;
+            }
+            for kid in required_key_ids {
+                if !d
+                    .state
+                    .security
+                    .get_key(kid)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    all_nodes_ready = false;
+                    break;
+                }
+            }
+            if !all_nodes_ready {
+                break;
+            }
+        }
+        if leader_fresh && all_nodes_ready {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!(
+                "Timed out after {:?} waiting for replicated OpenRaft key_registry readiness (leader_fresh={}, required={:?})",
+                timeout, leader_fresh, required_key_ids
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// Bounded, deterministic wait until every daemon has applied the expected `CryptoProfile`.
+async fn wait_for_replicated_crypto_profile(
+    daemons: &[SpawnedDaemonHandle],
+    expected: nexus_io::security::CryptoProfile,
+    timeout: Duration,
+) -> std::result::Result<(), String> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let mut all_match = true;
+        for d in daemons {
+            let cur = d
+                .state
+                .security
+                .read_crypto_policy()
+                .await
+                .map(|p| p.profile)
+                .ok();
+            if cur != Some(expected) {
+                all_match = false;
+                break;
+            }
+        }
+        if all_match {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!(
+                "Timed out after {:?} waiting for replicated CryptoProfile::{:?}",
+                timeout, expected
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
 #[tokio::test]
 async fn live_cluster_ed25519_to_hybrid_pq_migration_and_downgrade_rejection() {
     let root = std::env::temp_dir().join(format!("nexus-w0-cluster-{}", uuid::Uuid::new_v4()));
@@ -482,34 +581,15 @@ async fn live_cluster_ed25519_to_hybrid_pq_migration_and_downgrade_rejection() {
     let url1 = daemons[1].api_url.clone();
     let url2 = daemons[2].api_url.clone();
 
-    // Wait for bootstrap key enrollment to replicate across all 3 nodes.
-    let boot_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-    loop {
-        let mut ready = 0;
-        for u in [&url0, &url1, &url2] {
-            if let Ok((200, _)) = daemon_api_json_signed_tls(
-                "GET",
-                u,
-                "/api/v1/cluster/crypto",
-                None,
-                &legacy_admin.key_id,
-                &legacy_admin.ed25519_privkey,
-                Some(&tls),
-            )
-            .await
-            {
-                ready += 1;
-            }
-        }
-        if ready == 3 {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < boot_deadline,
-            "Timed out waiting for bootstrap keys to replicate across all 3 nodes"
-        );
-        tokio::time::sleep(Duration::from_millis(150)).await;
-    }
+    // Wait explicitly for OpenRaft's committed replicated `key_registry` (not merely the local
+    // bootstrap pre-seed) to contain all 3 nodes + legacy admin across all 3 daemons.
+    wait_for_replicated_key_registry_ready(
+        &daemons,
+        &["node-1", "node-2", "node-3", legacy_admin.key_id.as_str()],
+        Duration::from_secs(15),
+    )
+    .await
+    .expect("Bootstrap keys must replicate into OpenRaft key_registry across all 3 nodes");
 
     // 1. Generate new LAMPS Composite (`CompositeMlDsa65Ed25519`) admin, pure `MlDsa65` deployer,
     //    and `CompositeMlDsa65Ed25519` artifact signer.
@@ -623,7 +703,17 @@ async fn live_cluster_ed25519_to_hybrid_pq_migration_and_downgrade_rejection() {
         &art_digest,
     )
     .unwrap();
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    wait_for_replicated_key_registry_ready(
+        &daemons,
+        &[
+            comp_admin.key_id.as_str(),
+            mldsa_op.key_id.as_str(),
+            pq_signer.key_id.as_str(),
+        ],
+        Duration::from_secs(10),
+    )
+    .await
+    .expect("Enrolled PQ keys must replicate across all 3 nodes before verification");
     let trust_policy = daemons[0]
         .state
         .security
@@ -650,8 +740,14 @@ async fn live_cluster_ed25519_to_hybrid_pq_migration_and_downgrade_rejection() {
     assert_eq!(st_pol, 200, "Crypto policy ratchet failed: {}", body_pol);
     assert_eq!(body_pol["policy"]["profile"], "hybrid_pq_standard");
 
-    // Wait briefly for OpenRaft replication of policy across all 3 nodes.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Bounded wait for OpenRaft replication of `HybridPqStandard` policy across all 3 nodes.
+    wait_for_replicated_crypto_profile(
+        &daemons,
+        nexus_io::security::CryptoProfile::HybridPqStandard,
+        Duration::from_secs(10),
+    )
+    .await
+    .expect("HybridPqStandard crypto policy must replicate across all 3 nodes");
 
     // 3. Anti-downgrade verification across ALL 3 nodes:
     //    - Legacy Ed25519 operator MUST now be hard-rejected (401)!
@@ -699,6 +795,159 @@ async fn live_cluster_ed25519_to_hybrid_pq_migration_and_downgrade_rejection() {
 
     // 4. Verify raw base64 secret/sig tampering is rejected.
     let _ = B64.encode(b"ok");
+    for d in daemons {
+        d.shutdown().await;
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Regression test for the virgin-cluster key-rotation readiness race:
+/// 1. Proves `wait_for_replicated_key_registry_ready` fails closed on missing keys (bounded wait).
+/// 2. Proves that waiting on committed OpenRaft `key_registry` readiness eliminates the race where
+///    `POST /api/v1/keys/rotate` previously hit `Cannot rotate unknown key_id 'op-legacy-admin'`
+///    right after initial leader election.
+/// 3. Preserves fail-closed security: rotating a genuinely unknown `key_id` is still rejected.
+#[tokio::test]
+async fn pqc_key_rotation_readiness_race_and_unknown_key_rejection() {
+    let root = std::env::temp_dir().join(format!("nexus-w0-race-reg-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    let (ca_pem, srv_pem, key_pem) = generate_test_tls_chain(&root);
+    let tls = DaemonTlsClientConfig {
+        ca_cert_pem: ca_pem.clone(),
+        server_name: Some("localhost".to_string()),
+    };
+
+    let (legacy_admin, legacy_admin_pub) = init_operator_identity_with_alg(
+        &root.join("legacy-admin.json"),
+        None,
+        "op-legacy-admin",
+        "org-pqc-reg",
+        OperatorRole::ClusterAdmin,
+        SignatureAlgorithm::Ed25519,
+    )
+    .unwrap();
+
+    let mut node_pubs = Vec::new();
+    let mut node_dirs = Vec::new();
+    for i in 1..=3usize {
+        let dir = root.join(format!("node-{}", i));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mesh_addr = format!("127.0.0.1:{}", reserve_port());
+        let api_addr = format!("127.0.0.1:{}", reserve_port());
+        let (_, npub) = init_node_identity(
+            &dir,
+            &format!("node-{}", i),
+            "org-pqc-reg",
+            &mesh_addr,
+            &api_addr,
+            None,
+        )
+        .unwrap();
+        node_pubs.push(npub);
+        node_dirs.push(dir);
+    }
+
+    let cluster_path = root.join("cluster.json");
+    init_cluster_bootstrap_from_public(
+        &cluster_path,
+        "group-pqc-reg",
+        "org-pqc-reg",
+        &legacy_admin,
+        &node_pubs,
+        &[legacy_admin_pub],
+        &[],
+    )
+    .unwrap();
+
+    let mut daemons: Vec<SpawnedDaemonHandle> = Vec::new();
+    for i in 0..3 {
+        let mut cfg = NodeDaemonConfig::minimal(
+            node_pubs[i].node_id.clone(),
+            cluster_path.clone(),
+            node_dirs[i].clone(),
+        );
+        cfg.tls_cert_pem = Some(srv_pem.clone());
+        cfg.tls_key_pem = Some(key_pem.clone());
+        cfg.tls_ca_pem = Some(ca_pem.clone());
+        cfg.dev_allow_unsigned_artifacts = false;
+        cfg.enable_wasm = false;
+        daemons.push(spawn_node_daemon(cfg).await.expect("spawn daemon"));
+    }
+
+    // 1. Bounded wait MUST fail closed when a required key does not exist in OpenRaft key_registry.
+    let missing_err = wait_for_replicated_key_registry_ready(
+        &daemons,
+        &["op-never-enrolled"],
+        Duration::from_millis(200),
+    )
+    .await;
+    assert!(
+        missing_err.is_err(),
+        "Readiness waiter must fail closed for unenrolled key_ids"
+    );
+
+    // 2. Wait deterministically for committed OpenRaft key_registry readiness across all 3 nodes.
+    wait_for_replicated_key_registry_ready(
+        &daemons,
+        &["node-1", "node-2", "node-3", legacy_admin.key_id.as_str()],
+        Duration::from_secs(15),
+    )
+    .await
+    .expect("Bootstrap keys must be committed in OpenRaft key_registry");
+
+    let (_, comp_admin_pub) = init_operator_identity_with_alg(
+        &root.join("comp-admin.json"),
+        None,
+        "op-comp-admin",
+        "org-pqc-reg",
+        OperatorRole::ClusterAdmin,
+        SignatureAlgorithm::CompositeMlDsa65Ed25519,
+    )
+    .unwrap();
+
+    // 3. Preserve existing security behavior: rotating an unknown key_id MUST still be rejected!
+    let (st_unk, body_unk) = daemon_api_json_signed_tls(
+        "POST",
+        &daemons[0].api_url,
+        "/api/v1/keys/rotate",
+        Some(&serde_json::json!({
+            "old_key_id": "op-never-enrolled",
+            "new_key_id": "op-fake-replacement",
+            "new_pubkey_b64": comp_admin_pub.ed25519_pubkey,
+            "new_sig_alg": "composite_ml_dsa65_ed25519"
+        })),
+        &legacy_admin.key_id,
+        &legacy_admin.ed25519_privkey,
+        Some(&tls),
+    )
+    .await
+    .unwrap();
+    assert!(
+        st_unk == 400 || st_unk == 404,
+        "Rotating an unknown key_id must remain rejected (400/404), got {}: {}",
+        st_unk,
+        body_unk
+    );
+
+    // 4. Immediately rotate `op-legacy-admin` -> `op-comp-admin` once OpenRaft key_registry is ready.
+    let (st_rot, body_rot) = daemon_api_json_signed_tls(
+        "POST",
+        &daemons[0].api_url,
+        "/api/v1/keys/rotate",
+        Some(&serde_json::json!({
+            "old_key_id": legacy_admin.key_id,
+            "new_key_id": comp_admin_pub.key_id,
+            "new_pubkey_b64": comp_admin_pub.ed25519_pubkey,
+            "new_sig_alg": "composite_ml_dsa65_ed25519"
+        })),
+        &legacy_admin.key_id,
+        &legacy_admin.ed25519_privkey,
+        Some(&tls),
+    )
+    .await
+    .unwrap();
+    assert_eq!(st_rot, 200, "Key rotation after OpenRaft key_registry readiness failed: {}", body_rot);
+
     for d in daemons {
         d.shutdown().await;
     }
