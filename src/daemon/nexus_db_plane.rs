@@ -672,14 +672,18 @@ pub async fn sync_follower_nexus_db_once(st: &Arc<DaemonState>) -> Result<u64> {
                 }
             }
         }
-        if !need_snapshot && (applied_count > 0 || local_lsn >= leader_lsn) {
+        let (_, current_lsn) = st.nexus_db.wal_head()?;
+        if !need_snapshot && (applied_count > 0 || current_lsn >= leader_lsn) {
             return Ok(applied_count);
         }
-        if need_snapshot || (leader_lsn > local_lsn && applied_count == 0) {
+        if need_snapshot || (leader_lsn > current_lsn && applied_count == 0) {
             return install_leader_snapshot(st, &leader_url, &node_kid, &node_sk).await;
         }
     } else if status == 410 || (leader_lsn > local_lsn) {
-        return install_leader_snapshot(st, &leader_url, &node_kid, &node_sk).await;
+        let (_, current_lsn) = st.nexus_db.wal_head()?;
+        if status == 410 || leader_lsn > current_lsn {
+            return install_leader_snapshot(st, &leader_url, &node_kid, &node_sk).await;
+        }
     }
 
     Ok(0)
