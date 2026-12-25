@@ -425,25 +425,49 @@ impl Handler for CellGatewayHandler {
                 .upgrade(req, res, move |mut ws| async move {
                     let kernel = crate::iam::kernel::SecurityKernel::new(db_ws);
                     while let Some(Ok(msg)) = ws.next().await {
-                        if let Ok(text) = msg.as_str() {
-                            // Re-verify live authorization on EVERY frame (not just at upgrade time)
-                            if let Some(ref auth) = initial_auth {
-                                if let Some(ref actor) = auth.actor {
-                                    let live = kernel.resolve_auth_context(actor, &app_ws, &id_ws).await;
-                                    let caps = CapabilitySet::from_auth_context(Some(&live));
-                                    if !caps.has(Capability::DbRead) {
-                                        global_metrics().inc_iam_auth_denial();
-                                        let _ = ws.send(Message::text("ERROR: 403 Forbidden (revoked)")).await;
-                                        break;
-                                    }
+                        if msg.is_close() {
+                            break;
+                        }
+                        let is_binary = msg.is_binary();
+                        let payload_bytes: Vec<u8> = if is_binary {
+                            msg.as_bytes().to_vec()
+                        } else if let Ok(text) = msg.as_str() {
+                            text.as_bytes().to_vec()
+                        } else {
+                            continue;
+                        };
+                        // Re-verify live authorization on EVERY frame (not just at upgrade time)
+                        let mut frame_auth = initial_auth.clone();
+                        if let Some(ref auth) = initial_auth {
+                            if let Some(ref actor) = auth.actor {
+                                let live = kernel.resolve_auth_context(actor, &app_ws, &id_ws).await;
+                                let caps = CapabilitySet::from_auth_context(Some(&live));
+                                if !caps.has(Capability::DbRead) {
+                                    global_metrics().inc_iam_auth_denial();
+                                    let _ = ws.send(Message::text("ERROR: 403 Forbidden (revoked)")).await;
+                                    break;
+                                }
+                                frame_auth = Some(live);
+                            }
+                        }
+                        match cells
+                            .invoke_ws_message_with_auth(&app_ws, &id_ws, &payload_bytes, frame_auth)
+                            .await
+                        {
+                            Ok(resp) => {
+                                let out_msg = if is_binary {
+                                    Message::binary(resp.body)
+                                } else {
+                                    Message::text(String::from_utf8_lossy(&resp.body).to_string())
+                                };
+                                if ws.send(out_msg).await.is_err() {
+                                    break;
                                 }
                             }
-                            let reply = match cells.eval_in_cell(&app_ws, &id_ws, text).await {
-                                Ok(out) => out,
-                                Err(e) => format!("ERROR: {}", e),
-                            };
-                            if ws.send(Message::text(reply)).await.is_err() {
-                                break;
+                            Err(e) => {
+                                if ws.send(Message::text(format!("ERROR: {}", e))).await.is_err() {
+                                    break;
+                                }
                             }
                         }
                     }

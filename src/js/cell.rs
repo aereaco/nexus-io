@@ -1388,6 +1388,36 @@ impl CellManager {
             .await
     }
 
+    /// Invoke a live WebSocket message against an awake cell through the unified
+    /// `CellManager` / `ExecutionManager` execution interface (Wasm, JsWasm, or BackendRuntime),
+    /// propagating the per-frame verified IAM `AuthContext` into the host capability ceiling.
+    #[cfg(all(feature = "runtime-wasm", not(target_os = "ios")))]
+    pub async fn invoke_ws_message_with_auth(
+        &self,
+        app: &str,
+        cell_id: &str,
+        payload: &[u8],
+        auth: Option<nexus_db::auth::AuthContext>,
+    ) -> Result<CellHttpResponse> {
+        self.invoke_http_with_auth(app, cell_id, "POST", "/_ws", "", payload, None, auth)
+            .await
+    }
+
+    #[cfg(not(all(feature = "runtime-wasm", not(target_os = "ios"))))]
+    pub async fn invoke_ws_message_with_auth(
+        &self,
+        app: &str,
+        cell_id: &str,
+        _payload: &[u8],
+        _auth: Option<nexus_db::auth::AuthContext>,
+    ) -> Result<CellHttpResponse> {
+        anyhow::bail!(
+            "Cell WebSocket invocation for {}/{} requires `--features exec-wasm` on this target",
+            app,
+            cell_id
+        )
+    }
+
     /// Direct native QuickJS eval has been removed in favor of Wasmtime guest cells.
     /// Run JS/TS cells via `wake_js_wasm` / `wake_workload` + `invoke_http`.
     pub async fn eval_in_cell(&self, app: &str, cell_id: &str, _expr: &str) -> Result<String> {

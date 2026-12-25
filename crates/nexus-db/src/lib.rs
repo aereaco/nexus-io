@@ -722,9 +722,18 @@ impl NexusDb {
         self.storage
             .commit_wal_frame(frame.term, frame.lsn, &frame_bytes, &frame.ops)?;
 
-        for ev in &frame.live_events {
+        for (seq, ev) in frame.live_events.iter().enumerate() {
             if let Ok(val) = crate::codec::decode_value(&ev.result_bytes) {
-                self.live.publish(&ev.ns, &ev.db, &ev.table, ev.action, &val);
+                self.live.publish_committed(
+                    &ev.ns,
+                    &ev.db,
+                    &ev.table,
+                    ev.action,
+                    &val,
+                    frame.term,
+                    frame.lsn,
+                    seq as u32,
+                );
             }
         }
         Ok((outcomes, Some(frame_bytes)))
@@ -943,9 +952,18 @@ impl NexusDb {
         }
         self.storage
             .commit_wal_frame(frame.term, frame.lsn, frame_bytes, &frame.ops)?;
-        for ev in &frame.live_events {
+        for (seq, ev) in frame.live_events.iter().enumerate() {
             if let Ok(val) = crate::codec::decode_value(&ev.result_bytes) {
-                self.live.publish(&ev.ns, &ev.db, &ev.table, ev.action, &val);
+                self.live.publish_committed(
+                    &ev.ns,
+                    &ev.db,
+                    &ev.table,
+                    ev.action,
+                    &val,
+                    frame.term,
+                    frame.lsn,
+                    seq as u32,
+                );
             }
         }
         Ok(crate::replication::WalApplyStatus::Applied {

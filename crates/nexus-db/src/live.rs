@@ -15,11 +15,19 @@ pub enum LiveAction {
 }
 
 /// Real-time change notification pushed to active `LIVE SELECT` subscribers.
+/// Carries its originating WAL `(wal_term, wal_lsn, wal_seq)` when emitted from a committed
+/// WAL frame so `OrderedLiveStream` can guarantee ordered, gap-free, deduplicated delivery.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LiveNotification {
     pub id: String,
     pub action: LiveAction,
     pub result: Value,
+    #[serde(default)]
+    pub wal_term: u64,
+    #[serde(default)]
+    pub wal_lsn: u64,
+    #[serde(default)]
+    pub wal_seq: u32,
 }
 
 struct LiveSub {
@@ -116,7 +124,26 @@ impl LiveBroker {
 
     /// Broadcast a mutation event to all matching subscribers, pruning closed channels.
     pub fn publish(&self, ns: &str, db: &str, table: &str, action: LiveAction, result: &Value) {
-        self.publish_with_before(ns, db, table, action, None, result);
+        self.publish_with_before_and_wal(ns, db, table, action, None, result, 0, 0, 0);
+    }
+
+    /// Broadcast a committed WAL mutation event stamped with its exact `(wal_term, wal_lsn, wal_seq)`
+    /// so transport-independent `OrderedLiveStream` consumers can deduplicate replay/live handoff.
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_committed(
+        &self,
+        ns: &str,
+        db: &str,
+        table: &str,
+        action: LiveAction,
+        result: &Value,
+        wal_term: u64,
+        wal_lsn: u64,
+        wal_seq: u32,
+    ) {
+        self.publish_with_before_and_wal(
+            ns, db, table, action, None, result, wal_term, wal_lsn, wal_seq,
+        );
     }
 
     /// Broadcast a mutation event with optional `before` snapshot to emit RFC 6902 diffs for `LIVE SELECT DIFF`.
@@ -128,6 +155,22 @@ impl LiveBroker {
         action: LiveAction,
         before: Option<&Value>,
         result: &Value,
+    ) {
+        self.publish_with_before_and_wal(ns, db, table, action, before, result, 0, 0, 0);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_with_before_and_wal(
+        &self,
+        ns: &str,
+        db: &str,
+        table: &str,
+        action: LiveAction,
+        before: Option<&Value>,
+        result: &Value,
+        wal_term: u64,
+        wal_lsn: u64,
+        wal_seq: u32,
     ) {
         if let Ok(mut cap) = self.capture_buf.lock() {
             if let Some(ref mut buf) = *cap {
@@ -145,7 +188,8 @@ impl LiveBroker {
         let mut guard = self.subs.lock().unwrap();
         let mut dead = Vec::new();
         for (id, sub) in guard.iter() {
-            if sub.ns != ns || sub.db != db || sub.table != table {
+            let table_matches = sub.table == "*" || sub.table.eq_ignore_ascii_case(table);
+            if sub.ns != ns || sub.db != db || !table_matches {
                 continue;
             }
             if let Some((ref f_key, ref f_val)) = sub.filter_eq {
@@ -169,6 +213,9 @@ impl LiveBroker {
                 id: id.clone(),
                 action,
                 result: payload,
+                wal_term,
+                wal_lsn,
+                wal_seq,
             };
             if sub.tx.send(notif).is_err() {
                 dead.push(id.clone());

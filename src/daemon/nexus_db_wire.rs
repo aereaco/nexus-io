@@ -1,11 +1,22 @@
-//! Workstream 1 — Real-Time `NexusDb` Streaming (WebSocket JSON-RPC/CBOR & SSE `LIVE SELECT`)
-//! and Networked PostgreSQL v3 (`pgwire`) & MySQL v10 (`mysqlwire`) Wire Protocol Listeners.
+//! Workstream 1 & IO-B — Transport-Independent `OrderedLiveStream`, Primary Real-Time
+//! WebSocket JSON-RPC 2.0 / CBOR (`/api/v1/db/rpc`, `/rpc`), Optional Thin SSE Adapter
+//! (`/api/v1/db/live`), and Networked PostgreSQL v3 (`pgwire`) & MySQL v10 (`mysqlwire`)
+//! Wire Protocol Listeners.
 //!
-//! Every mutating statement arriving over WebSocket `/api/v1/db/rpc`, PostgreSQL v3, or MySQL v10
-//! executes through `nexus_db_plane::execute_cluster_surql`, committing to `NexusDb`'s single
-//! atomic ACID WAL on the OpenRaft leader and replicating to quorum followers so all live
-//! subscribers and wire clients observe one unified replicated database.
+//! Architectural guarantees (IO-B):
+//! - **Primary real-time transport:** WebSocket (`/api/v1/db/rpc` & `/rpc`).
+//! - **Single transport-independent event-delivery core:** `OrderedLiveStream` owns shard
+//!   resolution, cursor validation (`group_id/shard_id:term:lsn`), atomic subscribe-before-watermark
+//!   handoff, bounded WAL replay `(since_lsn, high_watermark]`, and strict `(wal_lsn, wal_seq)`
+//!   duplicate suppression. Both WebSocket and the optional SSE adapter subscribe to this exact
+//!   same core — zero duplicated replay logic.
+//! - **Zero serialization/transport security bypasses:** Both JSON-RPC text frames and binary CBOR
+//!   frames decode into `RpcRequest` and pass through the exact same `can_mutate` RBAC, shard
+//!   routing, and OpenRaft leader WAL replication path across ALL mutating RPC methods (`query`,
+//!   `create`, `insert`, `insert_relation`, `relate`, `update`, `upsert`, `merge`, `patch`,
+//!   `delete`, `import`).
 
+use anyhow::{anyhow, Result};
 use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
 use nexus_db::codec::decode_value;
@@ -15,6 +26,8 @@ use nexus_db::{NexusDb, Value as DbValue};
 use salvo::http::header::{HeaderName, HeaderValue};
 use salvo::prelude::*;
 use salvo::websocket::{Message, WebSocket, WebSocketUpgrade};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -23,8 +36,9 @@ use tokio::task::JoinHandle;
 
 use crate::daemon::idp_plane::resolve_daemon_db_principal;
 use crate::daemon::nexus_db_plane::{
-    execute_cluster_surql_with_auth, sync_follower_nexus_db_once, CommitPosition,
+    execute_cluster_surql_with_auth, sync_follower_nexus_db_once,
 };
+use crate::daemon::nexus_db_shards::{resolve_shard_for_namespace, sync_shard_replica_once};
 use crate::daemon::DaemonState;
 use crate::security::OperatorRole;
 
@@ -36,50 +50,447 @@ fn default_db() -> String {
     "main".to_string()
 }
 
-/// Replay any missed `LIVE SELECT` events from `NexusDb`'s durable WAL strictly after `since_lsn`
-/// matching `(ns, db, table)`. Returns `(commit_pos_token, action_upper, result_json)` tuples.
-fn collect_wal_live_replay(
-    st: &DaemonState,
-    ns: &str,
-    db: &str,
-    table: &str,
-    since_lsn: u64,
-) -> Vec<(String, String, serde_json::Value)> {
-    let mut out = Vec::new();
-    let Ok(frames) = st.nexus_db.read_wal_since(since_lsn, 512) else {
-        return out;
-    };
-    let table_norm = table.trim().to_ascii_lowercase();
-    for (_lsn, raw_frame) in frames {
-        let Ok(frame) = WalFrame::decode_binary(&raw_frame) else {
-            continue;
+pub const DEFAULT_SHARD_ID: &str = "default";
+
+// =============================================================================
+// 0. Transport-Independent StreamCursor & OrderedLiveStream Core
+// =============================================================================
+
+/// Unambiguous per-group, per-shard committed stream cursor: `"{group_id}/{shard_id}:{term}:{lsn}"`.
+/// Validates strictly against the target stream's `(group_id, shard_id)` so a client can NEVER
+/// silently resume from an unrelated group, unrelated shard, or malformed token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamCursor {
+    pub group_id: String,
+    pub shard_id: String,
+    pub term: u64,
+    pub lsn: u64,
+}
+
+impl StreamCursor {
+    pub fn new(
+        group_id: impl Into<String>,
+        shard_id: impl Into<String>,
+        term: u64,
+        lsn: u64,
+    ) -> Self {
+        Self {
+            group_id: group_id.into(),
+            shard_id: shard_id.into(),
+            term,
+            lsn,
+        }
+    }
+
+    pub fn format_token(&self) -> String {
+        format!("{}/{}:{}:{}", self.group_id, self.shard_id, self.term, self.lsn)
+    }
+
+    /// Parse and strictly validate a cursor token for `(expected_group_id, expected_shard_id)`.
+    ///
+    /// Accepts:
+    /// - Canonical `"{group_id}/{shard_id}:{term}:{lsn}"` (must match BOTH group & shard).
+    /// - Legacy `CommitPosition` `"{group_id}:{term}:{lsn}"` when `expected_shard_id == "default"`.
+    /// - Legacy shard `CommitPosition` `"{shard_id}:{term}:{lsn}"` when `expected_shard_id != "default"`.
+    ///
+    /// Rejects any mismatched group, mismatched shard, empty component, or malformed integer.
+    pub fn parse_for_stream(
+        raw: &str,
+        expected_group_id: &str,
+        expected_shard_id: &str,
+    ) -> Result<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("Invalid stream cursor: empty token");
+        }
+        let mut parts = trimmed.rsplitn(3, ':');
+        let lsn_s = parts
+            .next()
+            .ok_or_else(|| anyhow!("Invalid stream cursor '{}': missing lsn", raw))?;
+        let term_s = parts
+            .next()
+            .ok_or_else(|| anyhow!("Invalid stream cursor '{}': missing term", raw))?;
+        let scope_part = parts
+            .next()
+            .ok_or_else(|| anyhow!("Invalid stream cursor '{}': missing group/shard scope", raw))?;
+        if scope_part.is_empty() {
+            anyhow::bail!("Invalid stream cursor '{}': empty scope", raw);
+        }
+        let term: u64 = term_s
+            .parse()
+            .map_err(|_| anyhow!("Invalid term in stream cursor '{}'", raw))?;
+        let lsn: u64 = lsn_s
+            .parse()
+            .map_err(|_| anyhow!("Invalid lsn in stream cursor '{}'", raw))?;
+
+        if let Some((grp, sh)) = scope_part.rsplit_once('/') {
+            if grp.is_empty() || sh.is_empty() {
+                anyhow::bail!("Invalid stream cursor '{}': empty group or shard", raw);
+            }
+            if grp != expected_group_id {
+                anyhow::bail!(
+                    "Stream cursor group mismatch: got '{}', expected '{}'",
+                    grp,
+                    expected_group_id
+                );
+            }
+            if sh != expected_shard_id {
+                anyhow::bail!(
+                    "Stream cursor shard mismatch: got '{}', expected '{}'",
+                    sh,
+                    expected_shard_id
+                );
+            }
+            return Ok(Self {
+                group_id: grp.to_string(),
+                shard_id: sh.to_string(),
+                term,
+                lsn,
+            });
+        }
+
+        // Backwards-compatible `CommitPosition` tokens without an explicit `/shard` delimiter.
+        if expected_shard_id == DEFAULT_SHARD_ID {
+            if scope_part != expected_group_id {
+                anyhow::bail!(
+                    "Stream cursor group/shard mismatch: got '{}', expected '{}/{}'",
+                    scope_part,
+                    expected_group_id,
+                    expected_shard_id
+                );
+            }
+            return Ok(Self {
+                group_id: expected_group_id.to_string(),
+                shard_id: DEFAULT_SHARD_ID.to_string(),
+                term,
+                lsn,
+            });
+        }
+
+        if scope_part != expected_shard_id {
+            anyhow::bail!(
+                "Stream cursor shard mismatch: got '{}', expected shard '{}' (group '{}')",
+                scope_part,
+                expected_shard_id,
+                expected_group_id
+            );
+        }
+        Ok(Self {
+            group_id: expected_group_id.to_string(),
+            shard_id: expected_shard_id.to_string(),
+            term,
+            lsn,
+        })
+    }
+}
+
+/// Transport-independent committed change event yielded by `OrderedLiveStream`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrderedLiveEvent {
+    pub live_id: String,
+    pub commit_pos: String,
+    pub wal_term: u64,
+    pub wal_lsn: u64,
+    pub wal_seq: u32,
+    pub action: String,
+    pub result: serde_json::Value,
+    pub replay: bool,
+}
+
+/// Transport-independent, shard-aware ordered event stream over `NexusDb`'s committed WAL and
+/// `LiveBroker`.
+///
+/// Guarantees ordered, gap-free, resumable delivery of committed events with deterministic
+/// `(wal_lsn, wal_seq)` duplicate suppression across the historical replay → live handoff:
+/// 1. Resolve target shard & trigger initial follower/replica WAL sync.
+/// 2. Subscribe to `target_db.subscribe_live(...)` BEFORE capturing the committed high-watermark.
+/// 3. Capture `high_watermark` (catching up lagging followers if `since_lsn > high_watermark`, or
+///    failing closed if the cursor remains unreachable).
+/// 4. Replay committed WAL frames strictly in `(since_lsn, high_watermark]` in exact `(lsn, seq)` order.
+/// 5. Drain buffered + live notifications from `rx`, suppressing any `(wal_lsn, wal_seq)` already
+///    covered by `<= high_watermark` or `<= (last_emitted_lsn, last_emitted_seq)`.
+pub struct OrderedLiveStream {
+    pub live_id: String,
+    pub group_id: String,
+    pub shard_id: String,
+    pub open_cursor: StreamCursor,
+    target_db: NexusDb,
+    rx: std::sync::mpsc::Receiver<nexus_db::live::LiveNotification>,
+    replay: VecDeque<OrderedLiveEvent>,
+    replay_watermark_lsn: u64,
+    last_emitted_lsn: u64,
+    last_emitted_seq: u32,
+    disconnected: bool,
+}
+
+impl OrderedLiveStream {
+    /// Open an `OrderedLiveStream` for `(ns, db, table)` with an optional validated resume cursor.
+    pub async fn open(
+        st: &Arc<DaemonState>,
+        ns: &str,
+        db: &str,
+        table: &str,
+        since_cursor_raw: Option<&str>,
+    ) -> std::result::Result<Self, (StatusCode, String)> {
+        // 1. Resolve target shard (`default` or named shard descriptor) and target `NexusDb`.
+        let shard_desc = resolve_shard_for_namespace(st, ns);
+        let (shard_id, target_db) = match &shard_desc {
+            Some(desc) => {
+                let sdb = st
+                    .shard_dbs
+                    .get_or_open(&desc.shard_id)
+                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                (desc.shard_id.clone(), sdb)
+            }
+            None => (DEFAULT_SHARD_ID.to_string(), st.nexus_db.clone()),
         };
-        let pos_token = CommitPosition::new(&st.group_id, frame.term, frame.lsn).format_token();
-        for ev in frame.live_events {
-            if ev.ns == ns
-                && ev.db == db
-                && (table_norm == "*" || ev.table.eq_ignore_ascii_case(&table_norm))
+
+        // 2. Strictly validate resume cursor against `(st.group_id, shard_id)`.
+        let since_cursor = if let Some(raw) = since_cursor_raw.map(str::trim).filter(|s| !s.is_empty()) {
+            let parsed = StreamCursor::parse_for_stream(raw, &st.group_id, &shard_id)
+                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+            Some(parsed)
+        } else {
+            None
+        };
+
+        // 3. Initial follower/replica WAL catch-up before subscribing.
+        if let Some(ref desc) = shard_desc {
+            let _ = sync_shard_replica_once(st, desc).await;
+        } else {
+            let _ = sync_follower_nexus_db_once(st).await;
+        }
+
+        // 4. ATOMIC HANDOFF: Subscribe FIRST so zero concurrent commits fall between replay & live!
+        let table_clean = if table.trim().is_empty() {
+            "*"
+        } else {
+            table.trim()
+        };
+        let (live_id, rx) = target_db.subscribe_live(ns, db, table_clean);
+
+        // 5. Capture high-watermark AFTER subscribing; if follower lags behind `since.lsn`,
+        //    run bounded catch-up so we never silently lose events or accept forged future cursors.
+        let (mut head_term, mut high_watermark) = target_db.wal_head().unwrap_or((0, 0));
+        if let Some(ref since) = since_cursor {
+            if since.lsn > high_watermark {
+                let catchup_deadline = tokio::time::Instant::now() + Duration::from_millis(2_000);
+                while since.lsn > high_watermark && tokio::time::Instant::now() < catchup_deadline {
+                    if let Some(ref desc) = shard_desc {
+                        let _ = sync_shard_replica_once(st, desc).await;
+                    } else {
+                        let _ = sync_follower_nexus_db_once(st).await;
+                    }
+                    let (t, l) = target_db.wal_head().unwrap_or((0, 0));
+                    head_term = t;
+                    high_watermark = l;
+                    if high_watermark >= since.lsn {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(35)).await;
+                }
+                if since.lsn > high_watermark {
+                    target_db.kill_live(&live_id);
+                    return Err((
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        format!(
+                            "Node WAL (lsn={}) is behind requested cursor '{}' (lsn={}); cannot resume without gap",
+                            high_watermark,
+                            since.format_token(),
+                            since.lsn
+                        ),
+                    ));
+                }
+            }
+        }
+
+        // 6. Replay committed WAL entries strictly in `(since.lsn, high_watermark]` in exact order.
+        let mut replay = VecDeque::new();
+        if let Some(ref since) = since_cursor {
+            let mut cursor_lsn = since.lsn;
+            let table_norm = table_clean.to_ascii_lowercase();
+            while cursor_lsn < high_watermark {
+                let Ok(frames) = target_db.read_wal_since(cursor_lsn, 512) else {
+                    break;
+                };
+                if frames.is_empty() {
+                    break;
+                }
+                let mut advanced = false;
+                for (wal_lsn, raw_frame) in frames {
+                    if wal_lsn > high_watermark {
+                        break;
+                    }
+                    if wal_lsn > cursor_lsn {
+                        cursor_lsn = wal_lsn;
+                        advanced = true;
+                    }
+                    let Ok(frame) = WalFrame::decode_binary(&raw_frame) else {
+                        continue;
+                    };
+                    let pos_token =
+                        StreamCursor::new(&st.group_id, &shard_id, frame.term, frame.lsn)
+                            .format_token();
+                    for (seq, ev) in frame.live_events.into_iter().enumerate() {
+                        if ev.ns == ns
+                            && ev.db == db
+                            && (table_norm == "*" || ev.table.eq_ignore_ascii_case(&table_norm))
+                        {
+                            let val_json = decode_value(&ev.result_bytes)
+                                .map(|v| v.to_json())
+                                .unwrap_or(serde_json::Value::Null);
+                            let action = format!("{:?}", ev.action).to_ascii_uppercase();
+                            replay.push_back(OrderedLiveEvent {
+                                live_id: live_id.clone(),
+                                commit_pos: pos_token.clone(),
+                                wal_term: frame.term,
+                                wal_lsn: frame.lsn,
+                                wal_seq: seq as u32,
+                                action,
+                                result: val_json,
+                                replay: true,
+                            });
+                        }
+                    }
+                }
+                if !advanced {
+                    break;
+                }
+            }
+        }
+
+        let open_cursor = StreamCursor::new(&st.group_id, &shard_id, head_term, high_watermark);
+        // CRITICAL: Only suppress `rx` events `<= high_watermark` when WAL replay actually ran!
+        // For fresh subscriptions (`since_cursor == None`), a concurrent write between
+        // `subscribe_live` and `wal_head()` MUST still be delivered from `rx` with zero loss.
+        let (replay_watermark_lsn, init_last_lsn) = match &since_cursor {
+            Some(since) => (high_watermark, since.lsn),
+            None => (0, 0),
+        };
+
+        Ok(Self {
+            live_id,
+            group_id: st.group_id.clone(),
+            shard_id,
+            open_cursor,
+            target_db,
+            rx,
+            replay,
+            replay_watermark_lsn,
+            last_emitted_lsn: init_last_lsn,
+            last_emitted_seq: u32::MAX,
+            disconnected: false,
+        })
+    }
+
+    pub fn is_disconnected(&self) -> bool {
+        self.disconnected
+    }
+
+    /// Non-blocking poll for the next ordered, deduplicated event (replayed backlog first, then
+    /// buffered/live notifications strictly newer than the replay watermark and last emitted event).
+    pub fn try_next(&mut self) -> Option<OrderedLiveEvent> {
+        if let Some(ev) = self.replay.pop_front() {
+            if ev.wal_lsn > self.last_emitted_lsn
+                || (ev.wal_lsn == self.last_emitted_lsn && ev.wal_seq > self.last_emitted_seq)
             {
-                let val_json = decode_value(&ev.result_bytes)
-                    .map(|v| v.to_json())
-                    .unwrap_or(serde_json::Value::Null);
-                let action = format!("{:?}", ev.action).to_ascii_uppercase();
-                out.push((pos_token.clone(), action, val_json));
+                self.last_emitted_lsn = ev.wal_lsn;
+                self.last_emitted_seq = ev.wal_seq;
+            }
+            return Some(ev);
+        }
+
+        loop {
+            match self.rx.try_recv() {
+                Ok(notif) => {
+                    if notif.wal_lsn > 0 {
+                        // Suppress any committed event already covered by WAL replay or already emitted!
+                        if notif.wal_lsn <= self.replay_watermark_lsn {
+                            continue;
+                        }
+                        if notif.wal_lsn < self.last_emitted_lsn
+                            || (notif.wal_lsn == self.last_emitted_lsn
+                                && notif.wal_seq <= self.last_emitted_seq)
+                        {
+                            continue;
+                        }
+                        self.last_emitted_lsn = notif.wal_lsn;
+                        self.last_emitted_seq = notif.wal_seq;
+                        let pos_tok = StreamCursor::new(
+                            &self.group_id,
+                            &self.shard_id,
+                            notif.wal_term,
+                            notif.wal_lsn,
+                        )
+                        .format_token();
+                        let action = format!("{:?}", notif.action).to_ascii_uppercase();
+                        return Some(OrderedLiveEvent {
+                            live_id: self.live_id.clone(),
+                            commit_pos: pos_tok,
+                            wal_term: notif.wal_term,
+                            wal_lsn: notif.wal_lsn,
+                            wal_seq: notif.wal_seq,
+                            action,
+                            result: notif.result.to_json(),
+                            replay: false,
+                        });
+                    } else {
+                        // Non-WAL local event fallback (wal_lsn == 0)
+                        let (t, l) = self.target_db.wal_head().unwrap_or((0, 0));
+                        let pos_tok = StreamCursor::new(&self.group_id, &self.shard_id, t, l)
+                            .format_token();
+                        let action = format!("{:?}", notif.action).to_ascii_uppercase();
+                        return Some(OrderedLiveEvent {
+                            live_id: self.live_id.clone(),
+                            commit_pos: pos_tok,
+                            wal_term: t,
+                            wal_lsn: l,
+                            wal_seq: 0,
+                            action,
+                            result: notif.result.to_json(),
+                            replay: false,
+                        });
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.disconnected = true;
+                    return None;
+                }
             }
         }
     }
-    out
+
+    /// Async poll until next ordered event arrives, stream disconnects, or `deadline` elapses.
+    pub async fn next_until(&mut self, deadline: tokio::time::Instant) -> Option<OrderedLiveEvent> {
+        loop {
+            if let Some(ev) = self.try_next() {
+                return Some(ev);
+            }
+            if self.disconnected || tokio::time::Instant::now() >= deadline {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    }
+}
+
+impl Drop for OrderedLiveStream {
+    fn drop(&mut self) {
+        self.target_db.kill_live(&self.live_id);
+    }
 }
 
 // =============================================================================
-// 1. Authenticated WebSocket JSON-RPC 2.0 & CBOR (`/api/v1/db/rpc` & `/rpc`)
+// 1. Primary Real-Time Transport: Authenticated WebSocket JSON-RPC 2.0 & CBOR
+//    (`/api/v1/db/rpc` & `/rpc`)
 // =============================================================================
 
-/// Authenticated WebSocket handler exposing SurrealDB JSON-RPC 2.0 + CBOR + `LIVE SELECT` push
-/// frames directly on `NexusNodeDaemon`.
+/// Authenticated WebSocket handler exposing SurrealDB JSON-RPC 2.0 + CBOR + resumable
+/// `OrderedLiveStream` `LIVE SELECT` push frames directly on `NexusNodeDaemon`.
 ///
-/// Mutating RPC calls route through `execute_cluster_surql` (OpenRaft leader WAL commit + quorum
-/// replication) while enforcing `OperatorRole::Deployer`+; reads and live subscriptions run locally.
+/// Every mutating RPC call — across BOTH JSON-RPC text frames AND binary CBOR frames — enforces
+/// `OperatorRole::Deployer` (`can_mutate`), shard resolution, and OpenRaft leader WAL replication.
 #[handler]
 pub async fn api_db_rpc_ws(req: &mut Request, depot: &mut Depot, res: &mut Response) {
     let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
@@ -89,10 +500,7 @@ pub async fn api_db_rpc_ws(req: &mut Request, depot: &mut Depot, res: &mut Respo
         return;
     };
 
-    let default_ns_for_caller = principal
-        .tenant_ns
-        .clone()
-        .unwrap_or_else(default_ns);
+    let default_ns_for_caller = principal.tenant_ns.clone().unwrap_or_else(default_ns);
     let ns = req
         .query::<String>("ns")
         .or_else(|| {
@@ -132,6 +540,63 @@ pub async fn api_db_rpc_ws(req: &mut Request, depot: &mut Depot, res: &mut Respo
         .await;
 }
 
+struct WsLiveEntry {
+    stream: OrderedLiveStream,
+    use_cbor: bool,
+}
+
+fn format_ws_live_push(ev: &OrderedLiveEvent, use_cbor: bool) -> Message {
+    let frame = serde_json::json!({
+        "result": {
+            "id": ev.live_id,
+            "action": ev.action,
+            "result": ev.result,
+            "commit_pos": ev.commit_pos,
+            "replay": ev.replay,
+        }
+    });
+    #[cfg(feature = "db-cbor")]
+    if use_cbor {
+        return Message::binary(nexus_db::rpc::encode_cbor_value(&frame));
+    }
+    #[cfg(not(feature = "db-cbor"))]
+    let _ = use_cbor;
+    Message::text(serde_json::to_string(&frame).unwrap_or_default())
+}
+
+async fn drain_ws_live_streams(
+    ws_tx: &mut futures::stream::SplitSink<WebSocket, Message>,
+    live_streams: &mut HashMap<String, WsLiveEntry>,
+) -> bool {
+    let mut dead = Vec::new();
+    for (id, entry) in live_streams.iter_mut() {
+        while let Some(ev) = entry.stream.try_next() {
+            let msg = format_ws_live_push(&ev, entry.use_cbor);
+            if ws_tx.send(msg).await.is_err() {
+                return false;
+            }
+        }
+        if entry.stream.is_disconnected() {
+            dead.push(id.clone());
+        }
+    }
+    for id in dead {
+        live_streams.remove(&id);
+    }
+    true
+}
+
+async fn sync_session_shard_db(st: &Arc<DaemonState>, session: &mut nexus_db::rpc::RpcSession) {
+    if let Some(desc) = resolve_shard_for_namespace(st, &session.ns) {
+        let _ = sync_shard_replica_once(st, &desc).await;
+        if let Ok(sdb) = st.shard_dbs.get_or_open(&desc.shard_id) {
+            session.set_db(sdb);
+            return;
+        }
+    }
+    session.set_db(st.nexus_db.clone());
+}
+
 async fn handle_cluster_ws_session(
     ws: WebSocket,
     st: Arc<DaemonState>,
@@ -143,7 +608,10 @@ async fn handle_cluster_ws_session(
     let (mut ws_tx, mut ws_rx) = ws.split();
     let mut session = st.nexus_db.rpc_session(&ns, &db);
     session.auth = Some(auth_ctx);
-    let mut live_tick = tokio::time::interval(Duration::from_millis(25));
+    sync_session_shard_db(&st, &mut session).await;
+
+    let mut live_streams: HashMap<String, WsLiveEntry> = HashMap::new();
+    let mut live_tick = tokio::time::interval(Duration::from_millis(20));
 
     loop {
         tokio::select! {
@@ -153,62 +621,188 @@ async fn handle_cluster_ws_session(
                 };
                 if msg.is_text() {
                     let text = String::from_utf8_lossy(msg.as_bytes()).to_string();
-                    let reply = dispatch_cluster_ws_json(&st, &mut session, &text, can_mutate).await;
+                    let resp = match serde_json::from_str::<RpcRequest>(&text) {
+                        Ok(req) => {
+                            dispatch_cluster_ws_request(
+                                &st,
+                                &mut session,
+                                &mut live_streams,
+                                req,
+                                can_mutate,
+                                false,
+                            )
+                            .await
+                        }
+                        Err(e) => RpcResponse {
+                            id: None,
+                            result: None,
+                            error: Some(RpcError {
+                                code: -32700,
+                                message: format!("Invalid JSON-RPC payload: {}", e),
+                            }),
+                        },
+                    };
+                    let reply = serde_json::to_string(&resp).unwrap_or_default();
                     if ws_tx.send(Message::text(reply)).await.is_err() {
                         break;
                     }
-                    // Immediately drain any live notifications triggered by this command!
-                    for frame in session.drain_live_notifications() {
-                        if ws_tx.send(Message::text(frame)).await.is_err() {
-                            return;
-                        }
+                    if !drain_ws_live_streams(&mut ws_tx, &mut live_streams).await {
+                        break;
                     }
                 } else if msg.is_binary() {
-                    let reply_bytes = session.handle_cbor(msg.as_bytes());
-                    if ws_tx.send(Message::binary(reply_bytes)).await.is_err() {
-                        break;
+                    #[cfg(feature = "db-cbor")]
+                    {
+                        let resp = match nexus_db::rpc::decode_cbor_request(msg.as_bytes()) {
+                            Ok(req) => {
+                                dispatch_cluster_ws_request(
+                                    &st,
+                                    &mut session,
+                                    &mut live_streams,
+                                    req,
+                                    can_mutate,
+                                    true,
+                                )
+                                .await
+                            }
+                            Err(err_resp) => err_resp,
+                        };
+                        let reply_bytes = nexus_db::rpc::encode_cbor_response(&resp);
+                        if ws_tx.send(Message::binary(reply_bytes)).await.is_err() {
+                            break;
+                        }
+                        if !drain_ws_live_streams(&mut ws_tx, &mut live_streams).await {
+                            break;
+                        }
+                    }
+                    #[cfg(not(feature = "db-cbor"))]
+                    {
+                        let err = rpc_err(
+                            None,
+                            -32600,
+                            "Binary CBOR WebSocket framing requires `--features db-cbor`",
+                        );
+                        let reply = serde_json::to_string(&err).unwrap_or_default();
+                        if ws_tx.send(Message::text(reply)).await.is_err() {
+                            break;
+                        }
                     }
                 } else if msg.is_close() {
                     break;
                 }
             }
             _ = live_tick.tick() => {
-                for frame in session.drain_live_notifications() {
-                    if ws_tx.send(Message::text(frame)).await.is_err() {
-                        return;
-                    }
+                if !drain_ws_live_streams(&mut ws_tx, &mut live_streams).await {
+                    break;
                 }
             }
         }
     }
+    // `live_streams` drops here, deterministically calling `kill_live` on every active subscription!
 }
 
-async fn dispatch_cluster_ws_json(
+fn rpc_err(id: Option<serde_json::Value>, code: i32, msg: impl Into<String>) -> RpcResponse {
+    RpcResponse {
+        id,
+        result: None,
+        error: Some(RpcError {
+            code,
+            message: msg.into(),
+        }),
+    }
+}
+
+/// Shared, serialization-agnostic RPC dispatcher for BOTH JSON-RPC text and binary CBOR frames.
+/// Guarantees identical RBAC (`can_mutate`), shard routing, OpenRaft leader WAL replication,
+/// and `OrderedLiveStream` semantics regardless of wire encoding.
+async fn dispatch_cluster_ws_request(
     st: &Arc<DaemonState>,
     session: &mut nexus_db::rpc::RpcSession,
-    raw: &str,
+    live_streams: &mut HashMap<String, WsLiveEntry>,
+    req: RpcRequest,
     can_mutate: bool,
-) -> String {
-    let Ok(req) = serde_json::from_str::<RpcRequest>(raw) else {
-        return session.handle_json(raw);
-    };
+    use_cbor: bool,
+) -> RpcResponse {
+    let method_lower = req.method.trim().to_ascii_lowercase();
 
-    // Intercept `query` mutations so they commit to the OpenRaft leader WAL & replicate cluster-wide!
-    if req.method.eq_ignore_ascii_case("query") {
-        if let Some(sql) = req.params.first().and_then(|v| v.as_str()) {
-            let is_mutating = NexusDb::is_mutating_surql(sql).unwrap_or(false);
+    // 1. Live subscription management via transport-independent `OrderedLiveStream`!
+    if method_lower == "live" {
+        let Some(table) = req.params.first().and_then(|v| v.as_str()) else {
+            return rpc_err(req.id, -32602, "live requires table name");
+        };
+        let since_cursor = req.params.get(1).and_then(|opt| {
+            opt.as_str().or_else(|| {
+                opt.get("since_commit_pos")
+                    .or_else(|| opt.get("last_event_id"))
+                    .or_else(|| opt.get("cursor"))
+                    .and_then(|v| v.as_str())
+            })
+        });
+        if let Some(ref auth) = session.auth {
+            if !auth.can_read(&session.ns, &session.database) {
+                return rpc_err(
+                    req.id,
+                    -32003,
+                    format!(
+                        "IAM Violation: live subscription denied for {}/{}",
+                        session.ns, session.database
+                    ),
+                );
+            }
+        }
+        return match OrderedLiveStream::open(st, &session.ns, &session.database, table, since_cursor)
+            .await
+        {
+            Ok(stream) => {
+                let live_id = stream.live_id.clone();
+                live_streams.insert(live_id.clone(), WsLiveEntry { stream, use_cbor });
+                RpcResponse {
+                    id: req.id,
+                    result: Some(serde_json::Value::String(live_id)),
+                    error: None,
+                }
+            }
+            Err((status, msg)) => {
+                let code = if status == StatusCode::BAD_REQUEST {
+                    -32602
+                } else {
+                    -32000
+                };
+                rpc_err(req.id, code, msg)
+            }
+        };
+    }
+
+    if method_lower == "kill" {
+        let Some(live_id) = req.params.first().and_then(|v| v.as_str()) else {
+            return rpc_err(req.id, -32602, "kill requires live query uuid");
+        };
+        live_streams.remove(live_id);
+        return RpcResponse {
+            id: req.id,
+            result: Some(serde_json::Value::Null),
+            error: None,
+        };
+    }
+
+    // 2. Intercept ALL mutating SurrealDB RPC methods so neither JSON-RPC nor CBOR can EVER
+    //    bypass `can_mutate` RBAC, shard routing, or OpenRaft leader WAL replication!
+    match method_lower.as_str() {
+        "query" => {
+            let Some(sql) = req.params.first().and_then(|v| v.as_str()) else {
+                return rpc_err(req.id, -32602, "query requires SurrealQL string");
+            };
+            // Fail closed on SurrealQL parse errors rather than falling through to local execution!
+            let is_mutating = match NexusDb::is_mutating_surql(sql) {
+                Ok(m) => m,
+                Err(e) => return rpc_err(req.id, -32000, format!("SurrealQL parse error: {}", e)),
+            };
             if is_mutating {
                 if !can_mutate {
-                    let resp = RpcResponse {
-                        id: req.id,
-                        result: None,
-                        error: Some(RpcError {
-                            code: -32003,
-                            message: "Database mutation over WebSocket requires Deployer role"
-                                .to_string(),
-                        }),
-                    };
-                    return serde_json::to_string(&resp).unwrap_or_default();
+                    return rpc_err(
+                        req.id,
+                        -32003,
+                        "Database mutation over WebSocket requires Deployer role",
+                    );
                 }
                 let mut bindings: Vec<(String, DbValue)> = session
                     .vars
@@ -220,7 +814,7 @@ async fn dispatch_cluster_ws_json(
                         bindings.push((k.clone(), DbValue::from_json(v)));
                     }
                 }
-                let resp = match execute_cluster_surql_with_auth(
+                return match execute_cluster_surql_with_auth(
                     st,
                     &session.ns,
                     &session.database,
@@ -229,51 +823,439 @@ async fn dispatch_cluster_ws_json(
                     session.auth.clone(),
                 )
                 .await
-                    {
-                        Ok((outcomes, pos)) => {
-                            let arr: Vec<serde_json::Value> = outcomes
-                                .into_iter()
-                                .map(|o| {
-                                    serde_json::json!({
-                                        "status": o.status,
-                                        "time": format!("{}us", o.time_us),
-                                        "commit_pos": pos.format_token(),
-                                        "result": o.result.into_iter().map(|v| v.to_json()).collect::<Vec<_>>()
-                                    })
+                {
+                    Ok((outcomes, pos)) => {
+                        let arr: Vec<serde_json::Value> = outcomes
+                            .into_iter()
+                            .map(|o| {
+                                serde_json::json!({
+                                    "status": o.status,
+                                    "time": format!("{}us", o.time_us),
+                                    "commit_pos": pos.format_token(),
+                                    "result": o.result.into_iter().map(|v| v.to_json()).collect::<Vec<_>>()
                                 })
-                                .collect();
-                            RpcResponse {
-                                id: req.id,
-                                result: Some(serde_json::Value::Array(arr)),
-                                error: None,
-                            }
-                        }
-                        Err(e) => RpcResponse {
+                            })
+                            .collect();
+                        RpcResponse {
                             id: req.id,
-                            result: None,
-                            error: Some(RpcError {
-                                code: -32000,
-                                message: e.to_string(),
-                            }),
-                        },
-                    };
-                return serde_json::to_string(&resp).unwrap_or_default();
+                            result: Some(serde_json::Value::Array(arr)),
+                            error: None,
+                        }
+                    }
+                    Err(e) => rpc_err(req.id, -32000, e.to_string()),
+                };
+            }
+            // Read-only query: ensure session points to the namespace's shard DB!
+            sync_session_shard_db(st, session).await;
+            return session.handle(req);
+        }
+
+        "create" | "insert" | "insert_relation" | "relate" | "update" | "upsert" | "merge"
+        | "patch" | "delete" | "import" => {
+            if !can_mutate {
+                return rpc_err(
+                    req.id,
+                    -32003,
+                    format!(
+                        "Database mutation '{}' over WebSocket requires Deployer role",
+                        method_lower
+                    ),
+                );
+            }
+            return execute_cluster_ws_mutation_method(st, session, &method_lower, req).await;
+        }
+
+        "use" => {
+            let resp = session.handle(req);
+            if resp.error.is_none() {
+                sync_session_shard_db(st, session).await;
+            }
+            return resp;
+        }
+
+        "select" | "export" | "graphql" => {
+            sync_session_shard_db(st, session).await;
+            return session.handle(req);
+        }
+
+        _ => return session.handle(req),
+    }
+}
+
+/// Translates SurrealDB shorthand mutating RPC methods (`create`, `insert`, `insert_relation`,
+/// `relate`, `update`, `upsert`, `merge`, `patch`, `delete`, `import`) into authoritative
+/// cluster-replicated `execute_cluster_surql_with_auth` calls (shared by JSON-RPC & CBOR).
+async fn execute_cluster_ws_mutation_method(
+    st: &Arc<DaemonState>,
+    session: &mut nexus_db::rpc::RpcSession,
+    method: &str,
+    req: RpcRequest,
+) -> RpcResponse {
+    let params = &req.params;
+    let id = req.id;
+
+    match method {
+        "create" => {
+            let Some(thing) = params.first().and_then(|v| v.as_str()) else {
+                return rpc_err(id, -32602, "create requires table or record id");
+            };
+            let data = params
+                .get(1)
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
+            match execute_cluster_surql_with_auth(
+                st,
+                &session.ns,
+                &session.database,
+                &format!("CREATE {} CONTENT $data;", thing),
+                vec![("data".into(), DbValue::from_json(&data))],
+                session.auth.clone(),
+            )
+            .await
+            {
+                Ok((outcomes, _)) => {
+                    let first = outcomes
+                        .into_iter()
+                        .next()
+                        .and_then(|o| o.result.into_iter().next())
+                        .map(|v| v.to_json())
+                        .unwrap_or(serde_json::Value::Null);
+                    RpcResponse {
+                        id,
+                        result: Some(first),
+                        error: None,
+                    }
+                }
+                Err(e) => rpc_err(id, -32000, e.to_string()),
             }
         }
+        "insert" => {
+            let Some(thing) = params.first().and_then(|v| v.as_str()) else {
+                return rpc_err(id, -32602, "insert requires table name");
+            };
+            let data = params
+                .get(1)
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!([]));
+            let items = match data {
+                serde_json::Value::Array(arr) => arr,
+                other => vec![other],
+            };
+            let mut inserted = Vec::new();
+            for item in items {
+                match execute_cluster_surql_with_auth(
+                    st,
+                    &session.ns,
+                    &session.database,
+                    &format!("CREATE {} CONTENT $data;", thing),
+                    vec![("data".into(), DbValue::from_json(&item))],
+                    session.auth.clone(),
+                )
+                .await
+                {
+                    Ok((outcomes, _)) => {
+                        for o in outcomes {
+                            inserted.extend(o.result.into_iter().map(|v| v.to_json()));
+                        }
+                    }
+                    Err(e) => return rpc_err(id, -32000, e.to_string()),
+                }
+            }
+            RpcResponse {
+                id,
+                result: Some(serde_json::Value::Array(inserted)),
+                error: None,
+            }
+        }
+        "insert_relation" => {
+            let Some(table) = params.first().and_then(|v| v.as_str()) else {
+                return rpc_err(id, -32602, "insert_relation requires edge table");
+            };
+            let data = params
+                .get(1)
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
+            let Some(from) = data.get("in").and_then(|v| v.as_str()) else {
+                return rpc_err(id, -32602, "insert_relation requires 'in' record id");
+            };
+            let Some(to) = data.get("out").and_then(|v| v.as_str()) else {
+                return rpc_err(id, -32602, "insert_relation requires 'out' record id");
+            };
+            match execute_cluster_surql_with_auth(
+                st,
+                &session.ns,
+                &session.database,
+                &format!("RELATE {}->{}->{} CONTENT $data;", from, table, to),
+                vec![("data".into(), DbValue::from_json(&data))],
+                session.auth.clone(),
+            )
+            .await
+            {
+                Ok((outcomes, _)) => {
+                    let rows: Vec<serde_json::Value> = outcomes
+                        .into_iter()
+                        .flat_map(|o| o.result.into_iter().map(|v| v.to_json()))
+                        .collect();
+                    RpcResponse {
+                        id,
+                        result: Some(serde_json::Value::Array(rows)),
+                        error: None,
+                    }
+                }
+                Err(e) => rpc_err(id, -32000, e.to_string()),
+            }
+        }
+        "relate" => {
+            let Some(from) = params.first().and_then(|v| v.as_str()) else {
+                return rpc_err(id, -32602, "relate requires 'in' record id");
+            };
+            let Some(edge) = params.get(1).and_then(|v| v.as_str()) else {
+                return rpc_err(id, -32602, "relate requires edge table");
+            };
+            let Some(to) = params.get(2).and_then(|v| v.as_str()) else {
+                return rpc_err(id, -32602, "relate requires 'out' record id");
+            };
+            let (sql, bindings) = if let Some(data) = params.get(3) {
+                (
+                    format!("RELATE {}->{}->{} CONTENT $data;", from, edge, to),
+                    vec![("data".into(), DbValue::from_json(data))],
+                )
+            } else {
+                (format!("RELATE {}->{}->{};", from, edge, to), vec![])
+            };
+            match execute_cluster_surql_with_auth(
+                st,
+                &session.ns,
+                &session.database,
+                &sql,
+                bindings,
+                session.auth.clone(),
+            )
+            .await
+            {
+                Ok((outcomes, _)) => {
+                    let first = outcomes
+                        .into_iter()
+                        .next()
+                        .and_then(|o| o.result.into_iter().next())
+                        .map(|v| v.to_json())
+                        .unwrap_or(serde_json::Value::Null);
+                    RpcResponse {
+                        id,
+                        result: Some(first),
+                        error: None,
+                    }
+                }
+                Err(e) => rpc_err(id, -32000, e.to_string()),
+            }
+        }
+        "update" | "upsert" => {
+            let Some(thing) = params.first().and_then(|v| v.as_str()) else {
+                return rpc_err(id, -32602, format!("{} requires table or record id", method));
+            };
+            let data = params
+                .get(1)
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
+            let kw = method.to_ascii_uppercase();
+            match execute_cluster_surql_with_auth(
+                st,
+                &session.ns,
+                &session.database,
+                &format!("{} {} CONTENT $data;", kw, thing),
+                vec![("data".into(), DbValue::from_json(&data))],
+                session.auth.clone(),
+            )
+            .await
+            {
+                Ok((outcomes, _)) => {
+                    let rows: Vec<serde_json::Value> = outcomes
+                        .into_iter()
+                        .flat_map(|o| o.result.into_iter().map(|v| v.to_json()))
+                        .collect();
+                    RpcResponse {
+                        id,
+                        result: Some(serde_json::Value::Array(rows)),
+                        error: None,
+                    }
+                }
+                Err(e) => rpc_err(id, -32000, e.to_string()),
+            }
+        }
+        "merge" => {
+            let Some(thing) = params.first().and_then(|v| v.as_str()) else {
+                return rpc_err(id, -32602, "merge requires table or record id");
+            };
+            let data = params
+                .get(1)
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
+            match execute_cluster_surql_with_auth(
+                st,
+                &session.ns,
+                &session.database,
+                &format!("UPDATE {} MERGE $data;", thing),
+                vec![("data".into(), DbValue::from_json(&data))],
+                session.auth.clone(),
+            )
+            .await
+            {
+                Ok((outcomes, _)) => {
+                    let rows: Vec<serde_json::Value> = outcomes
+                        .into_iter()
+                        .flat_map(|o| o.result.into_iter().map(|v| v.to_json()))
+                        .collect();
+                    RpcResponse {
+                        id,
+                        result: Some(serde_json::Value::Array(rows)),
+                        error: None,
+                    }
+                }
+                Err(e) => rpc_err(id, -32000, e.to_string()),
+            }
+        }
+        "patch" => {
+            let Some(thing) = params.first().and_then(|v| v.as_str()) else {
+                return rpc_err(id, -32602, "patch requires table or record id");
+            };
+            let Some(ops) = params.get(1).and_then(|v| v.as_array()) else {
+                return rpc_err(id, -32602, "patch requires JSON Patch array");
+            };
+            let mut set_clauses = Vec::new();
+            let mut unset_fields = Vec::new();
+            let mut bindings = Vec::new();
+            for (i, op) in ops.iter().enumerate() {
+                let kind = op.get("op").and_then(|v| v.as_str()).unwrap_or("");
+                let path = op
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim_start_matches('/')
+                    .replace('/', ".");
+                if path.is_empty() {
+                    continue;
+                }
+                match kind {
+                    "add" | "replace" => {
+                        let val = op
+                            .get("value")
+                            .cloned()
+                            .unwrap_or(serde_json::Value::Null);
+                        let pname = format!("p{}", i);
+                        set_clauses.push(format!("{} = ${}", path, pname));
+                        bindings.push((pname, DbValue::from_json(&val)));
+                    }
+                    "remove" => unset_fields.push(path),
+                    _ => {}
+                }
+            }
+            let mut last = Vec::new();
+            if !set_clauses.is_empty() {
+                match execute_cluster_surql_with_auth(
+                    st,
+                    &session.ns,
+                    &session.database,
+                    &format!("UPDATE {} SET {};", thing, set_clauses.join(", ")),
+                    bindings,
+                    session.auth.clone(),
+                )
+                .await
+                {
+                    Ok((outcomes, _)) => {
+                        last = outcomes
+                            .into_iter()
+                            .flat_map(|o| o.result.into_iter().map(|v| v.to_json()))
+                            .collect();
+                    }
+                    Err(e) => return rpc_err(id, -32000, e.to_string()),
+                }
+            }
+            if !unset_fields.is_empty() {
+                match execute_cluster_surql_with_auth(
+                    st,
+                    &session.ns,
+                    &session.database,
+                    &format!("UPDATE {} UNSET {};", thing, unset_fields.join(", ")),
+                    vec![],
+                    session.auth.clone(),
+                )
+                .await
+                {
+                    Ok((outcomes, _)) => {
+                        last = outcomes
+                            .into_iter()
+                            .flat_map(|o| o.result.into_iter().map(|v| v.to_json()))
+                            .collect();
+                    }
+                    Err(e) => return rpc_err(id, -32000, e.to_string()),
+                }
+            }
+            RpcResponse {
+                id,
+                result: Some(serde_json::Value::Array(last)),
+                error: None,
+            }
+        }
+        "delete" => {
+            let Some(thing) = params.first().and_then(|v| v.as_str()) else {
+                return rpc_err(id, -32602, "delete requires table or record id");
+            };
+            match execute_cluster_surql_with_auth(
+                st,
+                &session.ns,
+                &session.database,
+                &format!("DELETE {};", thing),
+                vec![],
+                session.auth.clone(),
+            )
+            .await
+            {
+                Ok(_) => RpcResponse {
+                    id,
+                    result: Some(serde_json::Value::Null),
+                    error: None,
+                },
+                Err(e) => rpc_err(id, -32000, e.to_string()),
+            }
+        }
+        "import" => {
+            let Some(dump) = params.first().and_then(|v| v.as_str()) else {
+                return rpc_err(id, -32602, "import requires SurrealQL string");
+            };
+            match execute_cluster_surql_with_auth(
+                st,
+                &session.ns,
+                &session.database,
+                dump,
+                vec![],
+                session.auth.clone(),
+            )
+            .await
+            {
+                Ok((outcomes, _)) => RpcResponse {
+                    id,
+                    result: Some(serde_json::json!({ "imported_statements": outcomes.len() })),
+                    error: None,
+                },
+                Err(e) => rpc_err(id, -32000, e.to_string()),
+            }
+        }
+        other => rpc_err(
+            id,
+            -32601,
+            format!("Unsupported cluster mutation method '{}'", other),
+        ),
     }
-
-    // All non-mutating RPC methods (`use`, `ping`, `info`, `live`, `kill`, `let`, `select`, etc.)
-    session.handle_json(raw)
 }
 
 // =============================================================================
-// 2. Authenticated SSE `LIVE SELECT` Stream with Lossless WAL Reconnect Replay
+// 2. Secondary Thin SSE Adapter over `OrderedLiveStream` (`/api/v1/db/live`)
 // =============================================================================
 
 /// `GET /api/v1/db/live?ns=...&db=...&table=...&since_commit_pos=...&max_events=...&timeout_ms=...`
 ///
-/// Honors W3C `Last-Event-ID` header (or `since_commit_pos` query param) to replay any missed
-/// `WalLiveEvent` notifications from `NexusDb`'s WAL before streaming real-time `LiveBroker` events!
+/// Optional HTTP SSE compatibility adapter subscribing directly to the shared transport-independent
+/// `OrderedLiveStream` core (zero duplicated WAL replay or deduplication logic).
 #[handler]
 pub async fn api_db_live_sse(req: &mut Request, depot: &mut Depot, res: &mut Response) {
     let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
@@ -298,7 +1280,6 @@ pub async fn api_db_live_sse(req: &mut Request, depot: &mut Depot, res: &mut Res
     let max_events = req.query::<usize>("max_events");
     let timeout_ms = req.query::<u64>("timeout_ms").unwrap_or(15_000).min(300_000);
 
-    // Optional reconnect resume cursor (`Last-Event-ID` header or `since_commit_pos` query param).
     let since_token = req
         .headers()
         .get("last-event-id")
@@ -311,37 +1292,15 @@ pub async fn api_db_live_sse(req: &mut Request, depot: &mut Depot, res: &mut Res
                 .filter(|s| !s.is_empty())
         });
 
-    let since_lsn = if let Some(tok) = since_token {
-        match CommitPosition::parse_token(&tok) {
-            Ok(pos) if pos.group_id == st.group_id => Some(pos.lsn),
-            Ok(pos) => {
-                res.status_code(StatusCode::BAD_REQUEST);
-                res.render(Json(serde_json::json!({
-                    "error": format!(
-                        "Last-Event-ID group mismatch: got '{}', expected '{}'",
-                        pos.group_id, st.group_id
-                    )
-                })));
-                return;
-            }
-            Err(e) => {
-                res.status_code(StatusCode::BAD_REQUEST);
-                res.render(Json(serde_json::json!({ "error": e.to_string() })));
-                return;
-            }
+    let ordered = match OrderedLiveStream::open(&st, &ns, &db, &table, since_token.as_deref()).await
+    {
+        Ok(s) => s,
+        Err((status, msg)) => {
+            res.status_code(status);
+            res.render(Json(serde_json::json!({ "error": msg })));
+            return;
         }
-    } else {
-        None
     };
-
-    // Sync follower WAL once before subscribing so replay cursor is up to date!
-    let _ = sync_follower_nexus_db_once(&st).await;
-
-    // Subscribe BEFORE collecting WAL replay so zero events fall into the gap between replay & live!
-    let (live_id, rx) = st.nexus_db.subscribe_live(&ns, &db, &table);
-    let replay_events = since_lsn
-        .map(|lsn| collect_wal_live_replay(&st, &ns, &db, &table, lsn))
-        .unwrap_or_default();
 
     res.headers_mut().insert(
         HeaderName::from_static("content-type"),
@@ -353,25 +1312,19 @@ pub async fn api_db_live_sse(req: &mut Request, depot: &mut Depot, res: &mut Res
     );
     res.headers_mut().insert(
         HeaderName::from_static("x-nexus-live-id"),
-        HeaderValue::from_str(&live_id).unwrap_or_else(|_| HeaderValue::from_static("live")),
+        HeaderValue::from_str(&ordered.live_id).unwrap_or_else(|_| HeaderValue::from_static("live")),
     );
 
-    struct SseState {
-        st: Arc<DaemonState>,
-        live_id: String,
-        rx: std::sync::mpsc::Receiver<nexus_db::live::LiveNotification>,
-        replay: std::collections::VecDeque<(String, String, serde_json::Value)>,
+    struct SseAdapterState {
+        ordered: OrderedLiveStream,
         sent_count: usize,
         max_events: Option<usize>,
         deadline: tokio::time::Instant,
         sent_open: bool,
     }
 
-    let init = SseState {
-        st: st.clone(),
-        live_id,
-        rx,
-        replay: replay_events.into(),
+    let init = SseAdapterState {
+        ordered,
         sent_count: 0,
         max_events,
         deadline: tokio::time::Instant::now() + Duration::from_millis(timeout_ms),
@@ -381,65 +1334,31 @@ pub async fn api_db_live_sse(req: &mut Request, depot: &mut Depot, res: &mut Res
     let stream = futures::stream::unfold(init, |mut s| async move {
         if !s.sent_open {
             s.sent_open = true;
-            let pos = CommitPosition::current(&s.st).format_token();
             let chunk = format!(
                 ": nexus-live-open live_id={} commit_pos={}\n\n",
-                s.live_id, pos
+                s.ordered.live_id,
+                s.ordered.open_cursor.format_token()
             );
             return Some((Ok::<Bytes, std::io::Error>(Bytes::from(chunk)), s));
         }
 
         if let Some(limit) = s.max_events {
             if s.sent_count >= limit {
-                s.st.nexus_db.kill_live(&s.live_id);
                 return None;
             }
         }
 
-        // 1. Drain WAL replay backlog first (lossless reconnect recovery!).
-        if let Some((pos_tok, action, result_json)) = s.replay.pop_front() {
-            s.sent_count += 1;
-            let payload = serde_json::json!({
-                "live_id": s.live_id,
-                "replay": true,
-                "commit_pos": pos_tok,
-                "action": action,
-                "result": result_json
-            });
-            let frame = format!("id: {}\nevent: live\ndata: {}\n\n", pos_tok, payload);
-            return Some((Ok(Bytes::from(frame)), s));
-        }
-
-        // 2. Poll live channel until next notification or timeout.
-        loop {
-            match s.rx.try_recv() {
-                Ok(notif) => {
-                    s.sent_count += 1;
-                    let pos_tok = CommitPosition::current(&s.st).format_token();
-                    let action = format!("{:?}", notif.action).to_ascii_uppercase();
-                    let payload = serde_json::json!({
-                        "live_id": s.live_id,
-                        "replay": false,
-                        "commit_pos": pos_tok,
-                        "action": action,
-                        "result": notif.result.to_json()
-                    });
-                    let frame = format!("id: {}\nevent: live\ndata: {}\n\n", pos_tok, payload);
-                    return Some((Ok(Bytes::from(frame)), s));
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    if tokio::time::Instant::now() >= s.deadline {
-                        s.st.nexus_db.kill_live(&s.live_id);
-                        return None;
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    s.st.nexus_db.kill_live(&s.live_id);
-                    return None;
-                }
-            }
-        }
+        let ev = s.ordered.next_until(s.deadline).await?;
+        s.sent_count += 1;
+        let payload = serde_json::json!({
+            "live_id": ev.live_id,
+            "replay": ev.replay,
+            "commit_pos": ev.commit_pos,
+            "action": ev.action,
+            "result": ev.result,
+        });
+        let frame = format!("id: {}\nevent: live\ndata: {}\n\n", ev.commit_pos, payload);
+        Some((Ok(Bytes::from(frame)), s))
     });
 
     res.stream(stream);

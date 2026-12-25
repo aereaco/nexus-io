@@ -54,6 +54,11 @@ impl RpcSession {
         }
     }
 
+    /// Replace the backing `NexusDb` handle (e.g., when switching namespaces across shards).
+    pub fn set_db(&mut self, db: NexusDb) {
+        self.db = db;
+    }
+
     /// Drain pending `LIVE SELECT` notifications into SurrealDB-compatible JSON-RPC push frames.
     pub fn drain_live_notifications(&mut self) -> Vec<String> {
         let mut frames = Vec::new();
@@ -126,36 +131,12 @@ impl RpcSession {
     /// executes via `RpcSession::handle`, and encodes the `RpcResponse` back to CBOR.
     #[cfg(feature = "cbor")]
     pub fn handle_cbor(&mut self, bytes: &[u8]) -> Vec<u8> {
-        let mut cursor = 0usize;
-        let json_val = match cbor_decode(bytes, &mut cursor) {
-            Ok(v) => v,
-            Err(e) => {
-                let err = json!({
-                    "id": null,
-                    "error": { "code": -32700, "message": format!("Invalid CBOR frame: {}", e) }
-                });
-                let mut out = Vec::new();
-                cbor_encode(&err, &mut out);
-                return out;
-            }
-        };
-        let req: RpcRequest = match serde_json::from_value(json_val) {
+        let req = match decode_cbor_request(bytes) {
             Ok(r) => r,
-            Err(e) => {
-                let err = json!({
-                    "id": null,
-                    "error": { "code": -32600, "message": format!("Invalid RPC request: {}", e) }
-                });
-                let mut out = Vec::new();
-                cbor_encode(&err, &mut out);
-                return out;
-            }
+            Err(err_resp) => return encode_cbor_response(&err_resp),
         };
         let resp = self.handle(req);
-        let resp_val = serde_json::to_value(&resp).unwrap_or(JsonValue::Null);
-        let mut out = Vec::new();
-        cbor_encode(&resp_val, &mut out);
-        out
+        encode_cbor_response(&resp)
     }
 
     pub fn handle(&mut self, req: RpcRequest) -> RpcResponse {
@@ -931,4 +912,48 @@ pub fn cbor_decode(data: &[u8], pos: &mut usize) -> anyhow::Result<JsonValue> {
         },
         _ => Err(anyhow::anyhow!("Unsupported CBOR major type {}", major)),
     }
+}
+
+/// Decode an RFC 8949 CBOR frame into an `RpcRequest` (or return a structured `RpcResponse` error).
+#[cfg(feature = "cbor")]
+pub fn decode_cbor_request(bytes: &[u8]) -> std::result::Result<RpcRequest, RpcResponse> {
+    let mut cursor = 0usize;
+    let json_val = cbor_decode(bytes, &mut cursor).map_err(|e| RpcResponse {
+        id: None,
+        result: None,
+        error: Some(RpcError {
+            code: -32700,
+            message: format!("Invalid CBOR frame: {}", e),
+        }),
+    })?;
+    serde_json::from_value(json_val).map_err(|e| RpcResponse {
+        id: None,
+        result: None,
+        error: Some(RpcError {
+            code: -32600,
+            message: format!("Invalid RPC request: {}", e),
+        }),
+    })
+}
+
+/// Encode an `RpcResponse` as an RFC 8949 CBOR frame.
+#[cfg(feature = "cbor")]
+pub fn encode_cbor_response(resp: &RpcResponse) -> Vec<u8> {
+    let resp_val = serde_json::to_value(resp).unwrap_or(JsonValue::Null);
+    encode_cbor_value(&resp_val)
+}
+
+/// Encode an arbitrary JSON value as an RFC 8949 CBOR frame (used for CBOR live push frames).
+#[cfg(feature = "cbor")]
+pub fn encode_cbor_value(val: &JsonValue) -> Vec<u8> {
+    let mut out = Vec::new();
+    cbor_encode(val, &mut out);
+    out
+}
+
+/// Decode an RFC 8949 CBOR frame into a `serde_json::Value`.
+#[cfg(feature = "cbor")]
+pub fn decode_cbor_value(bytes: &[u8]) -> anyhow::Result<JsonValue> {
+    let mut cursor = 0usize;
+    cbor_decode(bytes, &mut cursor)
 }
