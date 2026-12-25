@@ -4664,20 +4664,7 @@ impl IrohDaemonRaftNetworkClient {
         if !pks.contains(&self.target_node.ed25519_pubkey) {
             pks.push(self.target_node.ed25519_pubkey.clone());
         }
-        let decoded = signed_resp.verify_and_decode_any(self.target_id, &pks)?;
-        // Never keep a persistent socket alive after a Fatal peer shutdown or AuthRejected error
-        // so the very next RPC reconnects cleanly to a restarted daemon instance on the same port.
-        let drop_conn = matches!(
-            &decoded,
-            RaftWireResponse::AuthRejected { .. }
-                | RaftWireResponse::AppendEntries(Err(RaftError::Fatal(_)))
-                | RaftWireResponse::InstallSnapshot(Err(RaftError::Fatal(_)))
-                | RaftWireResponse::Vote(Err(RaftError::Fatal(_)))
-        );
-        if drop_conn {
-            self.conn = None;
-        }
-        Ok(decoded)
+        signed_resp.verify_and_decode_any(self.target_id, &pks)
     }
 }
 
