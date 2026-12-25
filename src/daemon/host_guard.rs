@@ -13,6 +13,7 @@ use nexus_db::auth::{ed25519_sign, ed25519_verify};
 use redb::{Database as RedbDatabase, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
@@ -56,8 +57,30 @@ pub fn ensure_host_guard_tables(db: &RedbDatabase) -> Result<()> {
     Ok(())
 }
 
-/// Active host-local capacity reservation bound to a committed OpenRaft dispatch intent and
-/// monotonic fencing epoch. Persisted in `sys_host_holds` across host restarts.
+/// Distinguishes persistent OpenRaft Cell dispatches (which survive daemon restarts until
+/// backend-confirmed termination) from in-process transient compute executions (whose holds
+/// belong strictly to one daemon process boot and are safely reclaimed after a hard crash).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum HostHoldKind {
+    #[default]
+    Cell,
+    Compute,
+}
+
+/// Lifecycle phase of a durable host capacity reservation.
+/// - `Pending`: reserved ahead of launch/execution; may expire after `expires_at_ms` if abandoned.
+/// - `Bound`: actively running workload; NEVER auto-expired by wall-clock TTL while running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum HostHoldState {
+    #[default]
+    Pending,
+    Bound,
+}
+
+/// Active host-local capacity reservation bound to a committed OpenRaft dispatch intent or
+/// fenced compute execution. Persisted in `sys_host_holds` across host restarts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenRaftHostHold {
     pub intent_id: String,
@@ -70,6 +93,75 @@ pub struct OpenRaftHostHold {
     pub requested: NodeReservation,
     pub held_at_ms: u64,
     pub launched: bool,
+    #[serde(default)]
+    pub kind: HostHoldKind,
+    #[serde(default)]
+    pub state: HostHoldState,
+    #[serde(default)]
+    pub coordinator_id: String,
+    #[serde(default)]
+    pub process_boot_id: String,
+    #[serde(default)]
+    pub expires_at_ms: Option<u64>,
+}
+
+impl OpenRaftHostHold {
+    /// True once the reservation has transitioned to an actively running (`Bound`) workload.
+    /// Backwards-compatible with persisted pre-IO-A Cell holds where only `launched: true` was set.
+    pub fn is_bound(&self) -> bool {
+        self.state == HostHoldState::Bound || self.launched
+    }
+
+    /// True ONLY when this hold is still `Pending` (not yet bound/launched) and its reservation
+    /// TTL has elapsed. `Bound` running workloads NEVER expire from wall-clock timeout.
+    pub fn is_expired_pending(&self, now: u64) -> bool {
+        !self.is_bound() && self.expires_at_ms.is_some_and(|exp| now >= exp)
+    }
+}
+
+/// Default TTL (ms) for an un-bound `Pending` compute reservation before automatic reclamation.
+pub const DEFAULT_COMPUTE_PENDING_TTL_MS: u64 = 30_000;
+
+/// Request to durably reserve capacity for a transient compute workload (WASM shard, GPU job,
+/// pipeline stage, inference, or plugin invocation) against `OpenRaftHostGuard`.
+#[derive(Debug, Clone)]
+pub struct ComputeCapacityRequest {
+    pub workload_id: String,
+    pub resource_key: String,
+    pub coordinator_id: String,
+    pub fencing_epoch: u64,
+    pub op_id: String,
+    pub requested: NodeReservation,
+    pub pending_ttl_ms: u64,
+}
+
+/// Classified host capacity admission error so HTTP/mesh handlers can return exact status codes
+/// (`429 Too Many Requests` for capacity saturation -> failover; `409 Conflict` for stale fence).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostCapacityError {
+    CapacityExceeded(String),
+    StaleFence(String),
+    Conflict(String),
+    Internal(String),
+}
+
+impl std::fmt::Display for HostCapacityError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::CapacityExceeded(s)
+            | Self::StaleFence(s)
+            | Self::Conflict(s)
+            | Self::Internal(s) => write!(f, "{}", s),
+        }
+    }
+}
+
+impl std::error::Error for HostCapacityError {}
+
+impl From<anyhow::Error> for HostCapacityError {
+    fn from(e: anyhow::Error) -> Self {
+        Self::Internal(e.to_string())
+    }
 }
 
 /// Host-signed proof that a specific workload instance bound to `(workload_id, resource_key,
@@ -278,9 +370,113 @@ pub fn parse_backend_tag(raw: &str) -> Result<BackendKind> {
 /// ownership, and backend-confirmed stop attestations directly in `state.db`.
 pub struct OpenRaftHostGuard {
     pub node_id: String,
+    pub boot_id: String,
     db: Arc<RedbDatabase>,
     pub ceiling: NodeCapacityCeiling,
     resource_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+fn reconcile_holds_in_tx(
+    holds_tbl: &mut redb::Table<'_, &str, &[u8]>,
+    current_boot_id: Option<&str>,
+    now: u64,
+) -> Result<usize> {
+    let mut to_remove: Vec<String> = Vec::new();
+    for item in holds_tbl.iter()? {
+        let (k, v) = item?;
+        let hold: OpenRaftHostHold = serde_json::from_slice(v.value())?;
+        let orphaned_prior_boot_compute = match current_boot_id {
+            Some(boot) => {
+                hold.kind == HostHoldKind::Compute
+                    && !hold.process_boot_id.is_empty()
+                    && hold.process_boot_id != boot
+            }
+            None => false,
+        };
+        if orphaned_prior_boot_compute || hold.is_expired_pending(now) {
+            to_remove.push(k.value().to_string());
+        }
+    }
+    let removed = to_remove.len();
+    for k in &to_remove {
+        let _ = holds_tbl.remove(k.as_str())?;
+    }
+    Ok(removed)
+}
+
+fn check_capacity_ceiling_in_tx(
+    holds_tbl: &redb::Table<'_, &str, &[u8]>,
+    ceiling: &NodeCapacityCeiling,
+    exclude_workload_id: &str,
+    requested: &NodeReservation,
+    now: u64,
+) -> std::result::Result<(), HostCapacityError> {
+    let mut used_cpu = 0u32;
+    let mut used_ram = 0u64;
+    let mut used_vram = 0u64;
+    let mut used_wasm = 0u32;
+    let mut used_slots: BTreeMap<BackendKind, u32> = BTreeMap::new();
+    let iter = holds_tbl
+        .iter()
+        .map_err(|e| HostCapacityError::Internal(e.to_string()))?;
+    for item in iter {
+        let (k, v) = item.map_err(|e| HostCapacityError::Internal(e.to_string()))?;
+        if k.value() == exclude_workload_id {
+            continue;
+        }
+        let h: OpenRaftHostHold = serde_json::from_slice(v.value())
+            .map_err(|e| HostCapacityError::Internal(e.to_string()))?;
+        if h.is_expired_pending(now) {
+            continue;
+        }
+        used_cpu = used_cpu.saturating_add(h.requested.cpu_cores);
+        used_ram = used_ram.saturating_add(h.requested.ram_mb);
+        used_vram = used_vram.saturating_add(h.requested.gpu_vram_mb);
+        used_wasm = used_wasm.saturating_add(h.requested.wasm_slots);
+        for (bk, c) in &h.requested.backend_slots {
+            *used_slots.entry(*bk).or_insert(0) += *c;
+        }
+    }
+    if used_cpu.saturating_add(requested.cpu_cores) > ceiling.max_cpu_cores {
+        return Err(HostCapacityError::CapacityExceeded(format!(
+            "Host CPU capacity exceeded: used {} + req {} > max {}",
+            used_cpu, requested.cpu_cores, ceiling.max_cpu_cores
+        )));
+    }
+    if used_ram.saturating_add(requested.ram_mb) > ceiling.max_ram_mb {
+        return Err(HostCapacityError::CapacityExceeded(format!(
+            "Host RAM capacity exceeded: used {}MB + req {}MB > max {}MB",
+            used_ram, requested.ram_mb, ceiling.max_ram_mb
+        )));
+    }
+    if requested.gpu_vram_mb > 0
+        && used_vram.saturating_add(requested.gpu_vram_mb) > ceiling.max_gpu_vram_mb
+    {
+        return Err(HostCapacityError::CapacityExceeded(format!(
+            "Host GPU VRAM capacity exceeded: used {}MB + req {}MB > max {}MB",
+            used_vram, requested.gpu_vram_mb, ceiling.max_gpu_vram_mb
+        )));
+    }
+    if requested.wasm_slots > 0
+        && ceiling.max_wasm_slots > 0
+        && used_wasm.saturating_add(requested.wasm_slots) > ceiling.max_wasm_slots
+    {
+        return Err(HostCapacityError::CapacityExceeded(format!(
+            "Host Wasm slot capacity exceeded: used {} + req {} > max {}",
+            used_wasm, requested.wasm_slots, ceiling.max_wasm_slots
+        )));
+    }
+    for (bk, req_cnt) in &requested.backend_slots {
+        let cur = used_slots.get(bk).copied().unwrap_or(0);
+        let max_s = ceiling.max_backend_slots.get(bk).copied().unwrap_or(0);
+        if cur.saturating_add(*req_cnt) > max_s {
+            return Err(HostCapacityError::CapacityExceeded(format!(
+                "Host {:?} backend slot capacity exceeded: used {} + req {} > max {}",
+                bk, cur, req_cnt, max_s
+            )));
+        }
+    }
+    Ok(())
 }
 
 impl OpenRaftHostGuard {
@@ -290,8 +486,19 @@ impl OpenRaftHostGuard {
         ceiling: NodeCapacityCeiling,
     ) -> Result<Self> {
         ensure_host_guard_tables(&db)?;
+        let boot_id = format!("boot-{}", uuid::Uuid::new_v4().simple());
+        // Deterministic crash-recovery reconciliation on daemon startup:
+        // Reclaim any orphaned prior-boot `Compute` holds (provably dead with the previous OS
+        // process) and any expired `Pending` holds, while NEVER reclaiming `Bound` `Cell` holds!
+        let wt = db.begin_write()?;
+        {
+            let mut holds_tbl = wt.open_table(SYS_HOST_HOLDS)?;
+            let _ = reconcile_holds_in_tx(&mut holds_tbl, Some(&boot_id), now_ms())?;
+        }
+        wt.commit()?;
         Ok(Self {
             node_id: node_id.into(),
+            boot_id,
             db,
             ceiling,
             resource_locks: std::sync::Mutex::new(HashMap::new()),
@@ -308,9 +515,11 @@ impl OpenRaftHostGuard {
             .clone()
     }
 
-    /// Current sum of all active host-local capacity holds persisted in `sys_host_holds`.
+    /// Current sum of all active host-local capacity holds persisted in `sys_host_holds`
+    /// (excluding expired un-bound `Pending` holds; NEVER excludes `Bound` running holds).
     pub async fn reserved_capacity_now(&self) -> Result<NodeReservation> {
         let db = self.db.clone();
+        let now = now_ms();
         tokio::task::spawn_blocking(move || -> Result<NodeReservation> {
             let rt = db.begin_read()?;
             let tbl = rt.open_table(SYS_HOST_HOLDS)?;
@@ -318,6 +527,9 @@ impl OpenRaftHostGuard {
             for item in tbl.iter()? {
                 let (_k, v) = item?;
                 let hold: OpenRaftHostHold = serde_json::from_slice(v.value())?;
+                if hold.is_expired_pending(now) {
+                    continue;
+                }
                 total.cpu_cores = total.cpu_cores.saturating_add(hold.requested.cpu_cores);
                 total.ram_mb = total.ram_mb.saturating_add(hold.requested.ram_mb);
                 total.gpu_vram_mb = total.gpu_vram_mb.saturating_add(hold.requested.gpu_vram_mb);
@@ -330,6 +542,327 @@ impl OpenRaftHostGuard {
         })
         .await
         .map_err(|e| anyhow!("spawn_blocking join error: {}", e))?
+    }
+
+    /// Explicitly purge expired `Pending` holds from `sys_host_holds`.
+    /// NEVER removes `Bound` (running) holds.
+    pub async fn reconcile_expired_pending(&self) -> Result<usize> {
+        let db = self.db.clone();
+        let now = now_ms();
+        tokio::task::spawn_blocking(move || -> Result<usize> {
+            let wt = db.begin_write()?;
+            let removed = {
+                let mut holds_tbl = wt.open_table(SYS_HOST_HOLDS)?;
+                reconcile_holds_in_tx(&mut holds_tbl, None, now)?
+            };
+            wt.commit()?;
+            Ok(removed)
+        })
+        .await
+        .map_err(|e| anyhow!("spawn_blocking join error: {}", e))?
+    }
+
+    /// Phase 1 (Compute): Atomically acquire a durable, fenced `Pending` capacity hold for a
+    /// transient compute workload (`WASM shard`, `GPU job`, `pipeline stage`, `inference`, `plugin`)
+    /// in the SAME `sys_host_holds` table and against the SAME `NodeCapacityCeiling` as Cells.
+    pub async fn reserve_compute_capacity(
+        &self,
+        req: ComputeCapacityRequest,
+    ) -> std::result::Result<OpenRaftHostHold, HostCapacityError> {
+        if req.workload_id.trim().is_empty()
+            || req.resource_key.trim().is_empty()
+            || req.coordinator_id.trim().is_empty()
+        {
+            return Err(HostCapacityError::Conflict(
+                "Compute reservation requires non-empty workload_id, resource_key, and coordinator_id"
+                    .into(),
+            ));
+        }
+
+        let res_lock = self.resource_lock(&req.resource_key);
+        let _res_guard = res_lock.lock().await;
+
+        let db = self.db.clone();
+        let ceiling = self.ceiling.clone();
+        let boot_id = self.boot_id.clone();
+        let now = now_ms();
+        let ttl = if req.pending_ttl_ms == 0 {
+            DEFAULT_COMPUTE_PENDING_TTL_MS
+        } else {
+            req.pending_ttl_ms
+        };
+        let new_hold = OpenRaftHostHold {
+            intent_id: format!("compute:{}", req.workload_id),
+            workload_id: req.workload_id.clone(),
+            cell_id: "compute".to_string(),
+            replica_id: req.workload_id.clone(),
+            resource_key: req.resource_key.clone(),
+            fencing_epoch: req.fencing_epoch,
+            reservation_key: format!("compute:{}:e{}", req.resource_key, req.fencing_epoch),
+            requested: req.requested.clone(),
+            held_at_ms: now,
+            launched: false,
+            kind: HostHoldKind::Compute,
+            state: HostHoldState::Pending,
+            coordinator_id: req.coordinator_id.clone(),
+            process_boot_id: boot_id,
+            expires_at_ms: Some(now.saturating_add(ttl)),
+        };
+        let op_id_owned = req.op_id.clone();
+
+        tokio::task::spawn_blocking(move || -> std::result::Result<OpenRaftHostHold, HostCapacityError> {
+            let wt = db
+                .begin_write()
+                .map_err(|e| HostCapacityError::Internal(e.to_string()))?;
+            let result = {
+                let mut dedup_tbl = wt
+                    .open_table(SYS_HOST_OP_DEDUP)
+                    .map_err(|e| HostCapacityError::Internal(e.to_string()))?;
+                if !op_id_owned.is_empty() {
+                    if let Some(prev) = dedup_tbl
+                        .get(op_id_owned.as_str())
+                        .map_err(|e| HostCapacityError::Internal(e.to_string()))?
+                    {
+                        let cached: OpenRaftHostHold = serde_json::from_slice(prev.value())
+                            .map_err(|e| HostCapacityError::Internal(e.to_string()))?;
+                        return Ok(cached);
+                    }
+                }
+
+                let mut fences_tbl = wt
+                    .open_table(SYS_HOST_FENCES)
+                    .map_err(|e| HostCapacityError::Internal(e.to_string()))?;
+                let current_fence = fences_tbl
+                    .get(new_hold.resource_key.as_str())
+                    .map_err(|e| HostCapacityError::Internal(e.to_string()))?
+                    .map(|g| g.value())
+                    .unwrap_or(0);
+                if new_hold.fencing_epoch < current_fence {
+                    return Err(HostCapacityError::StaleFence(format!(
+                        "Stale compute fencing epoch {} rejected for '{}' (host fence={})",
+                        new_hold.fencing_epoch, new_hold.resource_key, current_fence
+                    )));
+                }
+
+                let mut holds_tbl = wt
+                    .open_table(SYS_HOST_HOLDS)
+                    .map_err(|e| HostCapacityError::Internal(e.to_string()))?;
+                // Reclaim any expired un-bound `Pending` holds atomically before checking capacity.
+                let _ = reconcile_holds_in_tx(&mut holds_tbl, None, now)
+                    .map_err(|e| HostCapacityError::Internal(e.to_string()))?;
+
+                if let Some(existing_raw) = holds_tbl
+                    .get(new_hold.workload_id.as_str())
+                    .map_err(|e| HostCapacityError::Internal(e.to_string()))?
+                {
+                    let existing: OpenRaftHostHold = serde_json::from_slice(existing_raw.value())
+                        .map_err(|e| HostCapacityError::Internal(e.to_string()))?;
+                    if existing.fencing_epoch == new_hold.fencing_epoch
+                        && existing.coordinator_id == new_hold.coordinator_id
+                    {
+                        return Ok(existing);
+                    }
+                    if existing.fencing_epoch > new_hold.fencing_epoch {
+                        return Err(HostCapacityError::StaleFence(format!(
+                            "Stale compute hold epoch {} for '{}' (active hold epoch={})",
+                            new_hold.fencing_epoch, new_hold.workload_id, existing.fencing_epoch
+                        )));
+                    }
+                    return Err(HostCapacityError::Conflict(format!(
+                        "Workload '{}' already has an active hold owned by '{}' (epoch={}, state={:?})",
+                        new_hold.workload_id, existing.coordinator_id, existing.fencing_epoch, existing.state
+                    )));
+                }
+
+                check_capacity_ceiling_in_tx(
+                    &holds_tbl,
+                    &ceiling,
+                    &new_hold.workload_id,
+                    &new_hold.requested,
+                    now,
+                )?;
+
+                if new_hold.fencing_epoch > current_fence {
+                    fences_tbl
+                        .insert(new_hold.resource_key.as_str(), new_hold.fencing_epoch)
+                        .map_err(|e| HostCapacityError::Internal(e.to_string()))?;
+                }
+                let bytes = serde_json::to_vec(&new_hold)
+                    .map_err(|e| HostCapacityError::Internal(e.to_string()))?;
+                holds_tbl
+                    .insert(new_hold.workload_id.as_str(), bytes.as_slice())
+                    .map_err(|e| HostCapacityError::Internal(e.to_string()))?;
+                if !op_id_owned.is_empty() {
+                    dedup_tbl
+                        .insert(op_id_owned.as_str(), bytes.as_slice())
+                        .map_err(|e| HostCapacityError::Internal(e.to_string()))?;
+                }
+                new_hold
+            };
+            wt.commit()
+                .map_err(|e| HostCapacityError::Internal(e.to_string()))?;
+            Ok(result)
+        })
+        .await
+        .map_err(|e| HostCapacityError::Internal(format!("spawn_blocking join error: {}", e)))?
+    }
+
+    /// Phase 2 (Compute): Atomically promote an active `Pending` compute hold to `Bound`
+    /// (clearing `expires_at_ms` so the actively running workload is NEVER evicted by TTL),
+    /// verifying fence monotonicity, owner identity, and non-expiration inside `redb`.
+    pub async fn bind_compute_capacity(
+        &self,
+        workload_id: &str,
+        resource_key: &str,
+        coordinator_id: &str,
+        fencing_epoch: u64,
+    ) -> std::result::Result<OpenRaftHostHold, HostCapacityError> {
+        let res_lock = self.resource_lock(resource_key);
+        let _res_guard = res_lock.lock().await;
+
+        let db = self.db.clone();
+        let wl = workload_id.to_string();
+        let rk = resource_key.to_string();
+        let coord = coordinator_id.to_string();
+        let now = now_ms();
+
+        tokio::task::spawn_blocking(move || -> std::result::Result<OpenRaftHostHold, HostCapacityError> {
+            let wt = db
+                .begin_write()
+                .map_err(|e| HostCapacityError::Internal(e.to_string()))?;
+            let bound = {
+                let fences = wt
+                    .open_table(SYS_HOST_FENCES)
+                    .map_err(|e| HostCapacityError::Internal(e.to_string()))?;
+                let current_fence = fences
+                    .get(rk.as_str())
+                    .map_err(|e| HostCapacityError::Internal(e.to_string()))?
+                    .map(|g| g.value())
+                    .unwrap_or(0);
+                if fencing_epoch < current_fence {
+                    return Err(HostCapacityError::StaleFence(format!(
+                        "Stale compute bind epoch {} for '{}' (host fence={})",
+                        fencing_epoch, rk, current_fence
+                    )));
+                }
+                let mut holds = wt
+                    .open_table(SYS_HOST_HOLDS)
+                    .map_err(|e| HostCapacityError::Internal(e.to_string()))?;
+                let existing_raw = holds
+                    .get(wl.as_str())
+                    .map_err(|e| HostCapacityError::Internal(e.to_string()))?
+                    .ok_or_else(|| {
+                        HostCapacityError::Conflict(format!(
+                            "Cannot bind '{}': no active Pending capacity hold exists",
+                            wl
+                        ))
+                    })?;
+                let mut hold: OpenRaftHostHold = serde_json::from_slice(existing_raw.value())
+                    .map_err(|e| HostCapacityError::Internal(e.to_string()))?;
+                drop(existing_raw);
+
+                if hold.kind != HostHoldKind::Compute {
+                    return Err(HostCapacityError::Conflict(format!(
+                        "Cannot bind '{}': hold is {:?}, not Compute",
+                        wl, hold.kind
+                    )));
+                }
+                if hold.coordinator_id != coord || hold.fencing_epoch != fencing_epoch {
+                    return Err(HostCapacityError::StaleFence(format!(
+                        "Compute bind owner/epoch mismatch for '{}': expected ({}, e{}), found ({}, e{})",
+                        wl, coord, fencing_epoch, hold.coordinator_id, hold.fencing_epoch
+                    )));
+                }
+                if hold.is_expired_pending(now) {
+                    let _ = holds.remove(wl.as_str());
+                    return Err(HostCapacityError::Conflict(format!(
+                        "Pending compute hold '{}' expired before bind",
+                        wl
+                    )));
+                }
+                hold.state = HostHoldState::Bound;
+                hold.launched = true;
+                hold.expires_at_ms = None; // Running Bound workloads never expire from wall-clock TTL!
+                let bytes = serde_json::to_vec(&hold)
+                    .map_err(|e| HostCapacityError::Internal(e.to_string()))?;
+                holds
+                    .insert(wl.as_str(), bytes.as_slice())
+                    .map_err(|e| HostCapacityError::Internal(e.to_string()))?;
+                hold
+            };
+            wt.commit()
+                .map_err(|e| HostCapacityError::Internal(e.to_string()))?;
+            Ok(bound)
+        })
+        .await
+        .map_err(|e| HostCapacityError::Internal(format!("spawn_blocking join error: {}", e)))?
+    }
+
+    /// Deterministically release a `Compute` capacity hold after completion, failure, cancellation,
+    /// or eviction. Enforces owner & fencing-epoch checks so a stale coordinator cannot release a
+    /// newer coordinator's active hold.
+    pub async fn release_compute_capacity(
+        &self,
+        workload_id: &str,
+        coordinator_id: &str,
+        fencing_epoch: u64,
+    ) -> std::result::Result<bool, HostCapacityError> {
+        let db = self.db.clone();
+        let wl = workload_id.to_string();
+        let coord = coordinator_id.to_string();
+        tokio::task::spawn_blocking(move || Self::release_compute_capacity_sync(&db, &wl, &coord, fencing_epoch))
+            .await
+            .map_err(|e| HostCapacityError::Internal(format!("spawn_blocking join error: {}", e)))?
+    }
+
+    fn release_compute_capacity_sync(
+        db: &RedbDatabase,
+        workload_id: &str,
+        coordinator_id: &str,
+        fencing_epoch: u64,
+    ) -> std::result::Result<bool, HostCapacityError> {
+        let wt = db
+            .begin_write()
+            .map_err(|e| HostCapacityError::Internal(e.to_string()))?;
+        let removed = {
+            let mut holds = wt
+                .open_table(SYS_HOST_HOLDS)
+                .map_err(|e| HostCapacityError::Internal(e.to_string()))?;
+            let existing_opt = holds
+                .get(workload_id)
+                .map_err(|e| HostCapacityError::Internal(e.to_string()))?
+                .map(|v| serde_json::from_slice::<OpenRaftHostHold>(v.value()))
+                .transpose()
+                .map_err(|e| HostCapacityError::Internal(e.to_string()))?;
+            let Some(existing) = existing_opt else {
+                return Ok(false);
+            };
+            if existing.kind != HostHoldKind::Compute {
+                return Err(HostCapacityError::Conflict(format!(
+                    "Refusing compute release for non-compute hold '{}' ({:?})",
+                    workload_id, existing.kind
+                )));
+            }
+            if existing.fencing_epoch > fencing_epoch {
+                return Err(HostCapacityError::StaleFence(format!(
+                    "Stale coordinator '{}' (epoch {}) cannot release hold '{}' (epoch {})",
+                    coordinator_id, fencing_epoch, workload_id, existing.fencing_epoch
+                )));
+            }
+            if existing.coordinator_id != coordinator_id && existing.fencing_epoch == fencing_epoch {
+                return Err(HostCapacityError::StaleFence(format!(
+                    "Coordinator '{}' cannot release hold '{}' owned by '{}'",
+                    coordinator_id, workload_id, existing.coordinator_id
+                )));
+            }
+            let _ = holds
+                .remove(workload_id)
+                .map_err(|e| HostCapacityError::Internal(e.to_string()))?;
+            true
+        };
+        wt.commit()
+            .map_err(|e| HostCapacityError::Internal(e.to_string()))?;
+        Ok(removed)
     }
 
     /// Acquire or idempotently re-confirm a fenced host-local capacity hold for a committed
@@ -412,10 +945,16 @@ impl OpenRaftHostGuard {
             requested,
             held_at_ms: now_ms(),
             launched: false,
+            kind: HostHoldKind::Cell,
+            state: HostHoldState::Pending,
+            coordinator_id: self.node_id.clone(),
+            process_boot_id: String::new(),
+            expires_at_ms: None,
         };
 
         tokio::task::spawn_blocking(move || -> Result<OpenRaftHostHold> {
             let wt = db.begin_write()?;
+            let now = now_ms();
             let result = {
                 let mut dedup_tbl = wt.open_table(SYS_HOST_OP_DEDUP)?;
                 if !op_id_owned.is_empty() {
@@ -440,6 +979,8 @@ impl OpenRaftHostGuard {
                 }
 
                 let mut holds_tbl = wt.open_table(SYS_HOST_HOLDS)?;
+                // Purge expired un-bound Pending holds before checking combined Cell+Compute ceiling.
+                let _ = reconcile_holds_in_tx(&mut holds_tbl, None, now)?;
                 if let Some(existing_raw) = holds_tbl.get(new_hold.workload_id.as_str())? {
                     let existing: OpenRaftHostHold = serde_json::from_slice(existing_raw.value())?;
                     if existing.fencing_epoch == new_hold.fencing_epoch {
@@ -455,64 +996,15 @@ impl OpenRaftHostGuard {
                     }
                 }
 
-                // Enforce host capacity ceiling across all active holds (CPU + RAM + GPU VRAM + backend slots).
-                let mut used_cpu = 0u32;
-                let mut used_ram = 0u64;
-                let mut used_vram = 0u64;
-                let mut used_slots: BTreeMap<BackendKind, u32> = BTreeMap::new();
-                for item in holds_tbl.iter()? {
-                    let (k, v) = item?;
-                    if k.value() == new_hold.workload_id.as_str() {
-                        continue;
-                    }
-                    let h: OpenRaftHostHold = serde_json::from_slice(v.value())?;
-                    used_cpu = used_cpu.saturating_add(h.requested.cpu_cores);
-                    used_ram = used_ram.saturating_add(h.requested.ram_mb);
-                    used_vram = used_vram.saturating_add(h.requested.gpu_vram_mb);
-                    for (bk, c) in &h.requested.backend_slots {
-                        *used_slots.entry(*bk).or_insert(0) += *c;
-                    }
-                }
-                if used_cpu.saturating_add(new_hold.requested.cpu_cores) > ceiling.max_cpu_cores {
-                    anyhow::bail!(
-                        "Host CPU capacity exceeded: used {} + req {} > max {}",
-                        used_cpu,
-                        new_hold.requested.cpu_cores,
-                        ceiling.max_cpu_cores
-                    );
-                }
-                if used_ram.saturating_add(new_hold.requested.ram_mb) > ceiling.max_ram_mb {
-                    anyhow::bail!(
-                        "Host RAM capacity exceeded: used {}MB + req {}MB > max {}MB",
-                        used_ram,
-                        new_hold.requested.ram_mb,
-                        ceiling.max_ram_mb
-                    );
-                }
-                if new_hold.requested.gpu_vram_mb > 0
-                    && used_vram.saturating_add(new_hold.requested.gpu_vram_mb)
-                        > ceiling.max_gpu_vram_mb
-                {
-                    anyhow::bail!(
-                        "Host GPU VRAM capacity exceeded: used {}MB + req {}MB > max {}MB",
-                        used_vram,
-                        new_hold.requested.gpu_vram_mb,
-                        ceiling.max_gpu_vram_mb
-                    );
-                }
-                for (bk, req_cnt) in &new_hold.requested.backend_slots {
-                    let cur = used_slots.get(bk).copied().unwrap_or(0);
-                    let max_s = ceiling.max_backend_slots.get(bk).copied().unwrap_or(0);
-                    if cur.saturating_add(*req_cnt) > max_s {
-                        anyhow::bail!(
-                            "Host {:?} backend slot capacity exceeded: used {} + req {} > max {}",
-                            bk,
-                            cur,
-                            req_cnt,
-                            max_s
-                        );
-                    }
-                }
+                // Enforce host capacity ceiling across all active Cell + Compute holds atomically.
+                check_capacity_ceiling_in_tx(
+                    &holds_tbl,
+                    &ceiling,
+                    &new_hold.workload_id,
+                    &new_hold.requested,
+                    now,
+                )
+                .map_err(|e| anyhow!("{}", e))?;
 
                 // Advance monotonic fence & persist hold atomically!
                 if new_hold.fencing_epoch > current_fence {
@@ -723,6 +1215,8 @@ impl OpenRaftHostGuard {
                         match existing_hold {
                             Some(mut h) if h.fencing_epoch == epoch => {
                                 h.launched = true;
+                                h.state = HostHoldState::Bound;
+                                h.expires_at_ms = None;
                                 let b = serde_json::to_vec(&h)?;
                                 holds.insert(wl_id2.as_str(), b.as_slice())?;
                                 let mut own_tbl = wt.open_table(SYS_HOST_OWNERSHIP)?;
@@ -1043,6 +1537,100 @@ impl OpenRaftHostGuard {
         })
         .await
         .map_err(|e| anyhow!("spawn_blocking join error: {}", e))?
+    }
+}
+
+/// Durable lease guard for transient compute workloads bound to `OpenRaftHostGuard`.
+///
+/// Combines THREE layers of release reliability:
+/// 1. Explicit `lease.release().await` on normal completion or error.
+/// 2. `Drop` fallback (spawns durable `redb` release if the async request future is cancelled).
+/// 3. Startup `boot_id` reconciliation inside `OpenRaftHostGuard::new()` for hard OS crashes.
+pub struct ComputeCapacityLease {
+    guard: Arc<OpenRaftHostGuard>,
+    workload_id: String,
+    resource_key: String,
+    coordinator_id: String,
+    fencing_epoch: u64,
+    released: AtomicBool,
+}
+
+impl ComputeCapacityLease {
+    /// Two-phase reserve (`Pending`) without binding yet.
+    pub async fn acquire_pending(
+        guard: Arc<OpenRaftHostGuard>,
+        req: ComputeCapacityRequest,
+    ) -> std::result::Result<Self, HostCapacityError> {
+        let hold = guard.reserve_compute_capacity(req).await?;
+        Ok(Self {
+            guard,
+            workload_id: hold.workload_id,
+            resource_key: hold.resource_key,
+            coordinator_id: hold.coordinator_id,
+            fencing_epoch: hold.fencing_epoch,
+            released: AtomicBool::new(false),
+        })
+    }
+
+    /// Promote a `Pending` lease to `Bound` once execution begins.
+    pub async fn bind(&self) -> std::result::Result<OpenRaftHostHold, HostCapacityError> {
+        self.guard
+            .bind_compute_capacity(
+                &self.workload_id,
+                &self.resource_key,
+                &self.coordinator_id,
+                self.fencing_epoch,
+            )
+            .await
+    }
+
+    /// Convenience helper: atomically reserve `Pending` and immediately promote to `Bound`
+    /// right before starting local compute execution.
+    pub async fn acquire_and_bind(
+        guard: Arc<OpenRaftHostGuard>,
+        req: ComputeCapacityRequest,
+    ) -> std::result::Result<Self, HostCapacityError> {
+        let lease = Self::acquire_pending(guard, req).await?;
+        if let Err(e) = lease.bind().await {
+            let _ = lease.release().await;
+            return Err(e);
+        }
+        Ok(lease)
+    }
+
+    pub fn workload_id(&self) -> &str {
+        &self.workload_id
+    }
+
+    /// Explicitly and durably release this hold from `sys_host_holds`.
+    pub async fn release(self) -> std::result::Result<bool, HostCapacityError> {
+        if self.released.swap(true, Ordering::AcqRel) {
+            return Ok(false);
+        }
+        self.guard
+            .release_compute_capacity(&self.workload_id, &self.coordinator_id, self.fencing_epoch)
+            .await
+    }
+}
+
+impl Drop for ComputeCapacityLease {
+    fn drop(&mut self) {
+        if self.released.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let guard = self.guard.clone();
+        let wl = self.workload_id.clone();
+        let coord = self.coordinator_id.clone();
+        let epoch = self.fencing_epoch;
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = guard.release_compute_capacity(&wl, &coord, epoch).await;
+            });
+        } else {
+            let _ = OpenRaftHostGuard::release_compute_capacity_sync(
+                &guard.db, &wl, &coord, epoch,
+            );
+        }
     }
 }
 

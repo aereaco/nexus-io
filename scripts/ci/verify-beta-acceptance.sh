@@ -27,7 +27,8 @@ cargo test --no-default-features --features "core" --test workstream_1_nexus_db 
 cargo test --no-default-features --features "core" --test nexus_db_sharding -- --nocapture
 cargo test --no-default-features --features "core" --test workstream_3_e2ee_vault -- --nocapture
 
-echo "=== [5/8] Compute Placement, Arena & Wasm Execution (Workstream 6) ==="
+echo "=== [5/9] Compute Placement, Authoritative Capacity Guard, Arena & Wasm Execution (IO-A + Workstream 6) ==="
+cargo test --no-default-features --features "core,exec-wasm,exec-gpu" --test io_a_capacity_authority -- --nocapture
 cargo test --no-default-features --features "core,exec-wasm" --test workstream_6_compute_arena -- --nocapture
 
 echo "=== [6/8] Cross-Process SHM v2, Physical Drivers, Leases, NXDF & Host ABI ==="

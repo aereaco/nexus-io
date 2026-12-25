@@ -38,8 +38,10 @@ pub mod vault_plane;
 pub use compute_econ::{ComputeJobRequest, PlacementQuery};
 pub use fabric::{ClusterJoinRequest, MigrateCellRequest, PeerHealthState};
 pub use host_guard::{
-    build_openraft_execution_auth, ensure_host_guard_tables, OpenRaftHostGuard, OpenRaftHostHold,
-    OpenRaftHostStopAttestation, SYS_HOST_OWNERSHIP,
+    build_openraft_execution_auth, ensure_host_guard_tables, ComputeCapacityLease,
+    ComputeCapacityRequest, HostCapacityError, HostHoldKind, HostHoldState, OpenRaftHostGuard,
+    OpenRaftHostHold, OpenRaftHostStopAttestation, DEFAULT_COMPUTE_PENDING_TTL_MS,
+    SYS_HOST_OWNERSHIP,
 };
 pub use nexus_db_plane::DbQueryRequest;
 

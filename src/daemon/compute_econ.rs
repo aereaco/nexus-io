@@ -32,15 +32,81 @@ use crate::compute::router::{ComputeRequirements, InferenceRouter};
 use crate::compute::telemetry::{GpuInfo, NodeResources};
 use crate::daemon::{
     authenticate_node_peer, authenticate_operator, client, maybe_forward_mutation_to_leader,
-    render_auth_error, BootstrapNodeEntry, DaemonState, NodeCapabilitiesResponse,
+    render_auth_error, BootstrapNodeEntry, ComputeCapacityLease, ComputeCapacityRequest,
+    DaemonState, HostCapacityError, NodeCapabilitiesResponse, DEFAULT_COMPUTE_PENDING_TTL_MS,
 };
 use crate::economy::vpr::{calculate_payout_rate, VprConfig};
 use crate::execution::{BackendKind, EnforcementLevel, EnforcementProfile};
 use crate::mesh::openraft_proto::{
     EconomicEventKind, NexusRaftCommand, NexusRaftResponse, MICRO_ZA_PER_ZA,
 };
+use crate::mesh::resources::NodeReservation;
 use crate::security::{now_ms, OperatorRole};
 use crate::storage::blob_bridge::select_hrw_replicas;
+
+fn parse_header_u64(req: &Request, name: &str) -> Option<u64> {
+    req.headers()
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+}
+
+fn render_host_capacity_error(res: &mut Response, err: HostCapacityError) {
+    let status = match &err {
+        HostCapacityError::CapacityExceeded(_) => StatusCode::TOO_MANY_REQUESTS,
+        HostCapacityError::StaleFence(_) | HostCapacityError::Conflict(_) => StatusCode::CONFLICT,
+        HostCapacityError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    res.status_code(status);
+    res.render(Json(serde_json::json!({
+        "ok": false,
+        "error": err.to_string(),
+    })));
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn acquire_bound_compute_lease(
+    st: &DaemonState,
+    workload_id: String,
+    resource_key: String,
+    coordinator_id: String,
+    header_epoch: Option<u64>,
+    cpu_cores: u32,
+    ram_mb: u64,
+    gpu_vram_mb: u64,
+    wasm_slots: u32,
+) -> std::result::Result<ComputeCapacityLease, HostCapacityError> {
+    let local_term = st.openraft.raft.metrics().borrow().current_term.max(1);
+    if let Some(ep) = header_epoch {
+        if ep < local_term {
+            return Err(HostCapacityError::StaleFence(format!(
+                "Stale coordinator fencing epoch {} rejected on node '{}' (current OpenRaft term={})",
+                ep, st.node_id, local_term
+            )));
+        }
+    }
+    let fencing_epoch = header_epoch.unwrap_or(local_term);
+    let op_id = format!("compute-hold:{}:e{}", workload_id, fencing_epoch);
+    ComputeCapacityLease::acquire_and_bind(
+        st.host_guard.clone(),
+        ComputeCapacityRequest {
+            workload_id,
+            resource_key,
+            coordinator_id,
+            fencing_epoch,
+            op_id,
+            requested: NodeReservation {
+                cpu_cores,
+                ram_mb,
+                gpu_vram_mb,
+                wasm_slots,
+                backend_slots: BTreeMap::new(),
+            },
+            pending_ttl_ms: DEFAULT_COMPUTE_PENDING_TTL_MS,
+        },
+    )
+    .await
+}
 
 // =============================================================================
 // 1. Unified 4D CPU + GPU + RAM + Storage + HRW Data-Locality Scheduler
@@ -644,11 +710,13 @@ async fn handle_parallel_wasm_map(
         join_set.spawn(async move {
             let node_kid = st_c.current_node_key_id();
             let node_sk = st_c.current_privkey();
+            let raft_term = st_c.openraft.raft.metrics().borrow().current_term.max(1);
             let extra_hdrs = vec![
                 ("X-Nexus-Job-Id".to_string(), jid_c),
                 ("X-Nexus-Shard-Index".to_string(), idx.to_string()),
                 ("X-Nexus-Shard-Input".to_string(), input_val.to_string()),
                 ("X-Nexus-Entrypoint".to_string(), entry_c),
+                ("X-Nexus-Fencing-Epoch".to_string(), raft_term.to_string()),
             ];
 
             // Round-robin primary assignment with automatic failover across remaining healthy workers!
@@ -960,8 +1028,9 @@ pub async fn mesh_compute_run_shard(req: &mut Request, depot: &mut Depot, res: &
         .get("x-nexus-entrypoint")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
+    let hdr_epoch = parse_header_u64(req, "x-nexus-fencing-epoch");
 
-    let Some((_caller_kid, raw_body)) = authenticate_node_peer(req, &st, false, res).await else {
+    let Some((caller_kid, raw_body)) = authenticate_node_peer(req, &st, false, res).await else {
         return;
     };
 
@@ -1007,6 +1076,31 @@ pub async fn mesh_compute_run_shard(req: &mut Request, depot: &mut Depot, res: &
     let started = Instant::now();
     #[cfg(feature = "exec-wasm")]
     {
+        let lease_wl_id = format!(
+            "wasm-shard:{}:{}:{}",
+            job_id,
+            shard_index,
+            uuid::Uuid::new_v4().simple()
+        );
+        let lease = match acquire_bound_compute_lease(
+            &st,
+            lease_wl_id,
+            format!("compute:wasm-shard:{}:{}", job_id, shard_index),
+            caller_kid,
+            hdr_epoch,
+            1,
+            32,
+            0,
+            1,
+        )
+        .await
+        {
+            Ok(l) => l,
+            Err(e) => {
+                render_host_capacity_error(res, e);
+                return;
+            }
+        };
         let entrypoint_c = entrypoint.clone();
         let exec_res = tokio::task::spawn_blocking(move || -> Result<(i32, u64)> {
             let mut cfg = wasmtime::Config::new();
@@ -1049,6 +1143,7 @@ pub async fn mesh_compute_run_shard(req: &mut Request, depot: &mut Depot, res: &
             Ok((output, consumed))
         })
         .await;
+        let _ = lease.release().await;
 
         match exec_res {
             Ok(Ok((output, fuel_consumed))) => {
@@ -1075,7 +1170,16 @@ pub async fn mesh_compute_run_shard(req: &mut Request, depot: &mut Depot, res: &
     }
     #[cfg(not(feature = "exec-wasm"))]
     {
-        let _ = (job_id, shard_index, input, entrypoint, wasm_bytes, started);
+        let _ = (
+            caller_kid,
+            hdr_epoch,
+            job_id,
+            shard_index,
+            input,
+            entrypoint,
+            wasm_bytes,
+            started,
+        );
         res.status_code(StatusCode::NOT_IMPLEMENTED);
         res.render(Json(serde_json::json!({
             "error": format!("Node '{}' was compiled without `exec-wasm`", st.node_id)
@@ -1086,7 +1190,8 @@ pub async fn mesh_compute_run_shard(req: &mut Request, depot: &mut Depot, res: &
 #[handler]
 pub async fn mesh_compute_infer(req: &mut Request, depot: &mut Depot, res: &mut Response) {
     let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
-    let Some((_caller_kid, raw_body)) = authenticate_node_peer(req, &st, false, res).await else {
+    let hdr_epoch = parse_header_u64(req, "x-nexus-fencing-epoch");
+    let Some((caller_kid, raw_body)) = authenticate_node_peer(req, &st, false, res).await else {
         return;
     };
     let payload: MeshInferRequest = match serde_json::from_slice(&raw_body) {
@@ -1103,6 +1208,25 @@ pub async fn mesh_compute_infer(req: &mut Request, depot: &mut Depot, res: &mut 
             "error": format!("Node '{}' has no --inference-endpoint configured", st.node_id)
         })));
         return;
+    };
+    let infer_lease = match acquire_bound_compute_lease(
+        &st,
+        format!("infer:{}:{}", payload.job_id, uuid::Uuid::new_v4().simple()),
+        format!("compute:infer:{}", payload.job_id),
+        caller_kid,
+        hdr_epoch,
+        1,
+        64,
+        0,
+        0,
+    )
+    .await
+    {
+        Ok(l) => l,
+        Err(e) => {
+            render_host_capacity_error(res, e);
+            return;
+        }
     };
 
     let fmt = payload
@@ -1159,8 +1283,12 @@ pub async fn mesh_compute_infer(req: &mut Request, depot: &mut Depot, res: &mut 
     )
     .await
     {
-        Ok(r) => r,
+        Ok(r) => {
+            let _ = infer_lease.release().await;
+            r
+        }
         Err(e) => {
+            let _ = infer_lease.release().await;
             res.status_code(StatusCode::BAD_GATEWAY);
             res.render(Json(serde_json::json!({
                 "error": format!("Upstream inference provider '{}' failed: {}", endpoint, e)
@@ -1532,9 +1660,36 @@ pub async fn mesh_compute_run_stage(req: &mut Request, depot: &mut Depot, res: &
         .get("x-nexus-stage-hw")
         .and_then(|v| v.to_str().ok())
         .is_some_and(|h| h.eq_ignore_ascii_case("gpu"));
+    let hdr_epoch = parse_header_u64(req, "x-nexus-fencing-epoch");
+    let hdr_vram_mb = parse_header_u64(req, "x-nexus-min-vram-mb").unwrap_or(0);
 
-    let Some((_caller, raw_body)) = authenticate_node_peer(req, &st, true, res).await else {
+    let Some((caller, raw_body)) = authenticate_node_peer(req, &st, true, res).await else {
         return;
+    };
+
+    let stage_lease = match acquire_bound_compute_lease(
+        &st,
+        format!(
+            "stage:{}:{}:{}",
+            job_id,
+            stage_id,
+            uuid::Uuid::new_v4().simple()
+        ),
+        format!("compute:stage:{}:{}", job_id, stage_id),
+        caller,
+        hdr_epoch,
+        req_cpu.max(1),
+        req_ram.max(1),
+        if wants_gpu { hdr_vram_mb } else { 0 },
+        0,
+    )
+    .await
+    {
+        Ok(l) => l,
+        Err(e) => {
+            render_host_capacity_error(res, e);
+            return;
+        }
     };
 
     let started = Instant::now();
@@ -1551,8 +1706,12 @@ pub async fn mesh_compute_run_stage(req: &mut Request, depot: &mut Depot, res: &
     );
 
     let output = match execute_binary_stage_op(&op, param.as_deref(), &raw_body) {
-        Ok(o) => o,
+        Ok(o) => {
+            let _ = stage_lease.release().await;
+            o
+        }
         Err(e) => {
+            let _ = stage_lease.release().await;
             res.status_code(StatusCode::BAD_REQUEST);
             res.render(Json(serde_json::json!({ "error": e.to_string() })));
             return;
@@ -1670,6 +1829,7 @@ async fn handle_distributed_pipeline(
         for (entry, cap, _score) in candidates {
             attempts += 1;
             let url = st.peer_api_url(&entry.api_addr);
+            let raft_term = st.openraft.raft.metrics().borrow().current_term.max(1);
             let mut hdrs = vec![
                 ("X-Nexus-Stage-Op".to_string(), stage.operation.clone()),
                 ("X-Nexus-Job-Id".to_string(), job_id.clone()),
@@ -1677,6 +1837,8 @@ async fn handle_distributed_pipeline(
                 ("X-Nexus-Stage-Cpu".to_string(), stage.min_cpu.max(1).to_string()),
                 ("X-Nexus-Stage-Ram".to_string(), stage.min_ram_mb.to_string()),
                 ("X-Nexus-Stage-Hw".to_string(), hw.clone()),
+                ("X-Nexus-Fencing-Epoch".to_string(), raft_term.to_string()),
+                ("X-Nexus-Min-Vram-Mb".to_string(), stage.min_vram_mb.to_string()),
             ];
             if let Some(ref p) = stage.param {
                 hdrs.push(("X-Nexus-Stage-Param".to_string(), p.clone()));
@@ -2034,7 +2196,15 @@ pub async fn api_compute_gpu_adapters(req: &mut Request, depot: &mut Depot, res:
 #[handler]
 pub async fn mesh_compute_gpu_run(req: &mut Request, depot: &mut Depot, res: &mut Response) {
     let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
-    let Some((_, raw_body)) = authenticate_node_peer(req, &st, true, res).await else {
+    let hdr_epoch = parse_header_u64(req, "x-nexus-fencing-epoch");
+    let hdr_vram_mb = parse_header_u64(req, "x-nexus-min-vram-mb").unwrap_or(0);
+    let hdr_job_id = req
+        .headers()
+        .get("x-nexus-job-id")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("gpu-run")
+        .to_string();
+    let Some((caller_kid, raw_body)) = authenticate_node_peer(req, &st, true, res).await else {
         return;
     };
     let dispatch = match crate::compute::gpu_compute::decode_nxgp_request(Bytes::from(raw_body)) {
@@ -2045,7 +2215,28 @@ pub async fn mesh_compute_gpu_run(req: &mut Request, depot: &mut Depot, res: &mu
             return;
         }
     };
-    match crate::compute::gpu_compute::execute_wgsl_compute(dispatch).await {
+    let gpu_lease = match acquire_bound_compute_lease(
+        &st,
+        format!("gpu:{}:{}", hdr_job_id, uuid::Uuid::new_v4().simple()),
+        format!("compute:gpu:{}", hdr_job_id),
+        caller_kid,
+        hdr_epoch,
+        1,
+        64,
+        hdr_vram_mb,
+        0,
+    )
+    .await
+    {
+        Ok(l) => l,
+        Err(e) => {
+            render_host_capacity_error(res, e);
+            return;
+        }
+    };
+    let exec_res = crate::compute::gpu_compute::execute_wgsl_compute(dispatch).await;
+    let _ = gpu_lease.release().await;
+    match exec_res {
         Ok(result) => {
             let encoded = crate::compute::gpu_compute::encode_nxgp_response(&result);
             res.headers_mut().insert(
@@ -2166,6 +2357,12 @@ pub async fn api_compute_gpu_run(req: &mut Request, depot: &mut Depot, res: &mut
 
     let node_kid = st.current_node_key_id();
     let node_sk = st.current_privkey();
+    let raft_term = st.openraft.raft.metrics().borrow().current_term.max(1);
+    let gpu_fwd_hdrs = vec![
+        ("X-Nexus-Job-Id".to_string(), job_id.clone()),
+        ("X-Nexus-Fencing-Epoch".to_string(), raft_term.to_string()),
+        ("X-Nexus-Min-Vram-Mb".to_string(), payload.min_vram_mb.to_string()),
+    ];
     let mut last_err = String::from("No eligible GPU compute node available");
     let mut executed_outcome: Option<(
         String,
@@ -2175,13 +2372,35 @@ pub async fn api_compute_gpu_run(req: &mut Request, depot: &mut Depot, res: &mut
 
     for (entry, cap, _) in &ranked {
         if entry.node_id == st.node_id {
-            match crate::compute::gpu_compute::execute_wgsl_compute(dispatch.clone()).await {
-                Ok(r) => {
-                    executed_outcome = Some((st.node_id.clone(), Some(cap.clone()), r));
-                    break;
+            match acquire_bound_compute_lease(
+                &st,
+                format!("gpu-local:{}:{}", job_id, uuid::Uuid::new_v4().simple()),
+                format!("compute:gpu:{}", job_id),
+                auth.key_id.clone(),
+                Some(raft_term),
+                1,
+                64,
+                payload.min_vram_mb,
+                0,
+            )
+            .await
+            {
+                Ok(lease) => {
+                    let exec_res =
+                        crate::compute::gpu_compute::execute_wgsl_compute(dispatch.clone()).await;
+                    let _ = lease.release().await;
+                    match exec_res {
+                        Ok(r) => {
+                            executed_outcome = Some((st.node_id.clone(), Some(cap.clone()), r));
+                            break;
+                        }
+                        Err(e) => {
+                            last_err = format!("local {} error: {}", st.node_id, e);
+                        }
+                    }
                 }
                 Err(e) => {
-                    last_err = format!("local {} error: {}", st.node_id, e);
+                    last_err = format!("local {} capacity denied: {}", st.node_id, e);
                 }
             }
         } else {
@@ -2192,7 +2411,7 @@ pub async fn api_compute_gpu_run(req: &mut Request, depot: &mut Depot, res: &mut
                 "/mesh/v1/compute/gpu/run",
                 Some("application/octet-stream"),
                 &nxgp_req_bytes,
-                &[],
+                &gpu_fwd_hdrs,
                 &node_kid,
                 &node_sk,
                 st.tls_client.as_ref(),
@@ -2231,12 +2450,33 @@ pub async fn api_compute_gpu_run(req: &mut Request, depot: &mut Depot, res: &mut
         && payload.target_node_id.is_none()
         && !payload.exclude_nodes.iter().any(|n| n == &st.node_id)
     {
-        match crate::compute::gpu_compute::execute_wgsl_compute(dispatch).await {
-            Ok(r) => {
-                executed_outcome = Some((st.node_id.clone(), None, r));
+        match acquire_bound_compute_lease(
+            &st,
+            format!("gpu-fallback:{}:{}", job_id, uuid::Uuid::new_v4().simple()),
+            format!("compute:gpu:{}", job_id),
+            auth.key_id.clone(),
+            Some(raft_term),
+            1,
+            64,
+            payload.min_vram_mb,
+            0,
+        )
+        .await
+        {
+            Ok(lease) => {
+                let exec_res = crate::compute::gpu_compute::execute_wgsl_compute(dispatch).await;
+                let _ = lease.release().await;
+                match exec_res {
+                    Ok(r) => {
+                        executed_outcome = Some((st.node_id.clone(), None, r));
+                    }
+                    Err(e) => {
+                        last_err = format!("local {} error: {}", st.node_id, e);
+                    }
+                }
             }
             Err(e) => {
-                last_err = format!("local {} error: {}", st.node_id, e);
+                last_err = format!("local {} capacity denied: {}", st.node_id, e);
             }
         }
     }
@@ -2458,6 +2698,9 @@ pub async fn api_compute_gpu_map(req: &mut Request, depot: &mut Depot, res: &mut
         let wg = payload.workgroups_per_shard;
         let allow_fb = payload.allow_fallback_adapter;
         let retry_safe = payload.retry_safe;
+        let min_vram_c = payload.min_vram_mb;
+        let jid_c = job_id.clone();
+        let auth_kid_c = auth.key_id.clone();
         let kid_c = node_kid.clone();
         let sk_c = node_sk.clone();
         futs.push(async move {
@@ -2472,6 +2715,12 @@ pub async fn api_compute_gpu_map(req: &mut Request, depot: &mut Depot, res: &mut
             let nxgp_req = crate::compute::gpu_compute::encode_nxgp_request(&dispatch)
                 .map_err(|e| (idx, format!("NXGP encode error: {}", e), Vec::new()))?;
             let max_attempts = if retry_safe { workers.len() } else { 1 };
+            let raft_term = st_c.openraft.raft.metrics().borrow().current_term.max(1);
+            let fwd_hdrs = vec![
+                ("X-Nexus-Job-Id".to_string(), format!("{}-s{}", jid_c, idx)),
+                ("X-Nexus-Fencing-Epoch".to_string(), raft_term.to_string()),
+                ("X-Nexus-Min-Vram-Mb".to_string(), min_vram_c.to_string()),
+            ];
             let mut failed_nodes = Vec::new();
             let mut last_err = String::new();
             for offset in 0..max_attempts {
@@ -2480,9 +2729,29 @@ pub async fn api_compute_gpu_map(req: &mut Request, depot: &mut Depot, res: &mut
                     std::time::Duration::from_secs(GPU_MAP_SHARD_TIMEOUT_SECS),
                     async {
                         if entry.node_id == st_c.node_id {
-                            crate::compute::gpu_compute::execute_wgsl_compute(dispatch.clone())
-                                .await
-                                .map_err(|e| format!("local {} error: {}", entry.node_id, e))
+                            let lease = acquire_bound_compute_lease(
+                                &st_c,
+                                format!(
+                                    "gpu-map:{}:{}:{}",
+                                    jid_c,
+                                    idx,
+                                    uuid::Uuid::new_v4().simple()
+                                ),
+                                format!("compute:gpu-map:{}:{}", jid_c, idx),
+                                auth_kid_c.clone(),
+                                Some(raft_term),
+                                1,
+                                64,
+                                min_vram_c,
+                                0,
+                            )
+                            .await
+                            .map_err(|e| format!("local {} capacity denied: {}", entry.node_id, e))?;
+                            let exec_res =
+                                crate::compute::gpu_compute::execute_wgsl_compute(dispatch.clone())
+                                    .await;
+                            let _ = lease.release().await;
+                            exec_res.map_err(|e| format!("local {} error: {}", entry.node_id, e))
                         } else {
                             let url = st_c.peer_api_url(&entry.api_addr);
                             match client::daemon_api_bytes_signed_tls(
@@ -2491,7 +2760,7 @@ pub async fn api_compute_gpu_map(req: &mut Request, depot: &mut Depot, res: &mut
                                 "/mesh/v1/compute/gpu/run",
                                 Some("application/octet-stream"),
                                 &nxgp_req,
-                                &[],
+                                &fwd_hdrs,
                                 &kid_c,
                                 &sk_c,
                                 st_c.tls_client.as_ref(),
@@ -2678,14 +2947,14 @@ fn default_shm_max_fuel() -> u64 {
 #[handler]
 pub async fn api_compute_wasm_shm_run(req: &mut Request, depot: &mut Depot, res: &mut Response) {
     let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
-    let Some((_auth, raw_body)) =
+    let Some((auth, raw_body)) =
         authenticate_operator(req, &st, OperatorRole::Deployer, true, res).await
     else {
         return;
     };
     #[cfg(not(feature = "runtime-wasm"))]
     {
-        let _ = raw_body;
+        let _ = (auth, raw_body);
         res.status_code(StatusCode::NOT_IMPLEMENTED);
         res.render(Json(serde_json::json!({
             "error": "Wasm shared-memory execution requires `--features exec-wasm`"
@@ -2732,13 +3001,35 @@ pub async fn api_compute_wasm_shm_run(req: &mut Request, depot: &mut Depot, res:
             Vec::new()
         };
 
-        match crate::execution::wasm::execute_wasm_shared_memory_zero_copy(
+        let shm_lease = match acquire_bound_compute_lease(
+            &st,
+            format!("wasm-shm:{}", uuid::Uuid::new_v4().simple()),
+            format!("compute:wasm-shm:{}", payload.entrypoint),
+            auth.key_id,
+            None,
+            1,
+            u64::from(payload.max_memory_mb).max(1),
+            0,
+            1,
+        )
+        .await
+        {
+            Ok(l) => l,
+            Err(e) => {
+                render_host_capacity_error(res, e);
+                return;
+            }
+        };
+
+        let run_res = crate::execution::wasm::execute_wasm_shared_memory_zero_copy(
             &wasm_bytes,
             &payload.entrypoint,
             &input_bytes,
             payload.max_memory_mb,
             payload.max_fuel,
-        ) {
+        );
+        let _ = shm_lease.release().await;
+        match run_res {
             Ok(r) => res.render(Json(serde_json::json!({
                 "ok": true,
                 "node_id": st.node_id,
@@ -2764,14 +3055,14 @@ pub async fn api_compute_wasm_shm_run(req: &mut Request, depot: &mut Depot, res:
 #[handler]
 pub async fn api_compute_wasm_shm_run_raw(req: &mut Request, depot: &mut Depot, res: &mut Response) {
     let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
-    let Some((_auth, raw_body)) =
+    let Some((auth, raw_body)) =
         authenticate_operator(req, &st, OperatorRole::Deployer, true, res).await
     else {
         return;
     };
     #[cfg(not(feature = "runtime-wasm"))]
     {
-        let _ = raw_body;
+        let _ = (auth, raw_body);
         res.status_code(StatusCode::NOT_IMPLEMENTED);
         res.render(Json(serde_json::json!({
             "error": "Wasm shared-memory execution requires `--features exec-wasm`"
@@ -2809,13 +3100,35 @@ pub async fn api_compute_wasm_shm_run_raw(req: &mut Request, depot: &mut Depot, 
             .and_then(|s| s.parse().ok())
             .unwrap_or(5_000_000);
 
-        match crate::execution::wasm::execute_wasm_shared_memory_zero_copy(
+        let shm_lease = match acquire_bound_compute_lease(
+            &st,
+            format!("wasm-shm-raw:{}", uuid::Uuid::new_v4().simple()),
+            format!("compute:wasm-shm-raw:{}", entrypoint),
+            auth.key_id,
+            None,
+            1,
+            u64::from(max_mem_mb).max(1),
+            0,
+            1,
+        )
+        .await
+        {
+            Ok(l) => l,
+            Err(e) => {
+                render_host_capacity_error(res, e);
+                return;
+            }
+        };
+
+        let run_res = crate::execution::wasm::execute_wasm_shared_memory_zero_copy(
             &raw_body[4..4 + wasm_len],
             entrypoint,
             &raw_body[4 + wasm_len..],
             max_mem_mb,
             max_fuel,
-        ) {
+        );
+        let _ = shm_lease.release().await;
+        match run_res {
             Ok(r) => {
                 res.headers_mut().insert(
                     salvo::http::header::CONTENT_TYPE,
@@ -3073,14 +3386,36 @@ pub async fn api_plugins_invoke(req: &mut Request, depot: &mut Depot, res: &mut 
             return;
         }
 
-        match st.plugins.invoke_with_host(
+        let plugin_lease = match acquire_bound_compute_lease(
+            &st,
+            format!("plugin:{}:{}", plugin_id, uuid::Uuid::new_v4().simple()),
+            format!("compute:plugin:{}", plugin_id),
+            auth.key_id.clone(),
+            None,
+            1,
+            16,
+            0,
+            1,
+        )
+        .await
+        {
+            Ok(l) => l,
+            Err(e) => {
+                render_host_capacity_error(res, e);
+                return;
+            }
+        };
+
+        let invoke_res = st.plugins.invoke_with_host(
             &plugin_id,
             &input_bytes,
             payload.required_capability.as_deref(),
             crate::execution::plugins::PluginHostContext {
                 nexus_db: Some(st.nexus_db.clone()),
             },
-        ) {
+        );
+        let _ = plugin_lease.release().await;
+        match invoke_res {
             Ok(out) => {
                 // Best-effort economic metering into OpenRaft micro-ZA ledger when running as leader
                 let econ_tx_id = format!("econ-plugin-{}-{}", plugin_id, now_ms());
