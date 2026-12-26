@@ -1732,6 +1732,85 @@ async fn api_dispatch_intents(req: &mut Request, depot: &mut Depot, res: &mut Re
     }
 }
 
+/// `GET /metrics` — Authenticated (`OperatorRole::ReadOnly`) OpenMetrics 1.0 endpoint on
+/// `NexusNodeDaemon`. Reports cumulative counters + this local node's actual OpenRaft, NexusDb WAL,
+/// `OpenRaftHostGuard`, cached local CAS storage, peer health, and WireGuard overlay gauges.
+#[handler]
+async fn api_daemon_metrics(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    if authenticate_operator(req, &st, OperatorRole::ReadOnly, false, res)
+        .await
+        .is_none()
+    {
+        return;
+    }
+
+    let m = st.openraft.raft.metrics().borrow().clone();
+    let is_leader = m.state == openraft::ServerState::Leader;
+    let voters = m.membership_config.membership().voter_ids().count() as u64;
+    let total_nodes = m.membership_config.membership().nodes().count() as u64;
+    let learners = total_nodes.saturating_sub(voters);
+    let commit_index = m.last_log_index.unwrap_or(0);
+    let applied_index = m.last_applied.map(|id| id.index).unwrap_or(0);
+    let wal_lsn = st.nexus_db.wal_head().map(|(_, lsn)| lsn).unwrap_or(0);
+    let active_holds = st
+        .host_guard
+        .read_all_holds()
+        .await
+        .map(|h| h.len() as u64)
+        .unwrap_or(0);
+    let rep_objects = st
+        .openraft
+        .state_machine
+        .read_applied_state()
+        .map(|(_, s)| s.storage_objects.len() as u64)
+        .unwrap_or(0);
+    let local_counts = st.cas.blobs().cached_storage_counts().await;
+    let configured_peers = st.all_known_nodes().len() as u64;
+    let healthy_peers = st.healthy_node_ids_sorted().len() as u64;
+    let overlay_up =
+        crate::storage::wireguard::WireGuardInterface::discover_overlay_interface(None).is_some();
+    #[cfg(feature = "net-vpn")]
+    let active_overlay_peers: u64 = st
+        .wg_tunnel
+        .read()
+        .ok()
+        .and_then(|g| g.as_ref().map(|t| t.peer_statuses().len() as u64))
+        .unwrap_or(0);
+    #[cfg(not(feature = "net-vpn"))]
+    let active_overlay_peers: u64 = 0;
+
+    let gauges = crate::observability::RuntimeMetricsGauges {
+        local_storage_buckets: Some(local_counts.bucket_count),
+        local_storage_objects: Some(local_counts.object_count),
+        local_storage_bytes: Some(local_counts.total_bytes),
+        local_storage_tombstones: Some(local_counts.tombstone_count),
+        overlay_interface_up: Some(overlay_up),
+        node_raft_term: Some(m.current_term),
+        node_raft_commit_index: Some(commit_index),
+        node_raft_applied_index: Some(applied_index),
+        node_raft_is_leader: Some(is_leader),
+        node_raft_voters: Some(voters),
+        node_raft_learners: Some(learners),
+        node_db_wal_lsn: Some(wal_lsn),
+        node_host_guard_active_holds: Some(active_holds),
+        node_replicated_storage_objects: Some(rep_objects),
+        node_peers_configured: Some(configured_peers),
+        node_peers_healthy: Some(healthy_peers),
+        node_overlay_peers_active: Some(active_overlay_peers),
+        ..Default::default()
+    };
+
+    let body = crate::observability::global_metrics().render_openmetrics(&gauges);
+    res.headers_mut().insert(
+        salvo::http::header::CONTENT_TYPE,
+        salvo::http::header::HeaderValue::from_static(
+            crate::observability::OPENMETRICS_CONTENT_TYPE,
+        ),
+    );
+    res.write_body(bytes::Bytes::from(body)).ok();
+}
+
 #[handler]
 async fn api_get_crypto_policy(req: &mut Request, depot: &mut Depot, res: &mut Response) {
     let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
@@ -3609,12 +3688,16 @@ pub fn build_daemon_router(state: Arc<DaemonState>) -> Router {
         .push(Router::with_path("/api/v1/cluster/join").post(fabric::api_cluster_join))
         .push(Router::with_path("/api/v1/cluster/members").get(fabric::api_cluster_members))
         .push(Router::with_path("/api/v1/cluster/drain").post(econ_ops::api_cluster_drain))
+        .push(Router::with_path("/metrics").get(api_daemon_metrics))
         // Slice 1: Distributed Object Storage Mesh (`/api/v1/storage/...` + S3 `/s3/...`)
+        // Static `/api/v1/storage/status` MUST precede `/api/v1/storage/{bucket}`!
+        .push(Router::with_path("/api/v1/storage/status").get(fabric::api_storage_status))
         .push(Router::with_path("/api/v1/storage/{bucket}").get(fabric::api_storage_list))
         .push(
             Router::with_path("/api/v1/storage/{bucket}/{**key}")
                 .put(fabric::api_storage_put)
                 .get(fabric::api_storage_get)
+                .head(fabric::api_storage_head)
                 .delete(fabric::api_storage_delete),
         )
         .push(Router::with_path("/s3/{bucket}").get(fabric::api_storage_list))
@@ -3622,6 +3705,7 @@ pub fn build_daemon_router(state: Arc<DaemonState>) -> Router {
             Router::with_path("/s3/{bucket}/{**key}")
                 .put(fabric::api_storage_put)
                 .get(fabric::api_storage_get)
+                .head(fabric::api_storage_head)
                 .delete(fabric::api_storage_delete),
         )
         // Native Unified Multi-Model Nexus-DB (`/api/v1/db/...` & `/sql` — ZERO separate KV store!)

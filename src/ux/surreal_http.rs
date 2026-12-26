@@ -203,6 +203,7 @@ impl Handler for SurrealSqlHandler {
                 return;
             }
         };
+        crate::observability::global_metrics().inc_db_query();
         let exec = match auth {
             Some(ctx) => self
                 .db
@@ -227,6 +228,7 @@ impl Handler for SurrealSqlHandler {
                 res.render(Json(JsonValue::Array(frames)));
             }
             Err(e) => {
+                crate::observability::global_metrics().inc_db_error();
                 res.status_code(StatusCode::BAD_REQUEST);
                 res.render(Json(json!([{
                     "time": "0Âµs",
@@ -272,6 +274,7 @@ impl Handler for SurrealHttpRpcHandler {
                 return;
             }
         };
+        crate::observability::global_metrics().inc_db_query();
         if is_cbor {
             let reply = session.handle_cbor(&payload);
             res.headers_mut().insert(
@@ -281,6 +284,9 @@ impl Handler for SurrealHttpRpcHandler {
             let _ = res.write_body(reply);
         } else {
             let reply = session.handle_json(&String::from_utf8_lossy(&payload));
+            if reply.contains("\"error\"") {
+                crate::observability::global_metrics().inc_db_error();
+            }
             res.headers_mut().insert(
                 "content-type",
                 "application/json".parse().unwrap(),

@@ -503,9 +503,14 @@ pub enum NexusRaftCommand {
     RegisterClusterNode {
         node: DynamicClusterNode,
     },
-    /// Slice 1: Replicated distributed object storage metadata commit (HRW replica map + BLAKE3 CID).
+    /// Slice 1: Replicated distributed object storage metadata commit (HRW replica map + BLAKE3 CID)
+    /// with optional consensus-atomic S3 CAS preconditions (`if_match` / `if_none_match`).
     RecordObjectMetadata {
         meta: ReplicatedObjectMeta,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        if_match: Option<String>,
+        #[serde(default)]
+        if_none_match: bool,
     },
     /// Slice 1: Replicated distributed object storage metadata delete.
     DeleteObjectMetadata {
@@ -960,6 +965,9 @@ pub struct NexusAppliedState {
     /// Slice 1: Replicated distributed object storage metadata (`"{bucket}/{key}"`).
     #[serde(default)]
     pub storage_objects: BTreeMap<String, ReplicatedObjectMeta>,
+    /// Replicated durable object deletion tombstones (`"{bucket}/{key}" -> committed_index`).
+    #[serde(default)]
+    pub storage_tombstones: BTreeMap<String, u64>,
     /// Slice 2: Replicated autonomous healing & live migration history.
     #[serde(default)]
     pub healing_events: Vec<HealingEventRecord>,
@@ -1454,10 +1462,45 @@ impl NexusAppliedState {
                     raft_node_id: node.raft_node_id,
                 }
             }
-            NexusRaftCommand::RecordObjectMetadata { meta } => {
+            NexusRaftCommand::RecordObjectMetadata {
+                meta,
+                if_match,
+                if_none_match,
+            } => {
                 let full_key = format!("{}/{}", meta.bucket, meta.key);
+                if *if_none_match && self.storage_objects.contains_key(&full_key) {
+                    return NexusRaftResponse::Rejected {
+                        reason: format!(
+                            "Precondition failed: object '{}' already exists (If-None-Match: *)",
+                            full_key
+                        ),
+                    };
+                }
+                if let Some(expected) = if_match.as_deref() {
+                    let clean = expected.trim().trim_matches('"');
+                    match self.storage_objects.get(&full_key) {
+                        None => {
+                            return NexusRaftResponse::Rejected {
+                                reason: format!(
+                                    "Precondition failed: object '{}' missing (expected ETag {})",
+                                    full_key, clean
+                                ),
+                            };
+                        }
+                        Some(cur) if cur.cid != clean => {
+                            return NexusRaftResponse::Rejected {
+                                reason: format!(
+                                    "Precondition failed: ETag mismatch for '{}' (expected {}, got {})",
+                                    full_key, clean, cur.cid
+                                ),
+                            };
+                        }
+                        Some(_) => {}
+                    }
+                }
                 let mut saved = meta.clone();
                 saved.committed_index = log_index;
+                self.storage_tombstones.remove(&full_key);
                 self.storage_objects.insert(full_key, saved);
                 NexusRaftResponse::ObjectRecorded {
                     bucket: meta.bucket.clone(),
@@ -1469,6 +1512,9 @@ impl NexusAppliedState {
             NexusRaftCommand::DeleteObjectMetadata { bucket, key } => {
                 let full_key = format!("{}/{}", bucket, key);
                 let deleted = self.storage_objects.remove(&full_key).is_some();
+                if deleted {
+                    self.storage_tombstones.insert(full_key, log_index);
+                }
                 NexusRaftResponse::ObjectDeleted {
                     bucket: bucket.clone(),
                     key: key.clone(),

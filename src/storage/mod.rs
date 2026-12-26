@@ -19,5 +19,6 @@ pub use command::{
     StorageInitCommand, StorageStatusCommand,
     StorageBucketCreateCommand, StorageBucketListCommand,
     StoragePutCommand, StorageGetCommand,
+    StorageListCommand, StorageDeleteCommand,
     StoragePeerAddCommand, StoragePeerListCommand
 };

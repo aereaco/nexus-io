@@ -22,9 +22,10 @@ echo "=== [3/8] OpenRaft Control Plane & Durable Dispatch (Workstreams B & C) ==
 cargo test --no-default-features --features "core,exec-wasm" --test workstream_b_acceptance -- --test-threads=1 --nocapture
 cargo test --no-default-features --features "core,exec-wasm" --test workstream_c_dispatch -- --test-threads=1 --nocapture
 
-echo "=== [4/9] Unified Nexus-DB, Ordered WebSocket/SSE, Sharding & Zero-Knowledge Vault (Workstreams 1, IO-B & 3) ==="
+echo "=== [4/9] Unified Nexus-DB, Ordered WebSocket/SSE, Sharding, Gateway/S3/Metrics & Vault (Workstreams 1, IO-B, IO-C & 3) ==="
 cargo test --no-default-features --features "core" --test workstream_1_nexus_db -- --nocapture
 cargo test --no-default-features --features "core,exec-wasm" --test io_b_ordered_websocket -- --test-threads=1 --nocapture
+cargo test --no-default-features --features "core,ops-shell" --test io_c_gateway_storage_metrics -- --test-threads=1 --nocapture
 cargo test --no-default-features --features "core" --test nexus_db_sharding -- --nocapture
 cargo test --no-default-features --features "core" --test workstream_3_e2ee_vault -- --nocapture
 

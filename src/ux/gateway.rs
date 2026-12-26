@@ -83,13 +83,16 @@ pub struct GatewayConfig {
     pub enable_proxy: bool,          // /proxy/* reverse proxy (requires `serve-proxy`)
     pub enable_graphql: bool,        // /graphql (requires `db-graphql`)
     pub enable_sqlite: bool,         // /v2/pipeline (requires `db-sqlite`)
-    pub enable_surreal_direct: bool, // Port 8000 (direct DB access)
+    pub enable_surreal_direct: bool, // Direct DB access listener (default 127.0.0.1:8000)
+    pub surreal_direct_bind: String, // Configurable bind address for direct Surreal RPC/SQL
     pub enable_pgwire: bool,         // Port 5432 (PostgreSQL v3 wire protocol)
     pub pgwire_port: u16,            // Default 5432
     pub enable_mysqlwire: bool,      // Port 3306 (MySQL v10 wire protocol)
     pub mysqlwire_port: u16,         // Default 3306
-    pub enable_s3_direct: bool,      // Port 3900 (S3 API)
-    pub enable_metrics: bool,        // Port 9090 (Prometheus) & /_nexus/metrics
+    pub enable_s3_direct: bool,      // Direct S3 CAS API listener (default 127.0.0.1:3900)
+    pub s3_direct_bind: String,      // Configurable bind address for direct S3 API
+    pub enable_metrics: bool,        // OpenMetrics 1.0 listener (default 127.0.0.1:9090) & /_nexus/metrics
+    pub metrics_bind: String,        // Configurable bind address for OpenMetrics listener
     pub acme_domain: Option<String>, // Domain for ACME certs
     pub acme_email: Option<String>,  // Contact email for Let's Encrypt
     pub web_root: Option<std::path::PathBuf>,
@@ -113,12 +116,15 @@ impl Default for GatewayConfig {
             enable_graphql: false,
             enable_sqlite: false,
             enable_surreal_direct: false,
+            surreal_direct_bind: "127.0.0.1:8000".to_string(),
             enable_pgwire: false,
             pgwire_port: 5432,
             enable_mysqlwire: false,
             mysqlwire_port: 3306,
             enable_s3_direct: false,
+            s3_direct_bind: "127.0.0.1:3900".to_string(),
             enable_metrics: false,
+            metrics_bind: "127.0.0.1:9090".to_string(),
             acme_domain: None,
             acme_email: None,
             web_root: None,
@@ -269,33 +275,69 @@ impl UxGateway {
             }));
         }
 
-        // Optional: Port 8000 (SurrealDB direct)
-        if self.config.enable_surreal_direct {
-            let gateway = self.clone();
+        // Pre-bind and validate ALL enabled optional listeners BEFORE spawning serve tasks so
+        // invalid config or bind errors fail startup explicitly (never silently report healthy!).
+        let surreal_direct_bound = if self.config.enable_surreal_direct {
+            let bind = validate_bind_addr(&self.config.surreal_direct_bind, "surreal_direct_bind")?;
+            let acceptor = TcpListener::new(bind.clone())
+                .try_bind()
+                .await
+                .map_err(|e| format!("Failed binding Surreal direct listener '{}': {}", bind, e))?;
+            println!("✅ SurrealDB Direct Access listening on {}", bind);
+            Some((bind, acceptor))
+        } else {
+            None
+        };
+
+        let s3_direct_bound = if self.config.enable_s3_direct {
+            let bind = validate_bind_addr(&self.config.s3_direct_bind, "s3_direct_bind")?;
+            let acceptor = TcpListener::new(bind.clone())
+                .try_bind()
+                .await
+                .map_err(|e| format!("Failed binding S3 direct listener '{}': {}", bind, e))?;
+            println!("✅ S3 Direct Access listening on {}", bind);
+            Some((bind, acceptor))
+        } else {
+            None
+        };
+
+        let metrics_bound = if self.config.enable_metrics {
+            let bind = validate_bind_addr(&self.config.metrics_bind, "metrics_bind")?;
+            let require_auth = !is_loopback_bind_addr(&bind);
+            let acceptor = TcpListener::new(bind.clone())
+                .try_bind()
+                .await
+                .map_err(|e| format!("Failed binding OpenMetrics listener '{}': {}", bind, e))?;
+            println!(
+                "✅ OpenMetrics 1.0 listening on {} (auth_required={})",
+                bind, require_auth
+            );
+            Some((bind, require_auth, acceptor))
+        } else {
+            None
+        };
+
+        // Optional: Port 8000 (SurrealDB direct — real RPC/SQL + IAM + BootRecoveryGate)
+        if let Some((_bind, acceptor)) = surreal_direct_bound {
+            let router = self.build_surreal_direct_router();
             handles.push(tokio::spawn(async move {
-                if let Err(e) = gateway.serve_surreal_direct().await {
-                    eprintln!("âŒ SurrealDB direct access error: {}", e);
-                }
+                Server::new(acceptor).serve(router).await;
             }));
         }
 
-        // Optional: Port 3900 (Garage S3 direct)
-        if self.config.enable_s3_direct {
-            let gateway = self.clone();
+        // Optional: Port 3900 (S3 direct — real CAS-backed S3ProxyHandler + IAM + BootRecoveryGate)
+        if let Some((_bind, acceptor)) = s3_direct_bound {
+            let router = self.build_s3_direct_router();
             handles.push(tokio::spawn(async move {
-                if let Err(e) = gateway.serve_s3_direct().await {
-                    eprintln!("âŒ S3 direct access error: {}", e);
-                }
+                Server::new(acceptor).serve(router).await;
             }));
         }
 
-        // Optional: Port 9090 (Metrics)
-        if self.config.enable_metrics {
-            let gateway = self.clone();
+        // Optional: Port 9090 (OpenMetrics 1.0 — loopback-only by default, IAM-authenticated if non-loopback)
+        if let Some((_bind, require_auth, acceptor)) = metrics_bound {
+            let router = self.build_metrics_router(require_auth);
             handles.push(tokio::spawn(async move {
-                if let Err(e) = gateway.serve_metrics().await {
-                    eprintln!("âŒ Metrics server error: {}", e);
-                }
+                Server::new(acceptor).serve(router).await;
             }));
         }
 
@@ -558,54 +600,119 @@ impl UxGateway {
         }
     }
 
-    /// Port 8000: Direct SurrealDB access (optional)
-    async fn serve_surreal_direct(&self) -> Result<(), Box<dyn std::error::Error>> {
-        let router = Router::new()
-            .push(Router::with_path("/rpc").post(surreal_rpc_handler));
-
-        let acceptor = TcpListener::new("0.0.0.0:8000").bind().await;
-        println!("✅ SurrealDB Direct Access listening on 0.0.0.0:8000");
-        
-        Server::new(acceptor).serve(router).await;
-
-        Ok(())
+    /// Build the direct SurrealDB RPC/SQL router (default `127.0.0.1:8000`).
+    /// Preserves public authentication endpoints (`/signin`, `/signup`, `/signout`, `/_nexus/auth/me`)
+    /// and operational probes while enforcing `BootRecoveryGateMiddleware` + `IamMiddleware` on all
+    /// database execution routes (`/rpc`, `/sql`, `/export`, `/import`).
+    pub fn build_surreal_direct_router(&self) -> Router {
+        let gate = BootRecoveryGateMiddleware {
+            storage_ready: self.storage_ready.clone(),
+        };
+        let db = self.db.clone();
+        Router::new()
+            .push(Router::with_path("/health").get(health_check))
+            .push(Router::with_path("/status").get(crate::ux::surreal_http::surreal_status))
+            .push(Router::with_path("/ready").get(ReadinessHandler {
+                storage_ready: self.storage_ready.clone(),
+            }))
+            .push(Router::with_path("/version").get(crate::ux::surreal_http::surreal_version))
+            // Public auth endpoints retain their exact existing public security semantics
+            .push(Router::with_path("/signin").post(crate::ux::surreal_http::SurrealAuthHandler {
+                db: db.clone(),
+                is_signup: false,
+            }))
+            .push(Router::with_path("/signup").post(crate::ux::surreal_http::SurrealAuthHandler {
+                db: db.clone(),
+                is_signup: true,
+            }))
+            .push(Router::with_path("/signout").post(crate::ux::surreal_http::SurrealSignoutHandler))
+            .push(
+                Router::with_path("/_nexus/auth/me")
+                    .get(crate::ux::surreal_http::AuthMeHandler { db: db.clone() }),
+            )
+            // Protected database RPC / SQL / Export / Import
+            .push(
+                Router::with_path("/rpc")
+                    .hoop(gate.clone())
+                    .hoop(crate::ux::iam::IamMiddleware::authenticated(db.clone()))
+                    .get(WebSocketHandler { db: db.clone() })
+                    .post(crate::ux::surreal_http::SurrealHttpRpcHandler { db: db.clone() }),
+            )
+            .push(
+                Router::with_path("/sql")
+                    .hoop(gate.clone())
+                    .hoop(crate::ux::iam::IamMiddleware::authenticated(db.clone()))
+                    .post(crate::ux::surreal_http::SurrealSqlHandler { db: db.clone() }),
+            )
+            .push(
+                Router::with_path("/export")
+                    .hoop(gate.clone())
+                    .hoop(crate::ux::iam::IamMiddleware::authenticated(db.clone()))
+                    .get(crate::ux::surreal_http::SurrealExportImportHandler {
+                        db: db.clone(),
+                        is_import: false,
+                    })
+                    .post(crate::ux::surreal_http::SurrealExportImportHandler {
+                        db: db.clone(),
+                        is_import: false,
+                    }),
+            )
+            .push(
+                Router::with_path("/import")
+                    .hoop(gate)
+                    .hoop(crate::ux::iam::IamMiddleware::admin(db.clone()))
+                    .post(crate::ux::surreal_http::SurrealExportImportHandler {
+                        db,
+                        is_import: true,
+                    }),
+            )
     }
 
-    /// Port 3900: Direct S3 API access (optional)
-    async fn serve_s3_direct(&self) -> Result<(), Box<dyn std::error::Error>> {
-        let router = Router::new()
-            .push(Router::with_path("<**path>")
-                .get(s3_get_handler)
-                .put(s3_put_handler)
-                .delete(s3_delete_handler)
-            );
-
-        let acceptor = TcpListener::new("0.0.0.0:3900").bind().await;
-        println!("✅ S3 Direct Access listening on 0.0.0.0:3900");
-        
-        Server::new(acceptor).serve(router).await;
-
-        Ok(())
+    /// Build the direct S3 CAS router (default `127.0.0.1:3900`) sharing the exact same
+    /// `BootRecoveryGateMiddleware`, `IamMiddleware`, and `S3ProxyHandler` as `/s3/*`.
+    pub fn build_s3_direct_router(&self) -> Router {
+        let gate = BootRecoveryGateMiddleware {
+            storage_ready: self.storage_ready.clone(),
+        };
+        let iam = crate::ux::iam::IamMiddleware::authenticated(self.db.clone());
+        let s3 = S3ProxyHandler::direct(self.garage.clone());
+        Router::new()
+            .hoop(gate)
+            .hoop(iam)
+            .get(s3.clone())
+            .push(
+                Router::with_path("{**path}")
+                    .get(s3.clone())
+                    .put(s3.clone())
+                    .delete(s3.clone())
+                    .head(s3),
+            )
     }
 
-    /// Port 9090: Prometheus metrics (optional)
-    async fn serve_metrics(&self) -> Result<(), Box<dyn std::error::Error>> {
-        let router = Router::new()
-            .get(metrics_handler);
-
-        let acceptor = TcpListener::new("127.0.0.1:9090").bind().await;
-        println!("✅ Metrics listening on 127.0.0.1:9090");
-        
-        Server::new(acceptor).serve(router).await;
-
-        Ok(())
+    /// Build the OpenMetrics 1.0 router (default `127.0.0.1:9090`).
+    /// When `require_auth` is `true` (mandatory for all non-loopback binds), attaches
+    /// `IamMiddleware::authenticated` so metrics are never exposed unauthenticated externally.
+    pub fn build_metrics_router(&self, require_auth: bool) -> Router {
+        let handler = GatewayMetricsHandler {
+            storage_ready: self.storage_ready.clone(),
+            garage: self.garage.clone(),
+            cells: self.cells.clone(),
+        };
+        let base = Router::new()
+            .get(handler.clone())
+            .push(Router::with_path("/metrics").get(handler));
+        if require_auth {
+            base.hoop(crate::ux::iam::IamMiddleware::authenticated(self.db.clone()))
+        } else {
+            base
+        }
     }
 
     /// Build the main application router.
     /// Every storage-dependent route (`/rpc`, `/sql`, `/export`, `/import`, `/key/*`, `/api/*`,
     /// `/query`, `/cells/*`, `/s3/*`, `/graphql`, `/v2/pipeline`) is guarded by
     /// `BootRecoveryGateMiddleware` (`503` until `reconcile_storage_on_boot()` succeeds).
-    fn build_main_router(&self) -> Router {
+    pub fn build_main_router(&self) -> Router {
         let gate = BootRecoveryGateMiddleware {
             storage_ready: self.storage_ready.clone(),
         };
@@ -621,7 +728,15 @@ impl UxGateway {
             .push(Router::with_path("/_nexus/capabilities").get(capabilities_handler));
 
         if self.config.enable_metrics {
-            router = router.push(Router::with_path("/_nexus/metrics").get(serve_metrics));
+            router = router.push(
+                Router::with_path("/_nexus/metrics")
+                    .hoop(crate::ux::iam::IamMiddleware::authenticated(self.db.clone()))
+                    .get(GatewayMetricsHandler {
+                        storage_ready: self.storage_ready.clone(),
+                        garage: self.garage.clone(),
+                        cells: self.cells.clone(),
+                    }),
+            );
         }
 
         // Opt-in RPC / Database / IAM Authentication surface
@@ -1136,21 +1251,28 @@ impl UxGateway {
             );
         }
 
-        // Opt-in S3 Object Storage Proxy surface
+        // Opt-in S3 Object Storage Proxy surface (`/s3` root ListBuckets + `/s3/{**path}`)
         if self.config.enable_s3 {
             let db = self.db.clone();
             let garage = self.garage.clone();
-            let s3_handler = S3ProxyHandler { garage };
+            let s3_handler = S3ProxyHandler::with_prefix(garage, Some("/s3"));
             let iam = crate::ux::iam::IamMiddleware::authenticated(db);
-            router = router.push(
-                Router::with_path("/s3/{**path}")
-                    .hoop(gate.clone())
-                    .hoop(iam)
-                    .get(s3_handler.clone())
-                    .put(s3_handler.clone())
-                    .delete(s3_handler.clone())
-                    .head(s3_handler),
-            );
+            router = router
+                .push(
+                    Router::with_path("/s3")
+                        .hoop(gate.clone())
+                        .hoop(iam.clone())
+                        .get(s3_handler.clone()),
+                )
+                .push(
+                    Router::with_path("/s3/{**path}")
+                        .hoop(gate.clone())
+                        .hoop(iam)
+                        .get(s3_handler.clone())
+                        .put(s3_handler.clone())
+                        .delete(s3_handler.clone())
+                        .head(s3_handler),
+                );
         }
 
         // Opt-in Wasmtime Cell Ingress & AppManifest Deploy surface
@@ -4334,9 +4456,107 @@ fn render_bundle_unavailable(res: &mut Response) {
     ));
 }
 
-#[handler]
-async fn serve_metrics(res: &mut Response) {
-    res.render(Json(crate::observability::global_metrics().snapshot()));
+/// Returns `true` strictly if `bind_addr` resolves to a loopback address (`127.0.0.0/8`, `::1`, or
+/// `localhost:<port>`). Non-loopback or unparseable bind strings return `false` (fail-closed!).
+pub fn is_loopback_bind_addr(bind_addr: &str) -> bool {
+    let trimmed = bind_addr.trim();
+    if let Ok(sock) = trimmed.parse::<std::net::SocketAddr>() {
+        return sock.ip().is_loopback();
+    }
+    if let Some((host, port_str)) = trimmed.rsplit_once(':') {
+        let host_clean = host.trim_matches(|c| c == '[' || c == ']');
+        if port_str.parse::<u16>().is_ok() {
+            if host_clean.eq_ignore_ascii_case("localhost") {
+                return true;
+            }
+            if let Ok(ip) = host_clean.parse::<std::net::IpAddr>() {
+                return ip.is_loopback();
+            }
+        }
+    }
+    false
+}
+
+/// Validate a configured listener bind address (`host:port` or `SocketAddr`) before binding.
+pub fn validate_bind_addr(raw: &str, field_name: &str) -> std::result::Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("Invalid {}: bind address must not be empty", field_name));
+    }
+    if trimmed.parse::<std::net::SocketAddr>().is_ok() {
+        return Ok(trimmed.to_string());
+    }
+    if let Some((host, port_str)) = trimmed.rsplit_once(':') {
+        let host_clean = host.trim_matches(|c| c == '[' || c == ']');
+        if !host_clean.is_empty() && port_str.parse::<u16>().is_ok() {
+            return Ok(trimmed.to_string());
+        }
+    }
+    Err(format!(
+        "Invalid {} '{}': expected <ip|host>:<port>",
+        field_name, trimmed
+    ))
+}
+
+/// Real OpenMetrics 1.0 + JSON metrics handler for both Port 9090 and `/_nexus/metrics`.
+/// Uses TTL-cached local CAS counts (zero per-scrape DB scans) and real atomic counters.
+#[derive(Clone)]
+struct GatewayMetricsHandler {
+    storage_ready: Arc<AtomicBool>,
+    garage: Arc<BlobBridge>,
+    cells: Arc<CellManager>,
+}
+
+#[async_trait]
+impl Handler for GatewayMetricsHandler {
+    async fn handle(
+        &self,
+        req: &mut Request,
+        _depot: &mut Depot,
+        res: &mut Response,
+        _ctrl: &mut FlowCtrl,
+    ) {
+        let storage_counts = self.garage.cached_storage_counts().await;
+        let active_cells = self.cells.list_cells().await.len() as u64;
+        let overlay_up =
+            crate::storage::wireguard::WireGuardInterface::discover_overlay_interface(None)
+                .is_some();
+
+        let gauges = crate::observability::RuntimeMetricsGauges {
+            storage_ready: Some(self.storage_ready.load(Ordering::SeqCst)),
+            local_storage_buckets: Some(storage_counts.bucket_count),
+            local_storage_objects: Some(storage_counts.object_count),
+            local_storage_bytes: Some(storage_counts.total_bytes),
+            local_storage_tombstones: Some(storage_counts.tombstone_count),
+            local_active_cells: Some(active_cells),
+            overlay_interface_up: Some(overlay_up),
+            ..Default::default()
+        };
+
+        let wants_json = req
+            .headers()
+            .get(salvo::http::header::ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .map(|a| a.contains("application/json"))
+            .unwrap_or(false);
+
+        if wants_json {
+            res.render(Json(serde_json::json!({
+                "counters": crate::observability::global_metrics().snapshot(),
+                "gauges": gauges,
+                "uptime_seconds": crate::observability::process_uptime_seconds(),
+            })));
+        } else {
+            let body = crate::observability::global_metrics().render_openmetrics(&gauges);
+            res.headers_mut().insert(
+                salvo::http::header::CONTENT_TYPE,
+                salvo::http::header::HeaderValue::from_static(
+                    crate::observability::OPENMETRICS_CONTENT_TYPE,
+                ),
+            );
+            res.write_body(bytes::Bytes::from(body)).ok();
+        }
+    }
 }
 
 #[handler]
@@ -4375,36 +4595,4 @@ async fn redirect_to_https(req: &mut Request, res: &mut Response) {
     
     res.status_code(StatusCode::MOVED_PERMANENTLY);
     res.add_header("Location", target, true).ok();
-}
-
-// Optional port handlers (stubs for now)
-
-#[handler]
-async fn surreal_rpc_handler(res: &mut Response) {
-    res.status_code(StatusCode::NOT_IMPLEMENTED);
-    res.render(Text::Plain("Direct SurrealDB RPC not yet implemented"));
-}
-
-#[handler]
-async fn s3_get_handler(res: &mut Response) {
-    res.status_code(StatusCode::NOT_IMPLEMENTED);
-    res.render(Text::Plain("Direct S3 GET not yet implemented"));
-}
-
-#[handler]
-async fn s3_put_handler(res: &mut Response) {
-    res.status_code(StatusCode::NOT_IMPLEMENTED);
-    res.render(Text::Plain("Direct S3 PUT not yet implemented"));
-}
-
-#[handler]
-async fn s3_delete_handler(res: &mut Response) {
-    res.status_code(StatusCode::NOT_IMPLEMENTED);
-    res.render(Text::Plain("Direct S3 DELETE not yet implemented"));
-}
-
-#[handler]
-async fn metrics_handler(res: &mut Response) {
-    // TODO: Integrate with prometheus crate
-    res.render(Text::Plain("# Nexus-IO Metrics\n# TODO: Implement Prometheus integration"));
 }

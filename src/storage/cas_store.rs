@@ -144,6 +144,10 @@ impl CasStore {
         Self { blobs }
     }
 
+    pub fn blobs(&self) -> &Arc<BlobBridge> {
+        &self.blobs
+    }
+
     /// Read a JSON manifest and its current CAS ETag (if present).
     pub async fn read_manifest<T: DeserializeOwned>(
         &self,

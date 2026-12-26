@@ -2081,7 +2081,10 @@ async fn async_main(args: Vec<String>, is_test: bool) -> Result<(), Box<dyn std:
     }));
 
     working_set.add_decl(Box::new(iam::GuardedCommand {
-        inner: Box::new(storage::StorageStatusCommand),
+        inner: Box::new(storage::StorageStatusCommand {
+            bridge: bridge.clone(),
+            db: db.clone(),
+        }),
         kernel: kernel.clone(),
     }));
 
@@ -2103,6 +2106,16 @@ async fn async_main(args: Vec<String>, is_test: bool) -> Result<(), Box<dyn std:
 
     working_set.add_decl(Box::new(iam::GuardedCommand {
         inner: Box::new(storage::StorageGetCommand { bridge: bridge.clone() }),
+        kernel: kernel.clone(),
+    }));
+
+    working_set.add_decl(Box::new(iam::GuardedCommand {
+        inner: Box::new(storage::StorageListCommand { bridge: bridge.clone() }),
+        kernel: kernel.clone(),
+    }));
+
+    working_set.add_decl(Box::new(iam::GuardedCommand {
+        inner: Box::new(storage::StorageDeleteCommand { bridge: bridge.clone() }),
         kernel: kernel.clone(),
     }));
     

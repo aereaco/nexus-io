@@ -70,6 +70,17 @@ impl iroh::protocol::ProtocolHandler for SharedConsensusSlot {
     }
 }
 
+/// Lightweight cached summary of local `BlobBridge` storage counts so OpenMetrics scrapes
+/// never perform an expensive `sys::object` table scan per request.
+#[derive(Debug, Clone, Copy, Default, serde::Serialize)]
+pub struct CachedLocalStorageCounts {
+    pub bucket_count: u64,
+    pub object_count: u64,
+    pub total_bytes: u64,
+    pub tombstone_count: u64,
+    pub registered_storage_nodes: u64,
+}
+
 /// Global singleton blob store (`iroh-blobs` P2P router when `p2p-storage` is enabled,
 /// or lightweight local BLAKE3 CAS directory in `profile-core`).
 struct BlobNode {
@@ -84,6 +95,11 @@ struct BlobNode {
     #[cfg(not(feature = "storage-p2p"))]
     local_dir: std::path::PathBuf,
     node_id: String,
+    /// Serializes conditional CAS metadata mutations (`If-Match` / `If-None-Match` / `DELETE`)
+    /// so concurrent callers cannot race between precondition evaluation and `sys::object` commit.
+    cas_write_lock: tokio::sync::Mutex<()>,
+    /// Short-TTL cached local storage counts (invalidated immediately on write/delete/bucket create).
+    cached_stats: std::sync::Mutex<Option<(std::time::Instant, CachedLocalStorageCounts)>>,
 }
 
 #[cfg(feature = "storage-p2p")]
@@ -141,6 +157,8 @@ async fn init_blob_node_with_consensus(
                 _router: router,
                 consensus_slot,
                 node_id,
+                cas_write_lock: tokio::sync::Mutex::new(()),
+                cached_stats: std::sync::Mutex::new(None),
             })
         };
 
@@ -152,6 +170,8 @@ async fn init_blob_node_with_consensus(
             Arc::new(BlobNode {
                 local_dir: blob_path,
                 node_id,
+                cas_write_lock: tokio::sync::Mutex::new(()),
+                cached_stats: std::sync::Mutex::new(None),
             })
         };
 
@@ -198,13 +218,46 @@ pub fn select_hrw_replicas(object_key: &str, peers: &[String], n: usize) -> Vec<
     scored.into_iter().take(n).map(|(_, p)| p.clone()).collect()
 }
 
-/// Object metadata stored in SurrealDB (`sys::object`).
-#[derive(Debug, Clone)]
+/// Object metadata stored in NexusDb (`sys::object`).
+///
+/// **ETag contract:** `etag` is the authoritative lowercase hexadecimal **BLAKE3** content digest
+/// of the object's raw bytes (not an AWS MD5 or multipart ETag). The exact same value is returned
+/// across `PUT`, `GET`, `HEAD`, and `ListObjectsV2`.
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct ObjectMeta {
     pub bucket: String,
     pub key: String,
     pub etag: String,
     pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+}
+
+/// Paginated `ListObjectsV2` result returned by `BlobBridge::list_objects_page`.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ListObjectsPage {
+    pub bucket: String,
+    pub prefix: Option<String>,
+    pub objects: Vec<ObjectMeta>,
+    pub max_keys: usize,
+    pub is_truncated: bool,
+    pub next_continuation_token: Option<String>,
+}
+
+/// Structured snapshot of local node CAS storage state (distinct from cluster-wide replication).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct LocalStorageStatusSnapshot {
+    pub local_node_id: String,
+    pub backend: String,
+    pub local_buckets: u64,
+    pub local_objects: u64,
+    pub local_total_bytes: u64,
+    pub local_tombstones: u64,
+    pub registered_storage_nodes: u64,
+    pub blob_reads: u64,
+    pub blob_writes: u64,
+    pub cas_conflicts: u64,
+    pub corrupt_reads: u64,
 }
 
 /// Error returned when a Compare-And-Swap (`If-Match` / `If-None-Match`) precondition fails.
@@ -218,6 +271,18 @@ impl std::fmt::Display for CasConflictError {
 }
 
 impl std::error::Error for CasConflictError {}
+
+/// Error returned when retrieved CAS bytes fail BLAKE3 content-integrity verification.
+#[derive(Debug)]
+pub struct BlobIntegrityError(pub String);
+
+impl std::fmt::Display for BlobIntegrityError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Blob integrity verification failed: {}", self.0)
+    }
+}
+
+impl std::error::Error for BlobIntegrityError {}
 
 /// Cross-platform Object & Blob Bridge (`s3s` + `iroh` + `iroh-blobs` + SurrealDB metadata).
 #[derive(Clone)]
@@ -276,6 +341,8 @@ impl BlobBridge {
             Arc::new(BlobNode {
                 local_dir: blob_path,
                 node_id,
+                cas_write_lock: tokio::sync::Mutex::new(()),
+                cached_stats: std::sync::Mutex::new(None),
             })
         };
         #[cfg(feature = "storage-p2p")]
@@ -305,6 +372,113 @@ impl BlobBridge {
 
     pub fn db(&self) -> &Arc<Database> {
         &self.db
+    }
+
+    pub fn backend_kind(&self) -> &'static str {
+        #[cfg(feature = "storage-p2p")]
+        {
+            "iroh-blobs+blake3-cas"
+        }
+        #[cfg(not(feature = "storage-p2p"))]
+        {
+            "local-blake3-cas"
+        }
+    }
+
+    /// Return the on-disk path of a local BLAKE3 CAS blob file when using `local-blake3-cas`.
+    pub fn local_blob_path(&self, blake3_hex: &str) -> Option<std::path::PathBuf> {
+        #[cfg(not(feature = "storage-p2p"))]
+        {
+            Some(self.node.local_dir.join(blake3_hex))
+        }
+        #[cfg(feature = "storage-p2p")]
+        {
+            let _ = blake3_hex;
+            None
+        }
+    }
+
+    fn invalidate_cached_stats(&self) {
+        if let Ok(mut g) = self.node.cached_stats.lock() {
+            *g = None;
+        }
+    }
+
+    /// Fast O(1) cached local storage counts (refreshed lazily at most once every 5 seconds or
+    /// invalidated immediately on local bucket/object mutation). Suitable for OpenMetrics scrapes.
+    pub async fn cached_storage_counts(&self) -> CachedLocalStorageCounts {
+        const TTL: std::time::Duration = std::time::Duration::from_secs(5);
+        if let Ok(g) = self.node.cached_stats.lock() {
+            if let Some((at, counts)) = *g {
+                if at.elapsed() < TTL {
+                    return counts;
+                }
+            }
+        }
+        let fresh = self.compute_local_storage_counts().await.unwrap_or_default();
+        if let Ok(mut g) = self.node.cached_stats.lock() {
+            *g = Some((std::time::Instant::now(), fresh));
+        }
+        fresh
+    }
+
+    async fn compute_local_storage_counts(&self) -> Result<CachedLocalStorageCounts> {
+        let client = self.system_db().await?;
+        let mut b_resp = client.query("SELECT name FROM `sys::bucket`").await?;
+        let b_rows: Vec<HashMap<String, serde_json::Value>> = b_resp.take(0).unwrap_or_default();
+
+        let mut o_resp = client
+            .query("SELECT size, deleted FROM `sys::object`")
+            .await?;
+        let o_rows: Vec<HashMap<String, serde_json::Value>> = o_resp.take(0).unwrap_or_default();
+
+        let mut n_resp = client
+            .query("SELECT pubkey FROM `sys::node` WHERE status = 'active'")
+            .await?;
+        let n_rows: Vec<HashMap<String, serde_json::Value>> = n_resp.take(0).unwrap_or_default();
+
+        let mut object_count = 0u64;
+        let mut total_bytes = 0u64;
+        let mut tombstone_count = 0u64;
+        for row in o_rows {
+            if row.get("deleted").and_then(|v| v.as_bool()).unwrap_or(false) {
+                tombstone_count += 1;
+            } else {
+                object_count += 1;
+                total_bytes = total_bytes
+                    .saturating_add(row.get("size").and_then(|v| v.as_u64()).unwrap_or(0));
+            }
+        }
+
+        Ok(CachedLocalStorageCounts {
+            bucket_count: b_rows.len() as u64,
+            object_count,
+            total_bytes,
+            tombstone_count,
+            registered_storage_nodes: n_rows.len() as u64,
+        })
+    }
+
+    /// Return a live, uncached structured snapshot of this node's local CAS storage state.
+    pub async fn storage_status(&self) -> Result<LocalStorageStatusSnapshot> {
+        let counts = self.compute_local_storage_counts().await?;
+        if let Ok(mut g) = self.node.cached_stats.lock() {
+            *g = Some((std::time::Instant::now(), counts));
+        }
+        let snap = crate::observability::global_metrics().snapshot();
+        Ok(LocalStorageStatusSnapshot {
+            local_node_id: self.node.node_id.clone(),
+            backend: self.backend_kind().to_string(),
+            local_buckets: counts.bucket_count,
+            local_objects: counts.object_count,
+            local_total_bytes: counts.total_bytes,
+            local_tombstones: counts.tombstone_count,
+            registered_storage_nodes: counts.registered_storage_nodes,
+            blob_reads: snap.blob_reads,
+            blob_writes: snap.blob_writes,
+            cas_conflicts: snap.blob_cas_conflicts,
+            corrupt_reads: snap.blob_corrupt_reads,
+        })
     }
 
     /// Always pin `BlobBridge` metadata operations to the `pinned` `nexus::system` scope
@@ -417,6 +591,7 @@ impl BlobBridge {
             .await?;
 
         response.check()?;
+        self.invalidate_cached_stats();
         println!("✅ Bucket '{}' created (s3s + iroh-blobs)", name);
         Ok(())
     }
@@ -457,7 +632,7 @@ impl BlobBridge {
     }
 
     /// Put object with optional S3 Compare-And-Swap (`If-Match` / `If-None-Match: "*"`) semantics.
-    /// Returns the `blake3` ETag hex string.
+    /// Returns the authoritative lowercase hexadecimal **BLAKE3** ETag string.
     pub async fn put_object_cas(
         &self,
         bucket: &str,
@@ -466,33 +641,24 @@ impl BlobBridge {
         if_match: Option<&str>,
         if_none_match: bool,
     ) -> Result<String> {
-        if if_match.is_some() || if_none_match {
-            let existing = self.head_object(bucket, key).await?;
-            match (existing, if_match, if_none_match) {
-                (Some(_), _, true) => {
-                    return Err(CasConflictError("Object already exists (If-None-Match: *)".into()).into());
-                }
-                (None, Some(expected), _) => {
-                    return Err(CasConflictError(format!(
-                        "Object missing; expected ETag {}",
-                        expected
-                    ))
-                    .into());
-                }
-                (Some(meta), Some(expected), _) => {
-                    let clean = expected.trim_matches('"');
-                    if meta.etag != clean {
-                        return Err(CasConflictError(format!(
-                            "ETag mismatch: expected {}, got {}",
-                            clean, meta.etag
-                        ))
-                        .into());
-                    }
-                }
-                _ => {}
-            }
-        }
+        self.put_object_cas_with_content_type(bucket, key, value, None, if_match, if_none_match)
+            .await
+    }
 
+    /// Atomically evaluate optional CAS preconditions (`If-Match` / `If-None-Match: "*"`), persist
+    /// the BLAKE3 content-addressed blob, and commit `sys::object` metadata (including `content_type`)
+    /// under `cas_write_lock` so concurrent conditional writers cannot race.
+    pub async fn put_object_cas_with_content_type(
+        &self,
+        bucket: &str,
+        key: &str,
+        value: Bytes,
+        content_type: Option<&str>,
+        if_match: Option<&str>,
+        if_none_match: bool,
+    ) -> Result<String> {
+        // Compute BLAKE3 digest & persist immutable CAS bytes before acquiring the metadata CAS lock
+        // (immutable content-addressed blob writes are idempotent and lock-free!).
         let len = value.len() as u64;
         #[cfg(feature = "storage-p2p")]
         let hash_hex = {
@@ -509,9 +675,48 @@ impl BlobBridge {
             hex
         };
 
+        // Hold `cas_write_lock` across precondition check AND `sys::object` commit for atomic CAS!
+        let _cas_guard = self.node.cas_write_lock.lock().await;
+        if if_match.is_some() || if_none_match {
+            let existing = self.head_object(bucket, key).await?;
+            match (existing, if_match, if_none_match) {
+                (Some(_), _, true) => {
+                    crate::observability::global_metrics().inc_cas_conflict();
+                    return Err(
+                        CasConflictError("Object already exists (If-None-Match: *)".into()).into(),
+                    );
+                }
+                (None, Some(expected), _) => {
+                    crate::observability::global_metrics().inc_cas_conflict();
+                    return Err(CasConflictError(format!(
+                        "Object missing; expected ETag {}",
+                        expected
+                    ))
+                    .into());
+                }
+                (Some(meta), Some(expected), _) => {
+                    let clean = expected.trim().trim_matches('"');
+                    if meta.etag != clean {
+                        crate::observability::global_metrics().inc_cas_conflict();
+                        return Err(CasConflictError(format!(
+                            "ETag mismatch: expected {}, got {}",
+                            clean, meta.etag
+                        ))
+                        .into());
+                    }
+                }
+                _ => {}
+            }
+        }
+
         let obj_id = format!("{}/{}", bucket, key);
+        let ct = content_type
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("application/octet-stream")
+            .to_string();
         let client = self.system_db().await?;
-        let query = "UPSERT type::record('sys::object', $id) SET bucket = $bucket, key = $key, blake3 = $hash, etag = $hash, size = $size, deleted = false, updated_at = time::now()";
+        let query = "UPSERT type::record('sys::object', $id) SET bucket = $bucket, key = $key, blake3 = $hash, etag = $hash, size = $size, content_type = $ct, deleted = false, updated_at = time::now()";
         let response = client
             .query(query)
             .bind(("id", obj_id))
@@ -519,18 +724,21 @@ impl BlobBridge {
             .bind(("key", key.to_string()))
             .bind(("hash", hash_hex.clone()))
             .bind(("size", len))
+            .bind(("ct", ct))
             .await?;
         response.check()?;
 
+        crate::observability::global_metrics().inc_blob_write();
+        self.invalidate_cached_stats();
         Ok(hash_hex)
     }
 
-    /// Head object - retrieve metadata (`ETag`, `size`) without reading bytes.
+    /// Head object - retrieve metadata (`ETag`, `size`, `content_type`) without reading bytes.
     pub async fn head_object(&self, bucket: &str, key: &str) -> Result<Option<ObjectMeta>> {
         let obj_id = format!("{}/{}", bucket, key);
         let client = self.system_db().await?;
         let mut response = client
-            .query("SELECT blake3, size, deleted FROM type::record('sys::object', $id)")
+            .query("SELECT blake3, size, content_type, deleted FROM type::record('sys::object', $id)")
             .bind(("id", obj_id))
             .await?;
 
@@ -547,25 +755,30 @@ impl BlobBridge {
             return Ok(None);
         };
         let size = row.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+        let content_type = row
+            .get("content_type")
+            .and_then(|v| v.as_str())
+            .map(String::from);
 
         Ok(Some(ObjectMeta {
             bucket: bucket.to_string(),
             key: key.to_string(),
             etag,
             size,
+            content_type,
         }))
     }
 
-    /// List non-deleted objects in a bucket matching an optional prefix.
+    /// List non-deleted objects in a bucket matching an optional prefix (deterministically sorted by key).
     pub async fn list_objects(&self, bucket: &str, prefix: Option<&str>) -> Result<Vec<ObjectMeta>> {
         let client = self.system_db().await?;
         let mut response = client
-            .query("SELECT key, blake3, size FROM `sys::object` WHERE bucket = $bucket AND deleted != true")
+            .query("SELECT key, blake3, size, content_type FROM `sys::object` WHERE bucket = $bucket AND deleted != true")
             .bind(("bucket", bucket.to_string()))
             .await?;
         let rows: Vec<HashMap<String, serde_json::Value>> = response.take(0)?;
 
-        let out = rows
+        let mut out: Vec<ObjectMeta> = rows
             .into_iter()
             .filter_map(|row| {
                 let key = row.get("key")?.as_str()?.to_string();
@@ -576,45 +789,120 @@ impl BlobBridge {
                 }
                 let etag = row.get("blake3")?.as_str()?.to_string();
                 let size = row.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+                let content_type = row
+                    .get("content_type")
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
                 Some(ObjectMeta {
                     bucket: bucket.to_string(),
                     key,
                     etag,
                     size,
+                    content_type,
                 })
             })
             .collect();
-
+        out.sort_by(|a, b| a.key.cmp(&b.key));
         Ok(out)
     }
 
-    /// Get object - zero-copy read (`bytes::Bytes`) from `iroh-blobs` or local BLAKE3 CAS.
-    pub async fn get_object(&self, bucket: &str, key: &str) -> Result<Option<Bytes>> {
+    /// Paginated `ListObjectsV2` query over non-deleted objects in `bucket`.
+    /// Keys are returned in deterministic lexicographical order; `continuation_token` is the
+    /// exclusive lower-bound key from the previous page (`key > token`).
+    pub async fn list_objects_page(
+        &self,
+        bucket: &str,
+        prefix: Option<&str>,
+        max_keys: usize,
+        continuation_token: Option<&str>,
+    ) -> Result<ListObjectsPage> {
+        let bounded_max = max_keys.clamp(1, 1000);
+        let all = self.list_objects(bucket, prefix).await?;
+        let filtered: Vec<ObjectMeta> = match continuation_token.filter(|t| !t.is_empty()) {
+            Some(tok) => all.into_iter().filter(|m| m.key.as_str() > tok).collect(),
+            None => all,
+        };
+        let is_truncated = filtered.len() > bounded_max;
+        let page: Vec<ObjectMeta> = filtered.into_iter().take(bounded_max).collect();
+        let next_continuation_token = if is_truncated {
+            page.last().map(|m| m.key.clone())
+        } else {
+            None
+        };
+        Ok(ListObjectsPage {
+            bucket: bucket.to_string(),
+            prefix: prefix.map(String::from),
+            objects: page,
+            max_keys: bounded_max,
+            is_truncated,
+            next_continuation_token,
+        })
+    }
+
+    /// Get object AND metadata in one lookup with mandatory **BLAKE3 integrity verification**.
+    /// Preserves zero-copy `Bytes` ownership and fails closed with `BlobIntegrityError` (and
+    /// increments `blob_corrupt_reads`) if on-disk bytes do not match the authoritative digest.
+    pub async fn get_object_verified_with_meta(
+        &self,
+        bucket: &str,
+        key: &str,
+    ) -> Result<Option<(Bytes, ObjectMeta)>> {
         let Some(meta) = self.head_object(bucket, key).await? else {
             return Ok(None);
         };
+        crate::observability::global_metrics().inc_blob_read();
 
         #[cfg(feature = "storage-p2p")]
-        {
+        let data: Bytes = {
             let hash: BlobHash = meta
                 .etag
                 .parse()
-                .map_err(|e| anyhow::anyhow!("Invalid BLAKE3 hash '{}': {:?}", meta.etag, e))?;
-
-            let data = self.node.store.blobs().get_bytes(hash).await?;
-            Ok(Some(data))
-        }
+                .map_err(|e| BlobIntegrityError(format!("Invalid BLAKE3 hash '{}': {:?}", meta.etag, e)))?;
+            self.node.store.blobs().get_bytes(hash).await?
+        };
 
         #[cfg(not(feature = "storage-p2p"))]
-        {
+        let data: Bytes = {
             let path = self.node.local_dir.join(&meta.etag);
-            let raw = tokio::fs::read(&path).await?;
-            Ok(Some(Bytes::from(raw)))
+            let raw = tokio::fs::read(&path).await.map_err(|e| {
+                crate::observability::global_metrics().inc_corrupt_read();
+                BlobIntegrityError(format!(
+                    "CAS blob missing or unreadable for '{}/{}' (expected {}): {}",
+                    bucket, key, meta.etag, e
+                ))
+            })?;
+            Bytes::from(raw)
+        };
+
+        let actual_hex = blake3::hash(&data).to_hex().to_string();
+        if actual_hex != meta.etag {
+            crate::observability::global_metrics().inc_corrupt_read();
+            return Err(BlobIntegrityError(format!(
+                "BLAKE3 digest mismatch for '{}/{}': expected {}, computed {}",
+                bucket, key, meta.etag, actual_hex
+            ))
+            .into());
         }
+
+        Ok(Some((data, meta)))
     }
 
-    /// Delete object - mark tombstone in SurrealDB metadata.
-    pub async fn delete_object(&self, bucket: &str, key: &str) -> Result<()> {
+    /// Get object - verified zero-copy read (`bytes::Bytes`) from `iroh-blobs` or local BLAKE3 CAS.
+    pub async fn get_object(&self, bucket: &str, key: &str) -> Result<Option<Bytes>> {
+        Ok(self
+            .get_object_verified_with_meta(bucket, key)
+            .await?
+            .map(|(data, _)| data))
+    }
+
+    /// Delete object under `cas_write_lock` — durably marks tombstone (`deleted = true`) in
+    /// `nexus::system` and returns `true` if a live object was tombstoned.
+    pub async fn delete_object_checked(&self, bucket: &str, key: &str) -> Result<bool> {
+        let _cas_guard = self.node.cas_write_lock.lock().await;
+        let existed = self.head_object(bucket, key).await?.is_some();
+        if !existed {
+            return Ok(false);
+        }
         let obj_id = format!("{}/{}", bucket, key);
         let client = self.system_db().await?;
         let response = client
@@ -622,6 +910,13 @@ impl BlobBridge {
             .bind(("id", obj_id))
             .await?;
         response.check()?;
+        self.invalidate_cached_stats();
+        Ok(true)
+    }
+
+    /// Delete object - mark durable tombstone in `nexus::system` metadata.
+    pub async fn delete_object(&self, bucket: &str, key: &str) -> Result<()> {
+        let _ = self.delete_object_checked(bucket, key).await?;
         Ok(())
     }
 }
@@ -853,6 +1148,122 @@ mod tests {
 
         bridge.delete_object("cells", "doc-1").await.unwrap();
         assert!(bridge.get_object("cells", "doc-1").await.unwrap().is_none());
+                }));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn blob_bridge_atomic_concurrent_cas_pagination_and_integrity() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .thread_stack_size(16 * 1024 * 1024)
+                    .build()
+                    .unwrap();
+                rt.block_on(Box::pin(async {
+                    let dir = std::env::temp_dir().join(format!(
+                        "nexus-bb-1b-{}",
+                        uuid::Uuid::new_v4().simple()
+                    ));
+                    std::fs::create_dir_all(&dir).unwrap();
+                    let db = Arc::new(Database::open_mem());
+                    let bridge = Arc::new(BlobBridge::new_in(db, &dir).await.unwrap());
+                    bridge.create_bucket("assets").await.unwrap();
+
+                    // 1. Concurrent If-None-Match: * race -> strictly ONE winner!
+                    let mut handles = Vec::new();
+                    for i in 0..8usize {
+                        let b = bridge.clone();
+                        handles.push(tokio::spawn(async move {
+                            b.put_object_cas_with_content_type(
+                                "assets",
+                                "singleton.txt",
+                                Bytes::from(format!("writer-{}", i)),
+                                Some("text/plain"),
+                                None,
+                                true,
+                            )
+                            .await
+                        }));
+                    }
+                    let mut winners = 0usize;
+                    let mut conflicts = 0usize;
+                    for h in handles {
+                        match h.await.unwrap() {
+                            Ok(_) => winners += 1,
+                            Err(e) if e.downcast_ref::<CasConflictError>().is_some() => conflicts += 1,
+                            Err(e) => panic!("Unexpected CAS error: {}", e),
+                        }
+                    }
+                    assert_eq!(winners, 1, "Exactly one concurrent If-None-Match:* writer must succeed");
+                    assert_eq!(conflicts, 7, "All 7 losing concurrent writers must get CasConflictError");
+
+                    // 2. Content-type persistence + verified read
+                    let (bytes, meta) = bridge
+                        .get_object_verified_with_meta("assets", "singleton.txt")
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(meta.content_type.as_deref(), Some("text/plain"));
+                    assert_eq!(blake3::hash(&bytes).to_hex().to_string(), meta.etag);
+
+                    // 3. ListObjectsV2 pagination across 5 objects with max_keys=2
+                    for k in ["p/a", "p/b", "p/c", "p/d", "p/e"] {
+                        bridge
+                            .put_object("assets", k, Bytes::from(k.as_bytes().to_vec()))
+                            .await
+                            .unwrap();
+                    }
+                    let p1 = bridge.list_objects_page("assets", Some("p/"), 2, None).await.unwrap();
+                    assert_eq!(p1.objects.len(), 2);
+                    assert_eq!(p1.objects[0].key, "p/a");
+                    assert_eq!(p1.objects[1].key, "p/b");
+                    assert!(p1.is_truncated);
+                    let p2 = bridge
+                        .list_objects_page("assets", Some("p/"), 2, p1.next_continuation_token.as_deref())
+                        .await
+                        .unwrap();
+                    assert_eq!(p2.objects.len(), 2);
+                    assert_eq!(p2.objects[0].key, "p/c");
+                    assert_eq!(p2.objects[1].key, "p/d");
+                    assert!(p2.is_truncated);
+                    let p3 = bridge
+                        .list_objects_page("assets", Some("p/"), 2, p2.next_continuation_token.as_deref())
+                        .await
+                        .unwrap();
+                    assert_eq!(p3.objects.len(), 1);
+                    assert_eq!(p3.objects[0].key, "p/e");
+                    assert!(!p3.is_truncated);
+                    assert!(p3.next_continuation_token.is_none());
+
+                    // 4. On-disk corruption MUST fail closed with BlobIntegrityError (never return corrupt bytes!)
+                    if let Some(blob_path) = bridge.local_blob_path(&meta.etag) {
+                        std::fs::write(&blob_path, b"corrupted-disk-bytes!").unwrap();
+                        let err = bridge
+                            .get_object_verified_with_meta("assets", "singleton.txt")
+                            .await
+                            .unwrap_err();
+                        assert!(
+                            err.downcast_ref::<BlobIntegrityError>().is_some(),
+                            "Expected BlobIntegrityError on corrupt CAS blob, got: {}",
+                            err
+                        );
+                    }
+
+                    // 5. Storage status reflects live buckets, objects, and tombstones
+                    assert!(bridge.delete_object_checked("assets", "p/e").await.unwrap());
+                    assert!(!bridge.delete_object_checked("assets", "p/e").await.unwrap());
+                    let st = bridge.storage_status().await.unwrap();
+                    assert!(st.local_buckets >= 1);
+                    assert_eq!(st.local_objects, 5); // singleton + p/a..p/d
+                    assert_eq!(st.local_tombstones, 1);
+
+                    let _ = std::fs::remove_dir_all(&dir);
                 }));
             })
             .unwrap()

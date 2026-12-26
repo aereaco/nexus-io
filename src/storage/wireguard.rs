@@ -1050,6 +1050,137 @@ pub fn save_overlay_psks_atomic(
     write_secret_bytes_atomic(&path, &bytes)
 }
 
+/// Canonical default WireGuard overlay interface name for Nexus-IO.
+pub const DEFAULT_OVERLAY_IFACE: &str = "nexus0";
+/// Default UDP listen port for Nexus-IO WireGuard mesh overlay.
+pub const DEFAULT_WG_LISTEN_PORT: u16 = 51820;
+
+/// Provenance of a discovered local WireGuard overlay interface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlayDiscoverySource {
+    /// Explicitly configured interface name (argument or `NEXUS_WG_INTERFACE`).
+    ConfiguredInterface,
+    /// Canonical Nexus-IO overlay interface (`nexus0`).
+    CanonicalNexus0,
+    /// Legacy WireGuard/TUN interface (`wg*` or `utun*`) carrying a non-link-local unicast IP.
+    LegacyWireGuardFallback,
+}
+
+/// Pure representation of an OS interface address entry (enables deterministic unit testing
+/// without requiring root privileges to create live TUN adapters).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InterfaceAddrEntry {
+    pub name: String,
+    pub ip: std::net::IpAddr,
+}
+
+/// Discovered local WireGuard overlay interface and its assigned unicast addresses.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OverlayInterfaceInfo {
+    pub interface_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv4: Option<std::net::Ipv4Addr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv6: Option<std::net::Ipv6Addr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen_port: Option<u16>,
+    pub source: OverlayDiscoverySource,
+}
+
+impl OverlayInterfaceInfo {
+    /// Preferred bindable overlay IP string (IPv4 first for legacy IPv4 socket callers, else IPv6).
+    pub fn preferred_ip_string(&self) -> Option<String> {
+        self.ipv4
+            .map(|v4| v4.to_string())
+            .or_else(|| self.ipv6.map(|v6| v6.to_string()))
+    }
+}
+
+fn is_usable_overlay_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            !v4.is_loopback() && !v4.is_unspecified() && !v4.is_link_local() && !v4.is_multicast()
+        }
+        std::net::IpAddr::V6(v6) => {
+            let seg0 = v6.segments()[0];
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            !v6.is_loopback() && !v6.is_unspecified() && !is_link_local && !v6.is_multicast()
+        }
+    }
+}
+
+/// Deterministic, side-effect-free overlay interface selector:
+/// 1. Explicit `preferred_iface` (exact case-sensitive match, or case-insensitive on Windows).
+/// 2. Canonical `"nexus0"`.
+/// 3. Active legacy `wg*` or `utun*` interface carrying a usable non-link-local unicast IP.
+/// Never fabricates `127.0.0.1` when no overlay interface is present.
+pub fn select_overlay_interface_from_addrs(
+    preferred_iface: Option<&str>,
+    listen_port: Option<u16>,
+    addrs: &[InterfaceAddrEntry],
+) -> Option<OverlayInterfaceInfo> {
+    let preferred = preferred_iface
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let collect_for_name = |target_name: &str, source: OverlayDiscoverySource| -> Option<OverlayInterfaceInfo> {
+        let mut ipv4: Option<std::net::Ipv4Addr> = None;
+        let mut ipv6: Option<std::net::Ipv6Addr> = None;
+        let mut actual_name: Option<String> = None;
+        for entry in addrs {
+            let matched = entry.name == target_name || entry.name.eq_ignore_ascii_case(target_name);
+            if !matched || !is_usable_overlay_ip(entry.ip) {
+                continue;
+            }
+            if actual_name.is_none() {
+                actual_name = Some(entry.name.clone());
+            }
+            match entry.ip {
+                std::net::IpAddr::V4(v4) if ipv4.is_none() => ipv4 = Some(v4),
+                std::net::IpAddr::V6(v6) if ipv6.is_none() => ipv6 = Some(v6),
+                _ => {}
+            }
+        }
+        let interface_name = actual_name?;
+        if ipv4.is_none() && ipv6.is_none() {
+            return None;
+        }
+        Some(OverlayInterfaceInfo {
+            interface_name,
+            ipv4,
+            ipv6,
+            listen_port,
+            source,
+        })
+    };
+
+    if let Some(pref) = preferred {
+        if let Some(info) = collect_for_name(pref, OverlayDiscoverySource::ConfiguredInterface) {
+            return Some(info);
+        }
+    }
+
+    if let Some(info) = collect_for_name(DEFAULT_OVERLAY_IFACE, OverlayDiscoverySource::CanonicalNexus0) {
+        return Some(info);
+    }
+
+    // Fallback: first `wg*` or `utun*` carrying a usable non-link-local unicast IP
+    for entry in addrs {
+        if !is_usable_overlay_ip(entry.ip) {
+            continue;
+        }
+        let lower = entry.name.to_ascii_lowercase();
+        if lower.starts_with("wg") || lower.starts_with("utun") {
+            if let Some(info) = collect_for_name(&entry.name, OverlayDiscoverySource::LegacyWireGuardFallback) {
+                return Some(info);
+            }
+        }
+    }
+
+    None
+}
+
 /// WireGuardManager handles zero-trust VPN mesh networking
 pub struct WireGuardManager {
     db: Arc<Database>,
@@ -1060,17 +1191,41 @@ impl WireGuardManager {
         Ok(Self { db })
     }
 
-    /// Initialize the mesh network stack (WireGuard + Garage Bindings)
-    pub async fn init_mesh(db: Arc<Database>) -> Result<Option<Arc<WireGuardInterface>>> {
+    /// Initialize the mesh network stack using explicit interface name and UDP listen port.
+    pub async fn init_mesh_with_config(
+        db: Arc<Database>,
+        iface_name: &str,
+        listen_port: u16,
+    ) -> Result<Option<Arc<WireGuardInterface>>> {
         let manager = Self::new(db).await?;
-        
+
         if let Some((privkey, _pubkey)) = manager.get_local_keypair().await? {
-            // TODO: Get listen port from config or default
-            let interface = WireGuardInterface::start("wg0", &privkey, 51820).await?;
+            let iface = if iface_name.trim().is_empty() {
+                DEFAULT_OVERLAY_IFACE
+            } else {
+                iface_name.trim()
+            };
+            let interface = WireGuardInterface::start(iface, &privkey, listen_port).await?;
             return Ok(Some(Arc::new(interface)));
         }
-        
+
         Ok(None)
+    }
+
+    /// Initialize the mesh network stack (WireGuard + Storage bindings), reading `NEXUS_WG_INTERFACE`
+    /// (default `"nexus0"`) and `NEXUS_WG_PORT` (default `51820`).
+    pub async fn init_mesh(db: Arc<Database>) -> Result<Option<Arc<WireGuardInterface>>> {
+        let iface = std::env::var("NEXUS_WG_INTERFACE")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_OVERLAY_IFACE.to_string());
+        let port = std::env::var("NEXUS_WG_PORT")
+            .ok()
+            .and_then(|s| s.trim().parse::<u16>().ok())
+            .filter(|&p| p > 0)
+            .unwrap_or(DEFAULT_WG_LISTEN_PORT);
+        Self::init_mesh_with_config(db, &iface, port).await
     }
 
     
@@ -1232,27 +1387,45 @@ impl WireGuardInterface {
         })
     }
     
-    /// Get the IP address of the secure mesh interface
-    /// Returns None if interface not found or no IP assigned
-    pub fn get_vpn_ip() -> Option<String> {
-        // Simple iteration over network interfaces
-        // In a real implementation we would use `nix` or `netlink` crate
-        // For portable/simple MVP, we can check known interfaces or fallback
-        
-        // TODO: Implement actual interface IP lookup
-        // For Phase 15 verification without root, we might default to 127.0.0.1
-        // but let's try to find wg0
-        
+    /// Discover the active local WireGuard overlay interface and its assigned unicast IPv4/IPv6
+    /// addresses, honoring `preferred_iface` (or `NEXUS_WG_INTERFACE`), canonical `"nexus0"`,
+    /// and active legacy `wg*`/`utun*` fallback. Returns `None` if no overlay interface is active.
+    pub fn discover_overlay_interface(
+        preferred_iface: Option<&str>,
+    ) -> Option<OverlayInterfaceInfo> {
+        let env_iface = std::env::var("NEXUS_WG_INTERFACE")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let effective_pref = preferred_iface
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(env_iface.as_deref());
+        let listen_port = std::env::var("NEXUS_WG_PORT")
+            .ok()
+            .and_then(|s| s.trim().parse::<u16>().ok())
+            .filter(|&p| p > 0);
+
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         if let Ok(ifaces) = get_if_addrs::get_if_addrs() {
-            for iface in ifaces {
-                if iface.name == "wg0" || iface.name.starts_with("utun") {
-                    return Some(iface.addr.ip().to_string());
-                }
-            }
+            let entries: Vec<InterfaceAddrEntry> = ifaces
+                .into_iter()
+                .map(|iface| InterfaceAddrEntry {
+                    name: iface.name,
+                    ip: iface.addr.ip(),
+                })
+                .collect();
+            return select_overlay_interface_from_addrs(effective_pref, listen_port, &entries);
         }
-        
+
+        let _ = (effective_pref, listen_port);
         None
+    }
+
+    /// Get the primary IP address of the active Nexus WireGuard overlay interface (`nexus0` or
+    /// configured `NEXUS_WG_INTERFACE`). Returns `None` if no overlay interface is active.
+    pub fn get_vpn_ip() -> Option<String> {
+        Self::discover_overlay_interface(None).and_then(|info| info.preferred_ip_string())
     }
     
     /// Format a WireGuard UAPI `set=1` peer configuration block for live interface sync.
@@ -1544,6 +1717,81 @@ mod tests {
         std::fs::remove_dir_all(dir.join(OVERLAY_PSKS_FILE_NAME)).unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overlay_interface_discovery_prefers_nexus0_and_filters_link_local() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+        let addrs = vec![
+            InterfaceAddrEntry {
+                name: "lo".to_string(),
+                ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            },
+            InterfaceAddrEntry {
+                name: "wg0".to_string(),
+                ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            },
+            InterfaceAddrEntry {
+                name: "nexus0".to_string(),
+                ip: IpAddr::V6("fe80::1".parse::<Ipv6Addr>().unwrap()),
+            },
+            InterfaceAddrEntry {
+                name: "nexus0".to_string(),
+                ip: IpAddr::V4(Ipv4Addr::new(100, 64, 12, 34)),
+            },
+            InterfaceAddrEntry {
+                name: "nexus0".to_string(),
+                ip: IpAddr::V6("fd12:3456:789a::1".parse::<Ipv6Addr>().unwrap()),
+            },
+            InterfaceAddrEntry {
+                name: "nx-custom0".to_string(),
+                ip: IpAddr::V4(Ipv4Addr::new(100, 64, 99, 1)),
+            },
+        ];
+
+        // 1. Canonical `nexus0` beats legacy `wg0`, ignores link-local fe80::1, collects both v4 & v6!
+        let info = select_overlay_interface_from_addrs(None, Some(51820), &addrs).unwrap();
+        assert_eq!(info.interface_name, "nexus0");
+        assert_eq!(info.source, OverlayDiscoverySource::CanonicalNexus0);
+        assert_eq!(info.ipv4, Some(Ipv4Addr::new(100, 64, 12, 34)));
+        assert_eq!(info.ipv6, Some("fd12:3456:789a::1".parse::<Ipv6Addr>().unwrap()));
+        assert_eq!(info.listen_port, Some(51820));
+        assert_eq!(info.preferred_ip_string().as_deref(), Some("100.64.12.34"));
+
+        // 2. Explicit configured interface takes highest precedence over `nexus0`.
+        let custom = select_overlay_interface_from_addrs(Some("nx-custom0"), None, &addrs).unwrap();
+        assert_eq!(custom.interface_name, "nx-custom0");
+        assert_eq!(custom.source, OverlayDiscoverySource::ConfiguredInterface);
+        assert_eq!(custom.ipv4, Some(Ipv4Addr::new(100, 64, 99, 1)));
+
+        // 3. When `nexus0` is absent, falls back cleanly to active `wg0` (not loopback or link-local).
+        let no_nexus0: Vec<_> = addrs
+            .iter()
+            .filter(|e| e.name != "nexus0" && e.name != "nx-custom0")
+            .cloned()
+            .collect();
+        let fallback = select_overlay_interface_from_addrs(None, None, &no_nexus0).unwrap();
+        assert_eq!(fallback.interface_name, "wg0");
+        assert_eq!(fallback.source, OverlayDiscoverySource::LegacyWireGuardFallback);
+        assert_eq!(fallback.ipv4, Some(Ipv4Addr::new(10, 0, 0, 2)));
+
+        // 4. Link-local / loopback-only interfaces NEVER produce a fabricated overlay IP.
+        let bad_only = vec![
+            InterfaceAddrEntry {
+                name: "nexus0".to_string(),
+                ip: IpAddr::V4(Ipv4Addr::new(169, 254, 1, 2)),
+            },
+            InterfaceAddrEntry {
+                name: "nexus0".to_string(),
+                ip: IpAddr::V6("fe80::abcd".parse::<Ipv6Addr>().unwrap()),
+            },
+            InterfaceAddrEntry {
+                name: "lo0".to_string(),
+                ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            },
+        ];
+        assert!(select_overlay_interface_from_addrs(None, None, &bad_only).is_none());
     }
 }
 

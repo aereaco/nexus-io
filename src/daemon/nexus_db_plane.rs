@@ -1110,9 +1110,11 @@ pub async fn api_db_query(req: &mut Request, depot: &mut Depot, res: &mut Respon
         }
     };
 
+    crate::observability::global_metrics().inc_db_query();
     let is_mutating = match NexusDb::is_mutating_surql(&parsed.surql) {
         Ok(m) => m,
         Err(e) => {
+            crate::observability::global_metrics().inc_db_error();
             res.status_code(StatusCode::BAD_REQUEST);
             res.render(Json(serde_json::json!({ "error": e.to_string() })));
             return;

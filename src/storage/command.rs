@@ -79,13 +79,16 @@ impl Command for StorageInitCommand {
     }
 }
 
-/// storage status - Show cluster health
+/// storage status - Show real local CAS storage status, WireGuard overlay discovery, and metrics
 #[derive(Clone)]
-pub struct StorageStatusCommand;
+pub struct StorageStatusCommand {
+    pub bridge: Arc<BlobBridge>,
+    pub db: Arc<Database>,
+}
 
 impl Command for StorageStatusCommand {
     fn name(&self) -> &str { "storage status" }
-    fn description(&self) -> &str { "Show Garage cluster status and peer count" }
+    fn description(&self) -> &str { "Show local CAS storage health, WireGuard nexus0 overlay status, and peer counts" }
     fn signature(&self) -> Signature {
         Signature::build("storage status")
             .category(Category::Custom("nexus".into()))
@@ -99,15 +102,260 @@ impl Command for StorageStatusCommand {
         _input: PipelineData,
     ) -> Result<PipelineData, ShellError> {
         let span = call.head;
-        
-        // TODO: Query Garage cluster health
-        // TODO: Query WireGuard peer count
-        // TODO: Return structured data
-        
-        Ok(PipelineData::Value(
-            Value::string("Storage status not yet implemented", span),
-            None,
-        ))
+        let bridge = self.bridge.clone();
+        let db = self.db.clone();
+
+        let result = tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async move {
+                let status = bridge.storage_status().await.map_err(|e| {
+                    crate::shell_err(
+                        "Failed to query local storage status",
+                        e.to_string(),
+                        Some(span),
+                        None,
+                    )
+                })?;
+
+                let wg = WireGuardManager::new(db).await.map_err(|e| {
+                    crate::shell_err(
+                        "Failed to initialize WireGuardManager",
+                        e.to_string(),
+                        Some(span),
+                        None,
+                    )
+                })?;
+                let local_pubkey = wg
+                    .get_local_keypair()
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|(_, pk)| pk)
+                    .unwrap_or_else(|| "uninitialized".to_string());
+                let peers = wg.list_peers().await.unwrap_or_default();
+                let remote_peers: Vec<_> = peers
+                    .iter()
+                    .filter(|(_, _, st)| !st.eq_ignore_ascii_case("local"))
+                    .collect();
+                let configured_peers = remote_peers.len() as i64;
+                let connected_peers = remote_peers
+                    .iter()
+                    .filter(|(_, _, st)| st.eq_ignore_ascii_case("connected") || st.eq_ignore_ascii_case("active"))
+                    .count() as i64;
+                let overlay = crate::storage::wireguard::WireGuardInterface::discover_overlay_interface(None);
+
+                let local_rec = Value::record(
+                    vec![
+                        ("scope".to_string(), Value::string("local_node_cas", span)),
+                        ("node_id".to_string(), Value::string(status.local_node_id, span)),
+                        ("backend".to_string(), Value::string(status.backend, span)),
+                        ("buckets".to_string(), Value::int(status.local_buckets as i64, span)),
+                        ("objects".to_string(), Value::int(status.local_objects as i64, span)),
+                        ("total_bytes".to_string(), Value::int(status.local_total_bytes as i64, span)),
+                        ("tombstones".to_string(), Value::int(status.local_tombstones as i64, span)),
+                        ("registered_storage_nodes".to_string(), Value::int(status.registered_storage_nodes as i64, span)),
+                    ]
+                    .into_iter()
+                    .collect(),
+                    span,
+                );
+
+                let overlay_rec = Value::record(
+                    vec![
+                        (
+                            "interface".to_string(),
+                            Value::string(
+                                overlay
+                                    .as_ref()
+                                    .map(|o| o.interface_name.clone())
+                                    .unwrap_or_else(|| "none".to_string()),
+                                span,
+                            ),
+                        ),
+                        (
+                            "ipv4".to_string(),
+                            Value::string(
+                                overlay
+                                    .as_ref()
+                                    .and_then(|o| o.ipv4.map(|ip| ip.to_string()))
+                                    .unwrap_or_else(|| "none".to_string()),
+                                span,
+                            ),
+                        ),
+                        (
+                            "ipv6".to_string(),
+                            Value::string(
+                                overlay
+                                    .as_ref()
+                                    .and_then(|o| o.ipv6.map(|ip| ip.to_string()))
+                                    .unwrap_or_else(|| "none".to_string()),
+                                span,
+                            ),
+                        ),
+                        ("local_pubkey".to_string(), Value::string(local_pubkey, span)),
+                        ("configured_peers".to_string(), Value::int(configured_peers, span)),
+                        ("connected_peers".to_string(), Value::int(connected_peers, span)),
+                    ]
+                    .into_iter()
+                    .collect(),
+                    span,
+                );
+
+                let metrics_rec = Value::record(
+                    vec![
+                        ("blob_reads".to_string(), Value::int(status.blob_reads as i64, span)),
+                        ("blob_writes".to_string(), Value::int(status.blob_writes as i64, span)),
+                        ("cas_conflicts".to_string(), Value::int(status.cas_conflicts as i64, span)),
+                        ("corrupt_reads".to_string(), Value::int(status.corrupt_reads as i64, span)),
+                    ]
+                    .into_iter()
+                    .collect(),
+                    span,
+                );
+
+                Ok(Value::record(
+                    vec![
+                        ("status".to_string(), Value::string("ok", span)),
+                        ("local_storage".to_string(), local_rec),
+                        ("overlay_mesh".to_string(), overlay_rec),
+                        ("metrics".to_string(), metrics_rec),
+                    ]
+                    .into_iter()
+                    .collect(),
+                    span,
+                ))
+            })
+        });
+
+        match result {
+            Ok(rec) => Ok(PipelineData::Value(rec, None)),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// storage list - List active objects in a bucket (optionally filtered by prefix)
+#[derive(Clone)]
+pub struct StorageListCommand {
+    pub bridge: Arc<BlobBridge>,
+}
+
+impl Command for StorageListCommand {
+    fn name(&self) -> &str { "storage list" }
+    fn description(&self) -> &str { "List non-deleted objects in a storage bucket" }
+    fn signature(&self) -> Signature {
+        Signature::build("storage list")
+            .required("bucket", nu_protocol::SyntaxShape::String, "Bucket name")
+            .named("prefix", nu_protocol::SyntaxShape::String, "Optional key prefix filter", Some('p'))
+            .category(Category::Custom("nexus".into()))
+    }
+
+    fn run(
+        &self,
+        engine_state: &EngineState,
+        stack: &mut Stack,
+        call: &Call,
+        _input: PipelineData,
+    ) -> Result<PipelineData, ShellError> {
+        let span = call.head;
+        let bucket: String = call.req(engine_state, stack, 0)?;
+        let prefix: Option<String> = call.get_flag(engine_state, stack, "prefix")?;
+        let bridge = self.bridge.clone();
+
+        let result = tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async move {
+                let objs = bridge
+                    .list_objects(&bucket, prefix.as_deref())
+                    .await
+                    .map_err(|e| {
+                        crate::shell_err("Failed to list objects", e.to_string(), Some(span), None)
+                    })?;
+                let rows: Vec<Value> = objs
+                    .into_iter()
+                    .map(|m| {
+                        Value::record(
+                            vec![
+                                ("key".to_string(), Value::string(m.key, span)),
+                                ("size".to_string(), Value::int(m.size as i64, span)),
+                                ("etag".to_string(), Value::string(m.etag, span)),
+                                (
+                                    "content_type".to_string(),
+                                    Value::string(
+                                        m.content_type
+                                            .unwrap_or_else(|| "application/octet-stream".to_string()),
+                                        span,
+                                    ),
+                                ),
+                            ]
+                            .into_iter()
+                            .collect(),
+                            span,
+                        )
+                    })
+                    .collect();
+                Ok(Value::list(rows, span))
+            })
+        });
+
+        match result {
+            Ok(tbl) => Ok(PipelineData::Value(tbl, None)),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// storage delete - Durably tombstone-delete an object from a bucket
+#[derive(Clone)]
+pub struct StorageDeleteCommand {
+    pub bridge: Arc<BlobBridge>,
+}
+
+impl Command for StorageDeleteCommand {
+    fn name(&self) -> &str { "storage delete" }
+    fn description(&self) -> &str { "Delete an object from a bucket (durable tombstone)" }
+    fn signature(&self) -> Signature {
+        Signature::build("storage delete")
+            .required("bucket", nu_protocol::SyntaxShape::String, "Bucket name")
+            .required("key", nu_protocol::SyntaxShape::String, "Object key")
+            .category(Category::Custom("nexus".into()))
+    }
+
+    fn run(
+        &self,
+        engine_state: &EngineState,
+        stack: &mut Stack,
+        call: &Call,
+        _input: PipelineData,
+    ) -> Result<PipelineData, ShellError> {
+        let span = call.head;
+        let bucket: String = call.req(engine_state, stack, 0)?;
+        let key: String = call.req(engine_state, stack, 1)?;
+        let bridge = self.bridge.clone();
+
+        let result = tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async move {
+                let deleted = bridge
+                    .delete_object_checked(&bucket, &key)
+                    .await
+                    .map_err(|e| {
+                        crate::shell_err("Failed to delete object", e.to_string(), Some(span), None)
+                    })?;
+                Ok(Value::record(
+                    vec![
+                        ("bucket".to_string(), Value::string(bucket, span)),
+                        ("key".to_string(), Value::string(key, span)),
+                        ("deleted".to_string(), Value::bool(deleted, span)),
+                    ]
+                    .into_iter()
+                    .collect(),
+                    span,
+                ))
+            })
+        });
+
+        match result {
+            Ok(rec) => Ok(PipelineData::Value(rec, None)),
+            Err(e) => Err(e),
+        }
     }
 }
 

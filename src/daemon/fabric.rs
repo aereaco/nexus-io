@@ -326,7 +326,7 @@ pub async fn mesh_blob_get(req: &mut Request, depot: &mut Depot, res: &mut Respo
                 res.headers_mut()
                     .insert(HeaderName::from_static("x-nexus-served-by"), hv);
             }
-            res.write_body(bytes.to_vec()).ok();
+            res.write_body(bytes).ok();
         }
         Err(_) => {
             res.status_code(StatusCode::NOT_FOUND);
@@ -433,6 +433,20 @@ pub async fn api_storage_put(req: &mut Request, depot: &mut Depot, res: &mut Res
         stored_replicas.push(st.node_id.clone());
     }
 
+    let if_match = req
+        .headers()
+        .get("if-match")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let if_none_match = req
+        .headers()
+        .get("if-none-match")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        == Some("*");
+
     let now = now_ms();
     let meta = ReplicatedObjectMeta {
         bucket: bucket.clone(),
@@ -448,54 +462,71 @@ pub async fn api_storage_put(req: &mut Request, depot: &mut Depot, res: &mut Res
     match st
         .openraft
         .raft
-        .client_write(NexusRaftCommand::RecordObjectMetadata { meta: meta.clone() })
+        .client_write(NexusRaftCommand::RecordObjectMetadata {
+            meta: meta.clone(),
+            if_match,
+            if_none_match,
+        })
         .await
     {
-        Ok(wr) => {
-            let committed_index = match wr.data {
-                NexusRaftResponse::ObjectRecorded {
-                    committed_index, ..
-                } => committed_index,
-                _ => 0,
-            };
-            // Slice 4: Meter real distributed storage replication across each storing provider node!
-            for rnode in &stored_replicas {
-                let tx_id = format!(
-                    "econ-storage-{}-{}-{}-{}",
-                    bucket, key, rnode, committed_index
-                );
-                let _ = commit_economic_usage_event(
-                    &st,
-                    EconomicMeterInput {
-                        tx_id,
-                        job_id: format!("storage:{}/{}", bucket, key),
-                        event_kind: EconomicEventKind::StorageReplica,
-                        node_id: rnode.clone(),
-                        developer_id: "nexus-storage".to_string(),
-                        user_id: principal.key_id.clone(),
-                        cpu_cores: 1,
-                        gpu_vram_mb: 0,
-                        gpu_count: 0,
-                        storage_bytes: size_bytes,
-                        duration_ms: 1000,
-                        tokens_processed: 0,
-                    },
-                )
-                .await;
+        Ok(wr) => match wr.data {
+            NexusRaftResponse::Rejected { reason } => {
+                crate::observability::global_metrics().inc_cas_conflict();
+                res.status_code(StatusCode::PRECONDITION_FAILED);
+                res.render(Json(serde_json::json!({ "error": reason })));
             }
-            if let Ok(hv) = HeaderValue::from_str(&cid) {
-                res.headers_mut().insert(HeaderName::from_static("etag"), hv);
+            NexusRaftResponse::ObjectRecorded {
+                committed_index, ..
+            } => {
+                crate::observability::global_metrics().inc_s3_put();
+                // Slice 4: Meter real distributed storage replication across each storing provider node!
+                for rnode in &stored_replicas {
+                    let tx_id = format!(
+                        "econ-storage-{}-{}-{}-{}",
+                        bucket, key, rnode, committed_index
+                    );
+                    let _ = commit_economic_usage_event(
+                        &st,
+                        EconomicMeterInput {
+                            tx_id,
+                            job_id: format!("storage:{}/{}", bucket, key),
+                            event_kind: EconomicEventKind::StorageReplica,
+                            node_id: rnode.clone(),
+                            developer_id: "nexus-storage".to_string(),
+                            user_id: principal.key_id.clone(),
+                            cpu_cores: 1,
+                            gpu_vram_mb: 0,
+                            gpu_count: 0,
+                            storage_bytes: size_bytes,
+                            duration_ms: 1000,
+                            tokens_processed: 0,
+                        },
+                    )
+                    .await;
+                }
+                if let Ok(hv) = HeaderValue::from_str(&format!("\"{}\"", cid)) {
+                    res.headers_mut().insert(HeaderName::from_static("etag"), hv);
+                }
+                if let Ok(hv) = HeaderValue::from_str(&cid) {
+                    res.headers_mut()
+                        .insert(HeaderName::from_static("x-nexus-blob-cid"), hv);
+                }
+                res.render(Json(serde_json::json!({
+                    "ok": true,
+                    "bucket": bucket,
+                    "key": key,
+                    "cid": cid,
+                    "etag": cid,
+                    "size_bytes": size_bytes,
+                    "replica_nodes": stored_replicas,
+                    "committed_index": committed_index
+                })));
             }
-            res.render(Json(serde_json::json!({
-                "ok": true,
-                "bucket": bucket,
-                "key": key,
-                "cid": cid,
-                "size_bytes": size_bytes,
-                "replica_nodes": stored_replicas,
-                "committed_index": committed_index
-            })));
-        }
+            other => {
+                res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+                res.render(Json(serde_json::json!({ "error": format!("{:?}", other) })));
+            }
+        },
         Err(e) => {
             res.status_code(StatusCode::SERVICE_UNAVAILABLE);
             res.render(Json(serde_json::json!({ "error": e.to_string() })));
@@ -535,13 +566,16 @@ pub async fn api_storage_get(req: &mut Request, depot: &mut Depot, res: &mut Res
     };
     match fetch_verified_blob_cluster(&st, &meta.bucket, &meta.cid, &meta.replica_nodes).await {
         Ok((bytes, source_node)) => {
+            crate::observability::global_metrics().inc_s3_get();
             if let Ok(hv) = HeaderValue::from_str(&meta.content_type) {
                 res.headers_mut()
                     .insert(HeaderName::from_static("content-type"), hv);
             }
-            if let Ok(hv) = HeaderValue::from_str(&meta.cid) {
+            if let Ok(hv) = HeaderValue::from_str(&format!("\"{}\"", meta.cid)) {
                 res.headers_mut()
-                    .insert(HeaderName::from_static("etag"), hv.clone());
+                    .insert(HeaderName::from_static("etag"), hv);
+            }
+            if let Ok(hv) = HeaderValue::from_str(&meta.cid) {
                 res.headers_mut()
                     .insert(HeaderName::from_static("x-nexus-blob-cid"), hv);
             }
@@ -549,13 +583,59 @@ pub async fn api_storage_get(req: &mut Request, depot: &mut Depot, res: &mut Res
                 res.headers_mut()
                     .insert(HeaderName::from_static("x-nexus-served-by"), hv);
             }
-            res.write_body(bytes.to_vec()).ok();
+            res.headers_mut()
+                .insert(salvo::http::header::CONTENT_LENGTH, HeaderValue::from(bytes.len()));
+            res.write_body(bytes).ok();
         }
         Err(e) => {
             res.status_code(StatusCode::BAD_GATEWAY);
             res.render(Json(serde_json::json!({ "error": e.to_string() })));
         }
     }
+}
+
+#[handler]
+pub async fn api_storage_head(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    if authenticate_operator(req, &st, OperatorRole::ReadOnly, false, res)
+        .await
+        .is_none()
+    {
+        return;
+    }
+    crate::observability::global_metrics().inc_s3_head();
+    let bucket = req.param::<String>("bucket").unwrap_or_default();
+    let key = req
+        .param::<String>("key")
+        .or_else(|| req.param::<String>("rest"))
+        .unwrap_or_default();
+    let full_key = format!("{}/{}", bucket, key);
+    let meta = match st.openraft.state_machine.read_applied_state() {
+        Ok((_, applied)) => applied.storage_objects.get(&full_key).cloned(),
+        Err(e) => {
+            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+            return;
+        }
+    };
+    let Some(meta) = meta else {
+        res.status_code(StatusCode::NOT_FOUND);
+        return;
+    };
+    res.status_code(StatusCode::OK);
+    if let Ok(hv) = HeaderValue::from_str(&meta.content_type) {
+        res.headers_mut()
+            .insert(HeaderName::from_static("content-type"), hv);
+    }
+    if let Ok(hv) = HeaderValue::from_str(&format!("\"{}\"", meta.cid)) {
+        res.headers_mut().insert(HeaderName::from_static("etag"), hv);
+    }
+    if let Ok(hv) = HeaderValue::from_str(&meta.cid) {
+        res.headers_mut()
+            .insert(HeaderName::from_static("x-nexus-blob-cid"), hv);
+    }
+    res.headers_mut()
+        .insert(salvo::http::header::CONTENT_LENGTH, HeaderValue::from(meta.size_bytes));
 }
 
 #[handler]
@@ -591,6 +671,7 @@ pub async fn api_storage_delete(req: &mut Request, depot: &mut Depot, res: &mut 
     {
         Ok(wr) => match wr.data {
             NexusRaftResponse::ObjectDeleted { deleted, .. } => {
+                crate::observability::global_metrics().inc_s3_delete();
                 res.render(Json(serde_json::json!({
                     "ok": true,
                     "bucket": bucket,
@@ -619,19 +700,63 @@ pub async fn api_storage_list(req: &mut Request, depot: &mut Depot, res: &mut Re
     {
         return;
     }
+    if req
+        .query::<String>("delimiter")
+        .map(|d| !d.is_empty())
+        .unwrap_or(false)
+    {
+        res.status_code(StatusCode::NOT_IMPLEMENTED);
+        res.render(Json(serde_json::json!({
+            "error": "ListObjectsV2 'delimiter' grouping is not implemented in Beta"
+        })));
+        return;
+    }
+    crate::observability::global_metrics().inc_s3_list();
     let bucket = req.param::<String>("bucket").unwrap_or_default();
+    let prefix = req.query::<String>("prefix").filter(|s| !s.is_empty());
+    let continuation_token = req
+        .query::<String>("continuation-token")
+        .filter(|s| !s.is_empty());
+    let max_keys = req
+        .query::<usize>("max-keys")
+        .unwrap_or(1000)
+        .clamp(1, 1000);
     match st.openraft.state_machine.read_applied_state() {
         Ok((_, applied)) => {
-            let objects: Vec<&ReplicatedObjectMeta> = applied
+            let mut objects: Vec<&ReplicatedObjectMeta> = applied
                 .storage_objects
                 .values()
                 .filter(|m| bucket.is_empty() || m.bucket == bucket)
+                .filter(|m| {
+                    prefix
+                        .as_deref()
+                        .map(|p| m.key.starts_with(p))
+                        .unwrap_or(true)
+                })
+                .filter(|m| {
+                    continuation_token
+                        .as_deref()
+                        .map(|tok| m.key.as_str() > tok)
+                        .unwrap_or(true)
+                })
                 .collect();
+            objects.sort_by(|a, b| a.key.cmp(&b.key));
+            let is_truncated = objects.len() > max_keys;
+            let page: Vec<&ReplicatedObjectMeta> = objects.into_iter().take(max_keys).collect();
+            let next_continuation_token = if is_truncated {
+                page.last().map(|m| m.key.clone())
+            } else {
+                None
+            };
             res.render(Json(serde_json::json!({
                 "ok": true,
                 "bucket": bucket,
-                "count": objects.len(),
-                "objects": objects
+                "prefix": prefix,
+                "max_keys": max_keys,
+                "count": page.len(),
+                "is_truncated": is_truncated,
+                "next_continuation_token": next_continuation_token,
+                "objects": page
             })));
         }
         Err(e) => {
@@ -639,6 +764,78 @@ pub async fn api_storage_list(req: &mut Request, depot: &mut Depot, res: &mut Re
             res.render(Json(serde_json::json!({ "error": e.to_string() })));
         }
     }
+}
+
+/// `GET /api/v1/storage/status` — authenticated (`ReadOnly`) node + replicated storage status,
+/// explicitly separating local CAS state, this node's OpenRaft applied replicated metadata,
+/// configured vs healthy peers, and WireGuard `nexus0` overlay summary.
+#[handler]
+pub async fn api_storage_status(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    if authenticate_operator(req, &st, OperatorRole::ReadOnly, false, res)
+        .await
+        .is_none()
+    {
+        return;
+    }
+
+    let local_snap = st.cas.blobs().storage_status().await.ok();
+    let raft_metrics = st.openraft.raft.metrics().borrow().clone();
+    let (applied_index, rep_objects, rep_bytes, rep_tombstones, configured_overlay_peers) =
+        match st.openraft.state_machine.read_applied_state() {
+            Ok((last_applied, applied)) => {
+                let bytes: u64 = applied.storage_objects.values().map(|o| o.size_bytes).sum();
+                (
+                    last_applied.map(|id| id.index).unwrap_or(0),
+                    applied.storage_objects.len() as u64,
+                    bytes,
+                    applied.storage_tombstones.len() as u64,
+                    applied.overlay_peers.len() as u64,
+                )
+            }
+            Err(_) => (0, 0, 0, 0, 0),
+        };
+
+    let configured_peers = st.all_known_nodes().len() as u64;
+    let healthy_peers = st.healthy_node_ids_sorted().len() as u64;
+    let configured_iface = crate::storage::wireguard::DEFAULT_OVERLAY_IFACE.to_string();
+    let overlay_iface = crate::storage::wireguard::WireGuardInterface::discover_overlay_interface(
+        Some(configured_iface.as_str()),
+    );
+    #[cfg(feature = "net-vpn")]
+    let active_overlay_peers: u64 = st
+        .wg_tunnel
+        .read()
+        .ok()
+        .and_then(|g| g.as_ref().map(|t| t.peer_statuses().len() as u64))
+        .unwrap_or(0);
+    #[cfg(not(feature = "net-vpn"))]
+    let active_overlay_peers: u64 = 0;
+
+    res.render(Json(serde_json::json!({
+        "ok": true,
+        "node_id": st.node_id,
+        "scope_note": "local reflects this node's CAS store; replicated_metadata reflects this node's applied OpenRaft log",
+        "local": local_snap,
+        "replicated_metadata": {
+            "object_count": rep_objects,
+            "total_bytes": rep_bytes,
+            "tombstone_count": rep_tombstones,
+            "raft_term": raft_metrics.current_term,
+            "raft_applied_index": applied_index,
+            "storage_replication_factor": st.storage_replication_factor
+        },
+        "peers": {
+            "configured_peers": configured_peers,
+            "healthy_peers": healthy_peers
+        },
+        "overlay": {
+            "configured_interface": configured_iface,
+            "discovered": overlay_iface,
+            "configured_overlay_peers": configured_overlay_peers,
+            "active_overlay_peers": active_overlay_peers
+        }
+    })));
 }
 
 // =============================================================================
