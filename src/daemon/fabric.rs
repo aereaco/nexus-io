@@ -807,7 +807,7 @@ pub async fn api_storage_status(req: &mut Request, depot: &mut Depot, res: &mut 
         .wg_tunnel
         .read()
         .ok()
-        .and_then(|g| g.as_ref().map(|t| t.peer_statuses().len() as u64))
+        .and_then(|g| g.as_ref().map(|t| t.snapshot().peers.len() as u64))
         .unwrap_or(0);
     #[cfg(not(feature = "net-vpn"))]
     let active_overlay_peers: u64 = 0;
