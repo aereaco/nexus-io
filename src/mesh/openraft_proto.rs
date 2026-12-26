@@ -227,11 +227,13 @@ pub struct ReplicatedObjectMeta {
 pub enum RecoveryMode {
     /// True hypervisor/runtime live state migration without cold restart.
     LiveMigrated,
-    /// Restored from a captured CRIU container checkpoint or QEMU QMP `savevm` snapshot.
+    /// Restored from a verified CRIU container checkpoint or QEMU QMP `savevm` snapshot.
     CheckpointRestored,
     /// Replicated signed OCI/VM/WASM artifact from CAS and cold-started a fresh instance.
     #[default]
     ColdRedeployedFromArtifact,
+    /// Recovery or required checkpoint restore failed closed (never masked as success).
+    RecoveryFailed,
 }
 
 /// Replicated audit record for every autonomous healing or migration reschedule event.
@@ -952,6 +954,9 @@ pub struct NexusAppliedState {
     /// Full execution specs keyed by `intent_id` for autonomous leader dispatch reconciliation.
     #[serde(default)]
     pub intent_specs: BTreeMap<String, DurableIntentSpec>,
+    /// IO-D2: Verified CAS checkpoint bundle CIDs bound to rescheduled intents (`intent_id -> checkpoint_cid`).
+    #[serde(default)]
+    pub intent_checkpoints: BTreeMap<String, String>,
     /// Immutable committed reservation records keyed by `intent_id` so superseded epochs
     /// (after live migration / healing) still retain exact reservation provenance for clean teardown.
     #[serde(default)]
@@ -1615,6 +1620,10 @@ impl NexusAppliedState {
                     },
                 );
                 self.intent_specs.insert(intent_id.clone(), spec.clone());
+                if let Some(ref ckpt) = checkpoint_cid {
+                    self.intent_checkpoints
+                        .insert(intent_id.clone(), ckpt.clone());
+                }
                 self.healing_events.push(HealingEventRecord {
                     cell_id: spec.cell_id.clone(),
                     replica_id: spec.replica_id.clone(),

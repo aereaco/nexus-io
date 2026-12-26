@@ -563,6 +563,267 @@ pub trait ExecutionBackend: Send + Sync {
             )
         })
     }
+
+    /// IO-D2: Backend-specific checkpoint restore hook.
+    /// MUST verify and restore real backend snapshot state from `checkpoint_dir` + `manifest`.
+    /// Default implementation fails closed with `CheckpointRestoreError::Unsupported` — NEVER
+    /// silently falls back to a cold start while claiming `CheckpointRestored`!
+    fn restore_checkpoint<'a>(
+        &'a self,
+        _spec: &'a CellExecutionSpec,
+        _auth: &'a ExecutionAuthorization,
+        _artifact_bytes: &'a [u8],
+        _manifest: &'a CheckpointBundleManifest,
+        _checkpoint_dir: &'a std::path::Path,
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<ExecutionInstanceReport, CheckpointRestoreError>> + Send + 'a>> {
+        let desc = self.descriptor();
+        Box::pin(async move {
+            Err(CheckpointRestoreError::Unsupported(format!(
+                "Checkpoint restore is not supported by backend {:?} ({})",
+                desc.backend, desc.runtime_name
+            )))
+        })
+    }
+}
+
+/// Magic header for canonical BLAKE3-verified Nexus-IO checkpoint bundles stored in CAS.
+pub const CHECKPOINT_BUNDLE_MAGIC: &[u8; 8] = b"NXCKPT01";
+pub const CHECKPOINT_BUNDLE_VERSION: u16 = 1;
+
+/// Per-file integrity metadata inside a `NXCKPT01` checkpoint bundle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointBundleFileEntry {
+    pub rel_path: String,
+    pub size_bytes: u64,
+    pub blake3_hex: String,
+}
+
+/// Canonical manifest packed into every `NXCKPT01` checkpoint bundle in CAS.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointBundleManifest {
+    pub version: u16,
+    pub backend: BackendKind,
+    pub runtime_name: String,
+    pub checkpoint_kind: String,
+    pub snapshot_name: String,
+    pub cell_id: String,
+    pub replica_id: String,
+    pub host_node_id: String,
+    pub artifact_cid: String,
+    pub captured_at_ms: u64,
+    pub live_state_captured: bool,
+    pub enforcement: EnforcementProfile,
+    pub files: Vec<CheckpointBundleFileEntry>,
+}
+
+/// Explicit failure taxonomy for `ExecutionBackend::restore_checkpoint`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckpointRestoreError {
+    Unsupported(String),
+    CorruptBundle(String),
+    Failed(String),
+}
+
+impl std::fmt::Display for CheckpointRestoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unsupported(msg) => write!(f, "Unsupported: {}", msg),
+            Self::CorruptBundle(msg) => write!(f, "CorruptBundle: {}", msg),
+            Self::Failed(msg) => write!(f, "Failed: {}", msg),
+        }
+    }
+}
+
+impl std::error::Error for CheckpointRestoreError {}
+
+fn validate_checkpoint_rel_path(rel: &str) -> Result<()> {
+    if rel.is_empty()
+        || rel.contains("..")
+        || rel.starts_with('/')
+        || rel.starts_with('\\')
+        || rel.contains(':')
+        || rel.contains('\0')
+    {
+        anyhow::bail!("Unsafe relative path '{}' in checkpoint bundle", rel);
+    }
+    Ok(())
+}
+
+fn collect_checkpoint_files(
+    root: &std::path::Path,
+    cur: &std::path::Path,
+    out: &mut Vec<(String, Vec<u8>)>,
+) -> Result<()> {
+    if !cur.exists() {
+        return Ok(());
+    }
+    let mut entries: Vec<_> = std::fs::read_dir(cur)?.filter_map(|e| e.ok()).collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_checkpoint_files(root, &p, out)?;
+        } else if p.is_file() {
+            let rel = p
+                .strip_prefix(root)
+                .unwrap_or(&p)
+                .to_string_lossy()
+                .replace('\\', "/");
+            validate_checkpoint_rel_path(&rel)?;
+            let data = std::fs::read(&p)?;
+            out.push((rel, data));
+        }
+    }
+    Ok(())
+}
+
+/// Pack a backend's checkpoint directory + manifest into one deterministic, per-file
+/// BLAKE3-verified `NXCKPT01` binary bundle (`bytes::Bytes`) suitable for CAS persistence.
+pub fn pack_checkpoint_bundle(
+    mut manifest: CheckpointBundleManifest,
+    ckpt_dir: &std::path::Path,
+) -> Result<(CheckpointBundleManifest, bytes::Bytes)> {
+    let mut files = Vec::new();
+    collect_checkpoint_files(ckpt_dir, ckpt_dir, &mut files)?;
+    manifest.version = CHECKPOINT_BUNDLE_VERSION;
+    manifest.files = files
+        .iter()
+        .map(|(rel, data)| CheckpointBundleFileEntry {
+            rel_path: rel.clone(),
+            size_bytes: data.len() as u64,
+            blake3_hex: blake3::hash(data).to_hex().to_string(),
+        })
+        .collect();
+
+    let manifest_json = serde_json::to_vec(&manifest)?;
+    let mut buf = Vec::with_capacity(16 + manifest_json.len());
+    buf.extend_from_slice(CHECKPOINT_BUNDLE_MAGIC);
+    buf.extend_from_slice(&(manifest_json.len() as u32).to_be_bytes());
+    buf.extend_from_slice(&manifest_json);
+    buf.extend_from_slice(&(files.len() as u32).to_be_bytes());
+    for (rel, data) in files {
+        let rel_b = rel.as_bytes();
+        if rel_b.len() > u16::MAX as usize {
+            anyhow::bail!("Checkpoint file path too long: {}", rel);
+        }
+        buf.extend_from_slice(&(rel_b.len() as u16).to_be_bytes());
+        buf.extend_from_slice(rel_b);
+        buf.extend_from_slice(&(data.len() as u64).to_be_bytes());
+        buf.extend_from_slice(&data);
+    }
+    Ok((manifest, bytes::Bytes::from(buf)))
+}
+
+/// Verify every header, path, size, and per-file BLAKE3 digest in a `NXCKPT01` bundle BEFORE
+/// writing a single file into `dst_dir` (fail-closed).
+pub fn unpack_and_verify_checkpoint_bundle(
+    raw: &[u8],
+    dst_dir: &std::path::Path,
+) -> std::result::Result<CheckpointBundleManifest, CheckpointRestoreError> {
+    if raw.len() < 16 || &raw[0..8] != CHECKPOINT_BUNDLE_MAGIC {
+        return Err(CheckpointRestoreError::CorruptBundle(
+            "Invalid checkpoint bundle magic (expected NXCKPT01)".to_string(),
+        ));
+    }
+    let manifest_len = u32::from_be_bytes(raw[8..12].try_into().unwrap()) as usize;
+    if raw.len() < 12 + manifest_len + 4 {
+        return Err(CheckpointRestoreError::CorruptBundle(
+            "Truncated checkpoint bundle manifest".to_string(),
+        ));
+    }
+    let manifest: CheckpointBundleManifest =
+        serde_json::from_slice(&raw[12..12 + manifest_len]).map_err(|e| {
+            CheckpointRestoreError::CorruptBundle(format!("Invalid manifest JSON: {}", e))
+        })?;
+    if manifest.version != CHECKPOINT_BUNDLE_VERSION {
+        return Err(CheckpointRestoreError::CorruptBundle(format!(
+            "Unsupported checkpoint bundle version {}",
+            manifest.version
+        )));
+    }
+
+    let mut pos = 12 + manifest_len;
+    let file_count = u32::from_be_bytes(raw[pos..pos + 4].try_into().unwrap()) as usize;
+    pos += 4;
+    if file_count != manifest.files.len() {
+        return Err(CheckpointRestoreError::CorruptBundle(format!(
+            "Checkpoint file count mismatch: payload={}, manifest={}",
+            file_count,
+            manifest.files.len()
+        )));
+    }
+
+    let mut verified_files: Vec<(String, &[u8])> = Vec::with_capacity(file_count);
+    for (idx, expected) in manifest.files.iter().enumerate() {
+        if pos + 2 > raw.len() {
+            return Err(CheckpointRestoreError::CorruptBundle(format!(
+                "Truncated path length at file {}",
+                idx
+            )));
+        }
+        let rel_len = u16::from_be_bytes(raw[pos..pos + 2].try_into().unwrap()) as usize;
+        pos += 2;
+        if pos + rel_len + 8 > raw.len() {
+            return Err(CheckpointRestoreError::CorruptBundle(format!(
+                "Truncated file header at file {}",
+                idx
+            )));
+        }
+        let rel = std::str::from_utf8(&raw[pos..pos + rel_len])
+            .map_err(|_| CheckpointRestoreError::CorruptBundle("Non-UTF8 path".to_string()))?
+            .to_string();
+        validate_checkpoint_rel_path(&rel)
+            .map_err(|e| CheckpointRestoreError::CorruptBundle(e.to_string()))?;
+        if rel != expected.rel_path {
+            return Err(CheckpointRestoreError::CorruptBundle(format!(
+                "Checkpoint path mismatch at {}: '{}' vs '{}'",
+                idx, rel, expected.rel_path
+            )));
+        }
+        pos += rel_len;
+        let data_len = u64::from_be_bytes(raw[pos..pos + 8].try_into().unwrap()) as usize;
+        pos += 8;
+        if data_len as u64 != expected.size_bytes {
+            return Err(CheckpointRestoreError::CorruptBundle(format!(
+                "Checkpoint file '{}' size mismatch: payload={}, manifest={}",
+                rel, data_len, expected.size_bytes
+            )));
+        }
+        if pos + data_len > raw.len() {
+            return Err(CheckpointRestoreError::CorruptBundle(format!(
+                "Truncated file payload for '{}'",
+                rel
+            )));
+        }
+        let data = &raw[pos..pos + data_len];
+        pos += data_len;
+        let actual_hash = blake3::hash(data).to_hex().to_string();
+        if actual_hash != expected.blake3_hex {
+            return Err(CheckpointRestoreError::CorruptBundle(format!(
+                "Checkpoint file '{}' BLAKE3 mismatch: expected {}, got {}",
+                rel, expected.blake3_hex, actual_hash
+            )));
+        }
+        verified_files.push((rel, data));
+    }
+    if pos != raw.len() {
+        return Err(CheckpointRestoreError::CorruptBundle(format!(
+            "Checkpoint bundle has {} unexpected trailing bytes",
+            raw.len() - pos
+        )));
+    }
+
+    std::fs::create_dir_all(dst_dir)
+        .map_err(|e| CheckpointRestoreError::Failed(e.to_string()))?;
+    for (rel, data) in verified_files {
+        let dst = dst_dir.join(&rel);
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| CheckpointRestoreError::Failed(e.to_string()))?;
+        }
+        std::fs::write(&dst, data).map_err(|e| CheckpointRestoreError::Failed(e.to_string()))?;
+    }
+    Ok(manifest)
 }
 
 /// Honest outcome of a runtime checkpoint attempt (`CRIU` or `QMP savevm`).
@@ -669,6 +930,25 @@ impl ExecutionManager {
         })?;
         backend
             .checkpoint_instance(cell_id, replica_id, checkpoint_name, checkpoint_dir)
+            .await
+    }
+
+    pub async fn restore_checkpoint(
+        &self,
+        spec: &CellExecutionSpec,
+        auth: &ExecutionAuthorization,
+        artifact_bytes: &[u8],
+        manifest: &CheckpointBundleManifest,
+        checkpoint_dir: &std::path::Path,
+    ) -> std::result::Result<ExecutionInstanceReport, CheckpointRestoreError> {
+        let backend = self.get(spec.backend).ok_or_else(|| {
+            CheckpointRestoreError::Unsupported(format!(
+                "Execution backend {:?} is not available on this node",
+                spec.backend
+            ))
+        })?;
+        backend
+            .restore_checkpoint(spec, auth, artifact_bytes, manifest, checkpoint_dir)
             .await
     }
 

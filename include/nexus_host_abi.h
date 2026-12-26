@@ -126,6 +126,38 @@ int32_t  nexus_host_dispatch_binary(
 void     nexus_host_free_buffer(uint8_t* ptr, size_t len);
 int32_t  nexus_host_shutdown(uint64_t host_handle);
 
+/*
+ * IO-D4: Capability-negotiated iOS/Mobile Packet Tunnel C-ABI extension
+ * (advertised in Ping/PlatformCapabilities `abi_capabilities` as `"nxhb.v1.ios_packet_tunnel"`).
+ * Preserves 100% backward compatibility with existing NXHB v1 callers.
+ */
+int32_t nexus_host_tunnel_attach(
+    uint64_t       host_handle,
+    const uint8_t* config_ptr,
+    size_t         config_len
+);
+int32_t nexus_host_tunnel_push_outbound(
+    uint64_t       host_handle,
+    const uint8_t* pkt_ptr,
+    size_t         pkt_len,
+    int32_t        address_family
+);
+/* Returns 0 when a decrypted inbound packet was copied into out_buf (*out_len, *out_af set),
+ * 1 when no inbound packet is currently queued, or a negative HostAbiStatus code on error. */
+int32_t nexus_host_tunnel_pop_inbound(
+    uint64_t host_handle,
+    uint8_t* out_buf,
+    size_t   out_cap,
+    size_t*  out_len,
+    int32_t* out_af
+);
+int32_t nexus_host_tunnel_notify_network_transition(
+    uint64_t       host_handle,
+    const uint8_t* transport_ptr,
+    size_t         transport_len
+);
+int32_t nexus_host_tunnel_detach(uint64_t host_handle);
+
 #ifdef __cplusplus
 }
 #endif

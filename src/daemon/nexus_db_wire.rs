@@ -1676,12 +1676,46 @@ pub async fn api_db_live_sse(req: &mut Request, depot: &mut Depot, res: &mut Res
 // 3. Networked PostgreSQL v3 Wire Protocol Listener (`--pgwire-addr`)
 // =============================================================================
 
+/// Validate PG/MySQL plaintext wire listener bind policy (consistent with `UxGateway` / IO-C):
+/// - Loopback binds (`127.0.0.1`, `::1`, `localhost`) are permitted by default.
+/// - Non-loopback plaintext binds FAIL CLOSED unless BOTH `require_auth` (`--wire-require-auth`)
+///   AND explicit plaintext opt-in (`allow_insecure_non_loopback`, i.e. `--dev-allow-insecure-http`)
+///   are set.
+#[cfg(any(feature = "db-pgwire", feature = "db-mysqlwire"))]
+pub fn validate_wire_listener_bind(
+    protocol: &str,
+    addr: &str,
+    require_auth: bool,
+    allow_insecure_non_loopback: bool,
+) -> anyhow::Result<()> {
+    crate::ux::gateway::validate_bind_addr(addr, protocol).map_err(|e| anyhow::anyhow!(e))?;
+    if !crate::ux::gateway::is_loopback_bind_addr(addr) {
+        if !require_auth {
+            anyhow::bail!(
+                "Refusing to bind {} wire listener on non-loopback address '{}' without --wire-require-auth",
+                protocol,
+                addr
+            );
+        }
+        if !allow_insecure_non_loopback {
+            anyhow::bail!(
+                "Refusing to bind plaintext {} wire listener on non-loopback address '{}' without explicit opt-in (--dev-allow-insecure-http); bind to loopback or tunnel over WireGuard",
+                protocol,
+                addr
+            );
+        }
+    }
+    Ok(())
+}
+
 #[cfg(feature = "db-pgwire")]
 pub async fn spawn_pgwire_listener(
     addr: &str,
     st: Arc<DaemonState>,
     require_auth: bool,
+    allow_insecure_non_loopback: bool,
 ) -> anyhow::Result<JoinHandle<()>> {
+    validate_wire_listener_bind("pgwire", addr, require_auth, allow_insecure_non_loopback)?;
     let listener = TcpListener::bind(addr).await?;
     let handle = tokio::spawn(async move {
         loop {
@@ -1753,7 +1787,7 @@ async fn run_pgwire_message_loop(
     mut session: nexus_db::pgwire::PgWireSession,
     mut buf: Vec<u8>,
 ) -> anyhow::Result<()> {
-    use nexus_db::pgwire::PgWireSession;
+    use nexus_db::pgwire::{PgExecuteResolve, PgWireSession};
 
     let mut tmp = [0u8; 4096];
     loop {
@@ -1761,7 +1795,9 @@ async fn run_pgwire_message_loop(
             if frame.first().copied() == Some(b'X') {
                 return Ok(());
             }
-            // Intercept Simple Query ('Q') so mutations replicate cluster-wide through OpenRaft leader!
+            // Intercept BOTH Simple Query ('Q') AND Extended Query Execute ('E') so ALL
+            // statements (including prepared/parameterized mutations) route through shard-aware
+            // cluster execution (`resolve_shard_for_namespace` + OpenRaft leader WAL replication)!
             if let Some(sql) = PgWireSession::extract_simple_query_sql(&frame) {
                 if session.require_auth && !session.authenticated {
                     let resp = PgWireSession::encode_query_error_response(
@@ -1793,6 +1829,36 @@ async fn run_pgwire_message_loop(
                 };
                 stream.write_all(&resp).await?;
                 stream.flush().await?;
+            } else if let Some(exec_res) = session.resolve_execute_frame(&frame) {
+                let resp = match exec_res {
+                    PgExecuteResolve::Ready { sql, bindings } => {
+                        match execute_cluster_surql_with_auth(
+                            &st,
+                            &session.ns,
+                            &session.database,
+                            &sql,
+                            bindings,
+                            session.auth.clone(),
+                        )
+                        .await
+                        {
+                            Ok((outcomes, _pos)) => {
+                                let rows: Vec<DbValue> = outcomes
+                                    .into_iter()
+                                    .last()
+                                    .map(|o| o.result)
+                                    .unwrap_or_default();
+                                PgWireSession::encode_extended_execute_result(&rows)
+                            }
+                            Err(e) => PgWireSession::encode_extended_error_response(&e.to_string()),
+                        }
+                    }
+                    PgExecuteResolve::Error(msg) => {
+                        PgWireSession::encode_extended_error_response(&msg)
+                    }
+                };
+                stream.write_all(&resp).await?;
+                stream.flush().await?;
             } else {
                 if frame.first().copied() == Some(b'p') {
                     let _ = sync_follower_nexus_db_once(&st).await;
@@ -1821,7 +1887,9 @@ pub async fn spawn_mysqlwire_listener(
     addr: &str,
     st: Arc<DaemonState>,
     require_auth: bool,
+    allow_insecure_non_loopback: bool,
 ) -> anyhow::Result<JoinHandle<()>> {
+    validate_wire_listener_bind("mysqlwire", addr, require_auth, allow_insecure_non_loopback)?;
     let listener = TcpListener::bind(addr).await?;
     let next_conn_id = Arc::new(std::sync::atomic::AtomicU32::new(1));
     let handle = tokio::spawn(async move {
@@ -1846,7 +1914,7 @@ async fn handle_mysqlwire_connection(
     conn_id: u32,
     require_auth: bool,
 ) -> anyhow::Result<()> {
-    use nexus_db::mysqlwire::MySqlWireSession;
+    use nexus_db::mysqlwire::{MySqlStmtExecuteResolve, MySqlWireSession};
 
     let mut session = if require_auth {
         MySqlWireSession::new_authenticated(st.nexus_db.clone(), "nexus", "main", conn_id)
@@ -1891,6 +1959,12 @@ async fn handle_mysqlwire_connection(
                     stream.flush().await?;
                     continue;
                 }
+                if let Some(bootstrap_reply) = session.try_handle_driver_bootstrap_query(seq, &sql)
+                {
+                    stream.write_all(&bootstrap_reply).await?;
+                    stream.flush().await?;
+                    continue;
+                }
                 let reply = match execute_cluster_surql_with_auth(
                     &st,
                     &session.ns,
@@ -1915,6 +1989,43 @@ async fn handle_mysqlwire_connection(
                         "42000",
                         &e.to_string(),
                     ),
+                };
+                stream.write_all(&reply).await?;
+                stream.flush().await?;
+            } else if let Some(stmt_res) = session.resolve_stmt_execute(&payload) {
+                let reply = match stmt_res {
+                    MySqlStmtExecuteResolve::Ready { sql, bindings } => {
+                        match execute_cluster_surql_with_auth(
+                            &st,
+                            &session.ns,
+                            &session.database,
+                            &sql,
+                            bindings,
+                            session.auth.clone(),
+                        )
+                        .await
+                        {
+                            Ok((outcomes, _pos)) => {
+                                let rows: Vec<DbValue> = outcomes
+                                    .into_iter()
+                                    .last()
+                                    .map(|o| o.result)
+                                    .unwrap_or_default();
+                                MySqlWireSession::encode_query_result_packets(seq, &rows)
+                            }
+                            Err(e) => MySqlWireSession::encode_query_error_packet(
+                                seq,
+                                1064,
+                                "42000",
+                                &e.to_string(),
+                            ),
+                        }
+                    }
+                    MySqlStmtExecuteResolve::Error {
+                        code,
+                        sql_state,
+                        msg,
+                    } => MySqlWireSession::encode_query_error_packet(seq, code, sql_state, &msg),
                 };
                 stream.write_all(&reply).await?;
                 stream.flush().await?;

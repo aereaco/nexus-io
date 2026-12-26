@@ -1459,6 +1459,61 @@ fn format_micro_za(micro: i64) -> String {
     format!("{}{}.{:06}", sign, abs / MICRO_ZA_PER_ZA, abs % MICRO_ZA_PER_ZA)
 }
 
+/// `GET /api/v1/economy/summary` — Authenticated (`ReadOnly`) summary of VPR/RLP/GCI state.
+#[handler]
+pub async fn api_economy_summary(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    if authenticate_operator(req, &st, OperatorRole::ReadOnly, false, res)
+        .await
+        .is_none()
+    {
+        return;
+    }
+    match st.openraft.state_machine.read_applied_state() {
+        Ok((last_applied, applied)) => {
+            let disputes_open = applied
+                .disputes
+                .values()
+                .filter(|d| {
+                    matches!(
+                        d.state,
+                        crate::mesh::openraft_proto::DisputeState::Escrowed
+                            | crate::mesh::openraft_proto::DisputeState::Appealed
+                    )
+                })
+                .count();
+            let mut formatted_balances: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+            for (acct, micro) in &applied.za_balances_micro {
+                formatted_balances.insert(
+                    acct.clone(),
+                    serde_json::json!({
+                        "micro_za": micro,
+                        "za": format_micro_za(*micro),
+                    }),
+                );
+            }
+            res.render(Json(serde_json::json!({
+                "ok": true,
+                "node_id": st.node_id,
+                "raft_applied_index": last_applied.map(|id| id.index).unwrap_or(0),
+                "accounts": applied.za_balances_micro.len(),
+                "balances": formatted_balances,
+                "za_balances_micro": applied.za_balances_micro,
+                "ledger_entries": applied.economic_ledger.len(),
+                "disputes_total": applied.disputes.len(),
+                "disputes_open": disputes_open,
+                "slashes_finalized": applied.slashes.len(),
+                "settlement_epochs": applied.settlements.len(),
+                "gci": applied.gci
+            })));
+        }
+        Err(e) => {
+            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+        }
+    }
+}
+
 #[handler]
 pub async fn api_economy_balances(req: &mut Request, depot: &mut Depot, res: &mut Response) {
     let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();

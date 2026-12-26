@@ -125,21 +125,21 @@ class NexusHostActivity : Activity() {
         workerThread = HandlerThread("nexus-nxhb-worker").apply { start() }
         workerHandler = Handler(workerThread.looper)
 
-        val initCfg = JSONObject()
-            .put("app_id", packageName)
-            .put("db_path", "${filesDir.absolutePath}/nexus.db")
-            .put("allowed_db_ns", "mobile")
-            .put("allowed_db_name", "app")
-            .put(
-                "granted_capabilities",
-                listOf("hw.info", "hw.audio", "hw.bus", "os.ui", "os.clipboard", "db.read", "db.write")
-            )
-        intent.getStringExtra("mesh_api_url")?.let { initCfg.put("mesh_api_url", it) }
-        intent.getStringExtra("mesh_tls_ca_pem")?.let { initCfg.put("mesh_tls_ca_pem", it) }
-        intent.getStringExtra("mesh_key_id")?.let { initCfg.put("mesh_key_id", it) }
-        intent.getStringExtra("mesh_privkey_b64")?.let { initCfg.put("mesh_privkey_b64", it) }
+        val initOverrides = JSONObject()
+        intent.getStringExtra("mesh_api_url")?.takeIf { it.isNotBlank() }?.let {
+            initOverrides.put("mesh_api_url", it)
+        }
+        intent.getStringExtra("mesh_tls_ca_pem")?.takeIf { it.isNotBlank() }?.let {
+            initOverrides.put("mesh_tls_ca_pem", it)
+        }
+        intent.getStringExtra("mesh_key_id")?.takeIf { it.isNotBlank() }?.let {
+            initOverrides.put("mesh_key_id", it)
+        }
+        intent.getStringExtra("mesh_privkey_b64")?.takeIf { it.isNotBlank() }?.let {
+            initOverrides.put("mesh_privkey_b64", it)
+        }
 
-        hostHandle = NexusSharedHostRuntime.ensureInitialized(applicationContext)
+        hostHandle = NexusSharedHostRuntime.ensureInitialized(applicationContext, initOverrides)
         if (hostHandle > 0L) {
             NexusNativeAbi.hostRegisterAdapter(hostHandle, this)
             NexusNativeAbi.hostNotifyLifecycle(hostHandle, 0 /* LAUNCHING */)

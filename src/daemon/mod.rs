@@ -3145,6 +3145,34 @@ async fn deploy_cell_orchestrated(
     }))
 }
 
+/// `GET /api/v1/cells` — Authenticated (`ReadOnly`) listing of deployed cells from OpenRaft state.
+#[handler]
+async fn api_list_cells(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    if authenticate_operator(req, &st, OperatorRole::ReadOnly, false, res)
+        .await
+        .is_none()
+    {
+        return;
+    }
+    match st.openraft.state_machine.read_applied_state() {
+        Ok((last_applied, applied)) => {
+            let cells: Vec<_> = applied.deployments.values().cloned().collect();
+            res.render(Json(serde_json::json!({
+                "ok": true,
+                "node_id": st.node_id,
+                "raft_applied_index": last_applied.map(|id| id.index).unwrap_or(0),
+                "count": cells.len(),
+                "cells": cells
+            })));
+        }
+        Err(e) => {
+            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+        }
+    }
+}
+
 #[handler]
 async fn api_inspect_cell(req: &mut Request, depot: &mut Depot, res: &mut Response) {
     let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
@@ -3661,6 +3689,7 @@ pub fn build_daemon_router(state: Arc<DaemonState>) -> Router {
                 .post(api_set_crypto_policy),
         )
         .push(Router::with_path("/api/v1/artifacts/publish").post(api_publish_artifact))
+        .push(Router::with_path("/api/v1/cells").get(api_list_cells))
         .push(Router::with_path("/api/v1/cells/deploy").post(api_deploy_cell))
         .push(
             Router::with_path("/api/v1/cells/{cell_id}/{replica_id}")
@@ -3789,6 +3818,7 @@ pub fn build_daemon_router(state: Arc<DaemonState>) -> Router {
                 .get(compute_econ::api_compute_enforcement),
         )
         // Slice 4 & Workstream 7: Live Economic Kernel, Evidence, Disputes, Slashes & Signed Settlements
+        .push(Router::with_path("/api/v1/economy/summary").get(compute_econ::api_economy_summary))
         .push(Router::with_path("/api/v1/economy/balances").get(compute_econ::api_economy_balances))
         .push(Router::with_path("/api/v1/economy/ledger").get(compute_econ::api_economy_ledger))
         .push(
@@ -3884,6 +3914,14 @@ pub fn build_daemon_router(state: Arc<DaemonState>) -> Router {
             Router::with_path("/mesh/v1/workloads/checkpoint")
                 .post(fabric::mesh_workload_checkpoint),
         )
+        .push(
+            Router::with_path("/mesh/v1/checkpoints/replicate")
+                .post(fabric::mesh_checkpoint_replicate),
+        )
+        .push(
+            Router::with_path("/mesh/v1/checkpoints/{cid}")
+                .get(fabric::mesh_checkpoint_get),
+        )
         // Universal Distributed Hardware Capability Fabric (API + internal ZCZS binary mesh plane)
         .push(
             Router::with_path("/api/v1/devices/advertise")
@@ -3905,6 +3943,10 @@ pub fn build_daemon_router(state: Arc<DaemonState>) -> Router {
                 .get(device_fabric::api_device_session_pop_frame),
         )
         .push(
+            Router::with_path("/api/v1/devices/sessions/{lease_id}/discard-tx-fault")
+                .post(device_fabric::api_device_session_discard_tx_fault),
+        )
+        .push(
             Router::with_path("/api/v1/devices/clock-sync")
                 .get(device_fabric::api_devices_clock_sync),
         )
@@ -3917,9 +3959,17 @@ pub fn build_daemon_router(state: Arc<DaemonState>) -> Router {
                 .get(device_fabric::mesh_device_preflight),
         )
         .push(
+            Router::with_path("/mesh/v1/devices/sessions/{lease_id}/open")
+                .post(device_fabric::mesh_device_session_open),
+        )
+        .push(
             Router::with_path("/mesh/v1/devices/sessions/{lease_id}/frames")
                 .post(device_fabric::mesh_device_session_push_frame)
                 .get(device_fabric::mesh_device_session_pop_frame),
+        )
+        .push(
+            Router::with_path("/mesh/v1/devices/sessions/{lease_id}/discard-tx-fault")
+                .post(device_fabric::mesh_device_session_discard_tx_fault),
         )
         .push(
             Router::with_path("/mesh/v1/devices/sessions/{lease_id}/close")
@@ -4854,9 +4904,14 @@ pub async fn spawn_node_daemon(cfg: NodeDaemonConfig) -> Result<SpawnedDaemonHan
     #[cfg(feature = "db-pgwire")]
     let pgwire_task = if let Some(ref addr) = cfg.pgwire_addr {
         Some(
-            nexus_db_wire::spawn_pgwire_listener(addr, state.clone(), cfg.wire_require_auth)
-                .await
-                .with_context(|| format!("Failed binding pgwire listener on '{}'", addr))?,
+            nexus_db_wire::spawn_pgwire_listener(
+                addr,
+                state.clone(),
+                cfg.wire_require_auth,
+                cfg.dev_allow_insecure_http,
+            )
+            .await
+            .with_context(|| format!("Failed binding pgwire listener on '{}'", addr))?,
         )
     } else {
         None
@@ -4867,9 +4922,14 @@ pub async fn spawn_node_daemon(cfg: NodeDaemonConfig) -> Result<SpawnedDaemonHan
     #[cfg(feature = "db-mysqlwire")]
     let mysqlwire_task = if let Some(ref addr) = cfg.mysqlwire_addr {
         Some(
-            nexus_db_wire::spawn_mysqlwire_listener(addr, state.clone(), cfg.wire_require_auth)
-                .await
-                .with_context(|| format!("Failed binding mysqlwire listener on '{}'", addr))?,
+            nexus_db_wire::spawn_mysqlwire_listener(
+                addr,
+                state.clone(),
+                cfg.wire_require_auth,
+                cfg.dev_allow_insecure_http,
+            )
+            .await
+            .with_context(|| format!("Failed binding mysqlwire listener on '{}'", addr))?,
         )
     } else {
         None

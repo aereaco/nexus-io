@@ -120,7 +120,12 @@ impl HostOpCode {
 /// `NexusHostFrameHeader` while letting hosts discover optional extensions cleanly).
 pub fn advertised_abi_capabilities() -> Vec<&'static str> {
     #[allow(unused_mut)]
-    let mut caps = vec!["nxhb.v1.core", "nxhb.v1.vault", "nxhb.v1.mesh_devices"];
+    let mut caps = vec![
+        "nxhb.v1.core",
+        "nxhb.v1.vault",
+        "nxhb.v1.mesh_devices",
+        "nxhb.v1.ios_packet_tunnel",
+    ];
     #[cfg(feature = "net-vpn")]
     caps.push("nxhb.v1.mesh_overlay");
     caps
@@ -566,6 +571,30 @@ impl PlatformAdapter for FfiDynamicPlatformAdapter {
 // 3. Authoritative Rust Host Session Registry (Lifecycle-Safe & Authorized)
 // =============================================================================
 
+const MAX_TUNNEL_QUEUE_PACKETS: usize = 1024;
+const MAX_IP_PACKET_BYTES: usize = 65_535;
+const MIN_IPV4_HEADER_BYTES: usize = 20;
+const MIN_IPV6_HEADER_BYTES: usize = 40;
+
+#[derive(Debug, Default)]
+struct TunnelBridgeState {
+    attached: bool,
+    config_json: Option<Value>,
+    outbound_packets: VecDeque<(i32, Vec<u8>)>,
+    inbound_packets: VecDeque<(i32, Vec<u8>)>,
+    last_transport: Option<String>,
+    network_transitions: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostTunnelSnapshot {
+    pub attached: bool,
+    pub outbound_queued: usize,
+    pub inbound_queued: usize,
+    pub last_transport: Option<String>,
+    pub network_transitions: u64,
+}
+
 struct HostSession {
     handle_id: u64,
     owner_tag: String,
@@ -582,6 +611,8 @@ struct HostSession {
     /// Stage 4: Embedded authoritative `NexusNodeDaemon` (real OpenRaft learner + local persistent
     /// `NexusDb` + PQ-WireGuard `LiveWgTunnel` + shared `HardwareRegistry`), managed exclusively by Rust.
     embedded_daemon: std::sync::Mutex<Option<crate::daemon::SpawnedDaemonHandle>>,
+    /// IO-D4: Bidirectional iOS/Mobile `NEPacketTunnelProvider` packet-tunnel bridge state.
+    tunnel_bridge: std::sync::Mutex<TunnelBridgeState>,
 }
 
 impl Drop for HostSession {
@@ -2025,6 +2056,7 @@ pub fn init_host_session(cfg: HostInitConfig) -> Result<u64, String> {
         vault_keys: RwLock::new(BTreeMap::new()),
         mesh_rt: std::sync::Mutex::new(None),
         embedded_daemon: std::sync::Mutex::new(None),
+        tunnel_bridge: std::sync::Mutex::new(TunnelBridgeState::default()),
     });
     sessions_map()
         .write()
@@ -2208,6 +2240,273 @@ pub extern "C" fn nexus_host_shutdown(host_handle: u64) -> i32 {
     } else {
         HostAbiStatus::InvalidHandle as i32
     }
+}
+
+// =============================================================================
+// 4b. IO-D4: Capability-Negotiated iOS/Mobile Packet Tunnel C-ABI Extension
+// =============================================================================
+
+/// Validate raw IPv4/IPv6 packet header against minimum RFC lengths and version nibble.
+fn validate_ip_tunnel_packet(pkt: &[u8]) -> Result<u8, HostAbiStatus> {
+    if pkt.is_empty() || pkt.len() > MAX_IP_PACKET_BYTES {
+        return Err(HostAbiStatus::InvalidPayload);
+    }
+    let version = pkt[0] >> 4;
+    match version {
+        4 if pkt.len() >= MIN_IPV4_HEADER_BYTES => Ok(4),
+        6 if pkt.len() >= MIN_IPV6_HEADER_BYTES => Ok(6),
+        _ => Err(HostAbiStatus::InvalidPayload),
+    }
+}
+
+/// Rust-native helper to enqueue a decrypted inbound IP packet for delivery to the mobile TUN flow.
+pub fn host_tunnel_enqueue_inbound(
+    handle_id: u64,
+    address_family: i32,
+    packet: Vec<u8>,
+) -> Result<(), HostAbiStatus> {
+    validate_ip_tunnel_packet(&packet)?;
+    let session = sessions_map()
+        .read()
+        .map_err(|_| HostAbiStatus::InternalError)?
+        .get(&handle_id)
+        .cloned()
+        .ok_or(HostAbiStatus::InvalidHandle)?;
+    let mut tb = session
+        .tunnel_bridge
+        .lock()
+        .map_err(|_| HostAbiStatus::InternalError)?;
+    if !tb.attached {
+        return Err(HostAbiStatus::InvalidHandle);
+    }
+    if tb.inbound_packets.len() >= MAX_TUNNEL_QUEUE_PACKETS {
+        tb.inbound_packets.pop_front();
+    }
+    tb.inbound_packets.push_back((address_family, packet));
+    Ok(())
+}
+
+/// Rust-native helper to pop an outbound IP packet forwarded from the mobile TUN flow.
+pub fn host_tunnel_pop_outbound(handle_id: u64) -> Result<Option<(i32, Vec<u8>)>, HostAbiStatus> {
+    let session = sessions_map()
+        .read()
+        .map_err(|_| HostAbiStatus::InternalError)?
+        .get(&handle_id)
+        .cloned()
+        .ok_or(HostAbiStatus::InvalidHandle)?;
+    let mut tb = session
+        .tunnel_bridge
+        .lock()
+        .map_err(|_| HostAbiStatus::InternalError)?;
+    if !tb.attached {
+        return Err(HostAbiStatus::InvalidHandle);
+    }
+    Ok(tb.outbound_packets.pop_front())
+}
+
+/// Rust-native observability snapshot of a host session's packet-tunnel bridge.
+pub fn host_tunnel_snapshot(handle_id: u64) -> Option<HostTunnelSnapshot> {
+    let session = sessions_map().read().ok()?.get(&handle_id)?.clone();
+    let tb = session.tunnel_bridge.lock().ok()?;
+    Some(HostTunnelSnapshot {
+        attached: tb.attached,
+        outbound_queued: tb.outbound_packets.len(),
+        inbound_queued: tb.inbound_packets.len(),
+        last_transport: tb.last_transport.clone(),
+        network_transitions: tb.network_transitions,
+    })
+}
+
+/// Attach a mobile `NEPacketTunnelProvider` packet-tunnel bridge to `host_handle`.
+///
+/// # Safety
+/// If `config_len > 0`, `config_ptr` must point to `config_len` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn nexus_host_tunnel_attach(
+    host_handle: u64,
+    config_ptr: *const u8,
+    config_len: usize,
+) -> i32 {
+    let parsed_cfg = if !config_ptr.is_null() && config_len > 0 {
+        let slice = std::slice::from_raw_parts(config_ptr, config_len);
+        match serde_json::from_slice::<Value>(slice) {
+            Ok(v) => Some(v),
+            Err(_) => return -(HostAbiStatus::InvalidPayload as i32),
+        }
+    } else {
+        None
+    };
+    let session = sessions_map()
+        .read()
+        .ok()
+        .and_then(|m| m.get(&host_handle).cloned());
+    let Some(session) = session else {
+        return -(HostAbiStatus::InvalidHandle as i32);
+    };
+    let Ok(mut tb) = session.tunnel_bridge.lock() else {
+        return -(HostAbiStatus::InternalError as i32);
+    };
+    tb.attached = true;
+    tb.config_json = parsed_cfg;
+    tb.outbound_packets.clear();
+    tb.inbound_packets.clear();
+    HostAbiStatus::Ok as i32
+}
+
+/// Forward a raw IPv4/IPv6 packet read from iOS `NEPacketTunnelFlow` into Rust.
+///
+/// # Safety
+/// `pkt_ptr` must be readable for `pkt_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn nexus_host_tunnel_push_outbound(
+    host_handle: u64,
+    pkt_ptr: *const u8,
+    pkt_len: usize,
+    address_family: i32,
+) -> i32 {
+    if pkt_ptr.is_null() || pkt_len == 0 {
+        return -(HostAbiStatus::InvalidPayload as i32);
+    }
+    let pkt = std::slice::from_raw_parts(pkt_ptr, pkt_len);
+    if let Err(st) = validate_ip_tunnel_packet(pkt) {
+        return -(st as i32);
+    }
+    let session = sessions_map()
+        .read()
+        .ok()
+        .and_then(|m| m.get(&host_handle).cloned());
+    let Some(session) = session else {
+        return -(HostAbiStatus::InvalidHandle as i32);
+    };
+    let Ok(mut tb) = session.tunnel_bridge.lock() else {
+        return -(HostAbiStatus::InternalError as i32);
+    };
+    if !tb.attached {
+        return -(HostAbiStatus::InvalidHandle as i32);
+    }
+    if tb.outbound_packets.len() >= MAX_TUNNEL_QUEUE_PACKETS {
+        tb.outbound_packets.pop_front();
+    }
+    tb.outbound_packets.push_back((address_family, pkt.to_vec()));
+    HostAbiStatus::Ok as i32
+}
+
+/// Pop the next decrypted inbound IP packet from Rust into caller-owned `out_buf`.
+/// Returns `0` if a packet was written, `1` if queue is empty, or negative `HostAbiStatus` on error.
+///
+/// # Safety
+/// `out_buf` must be writable for `out_cap` bytes; `out_len` and `out_af` must be valid pointers.
+#[no_mangle]
+pub unsafe extern "C" fn nexus_host_tunnel_pop_inbound(
+    host_handle: u64,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+    out_af: *mut i32,
+) -> i32 {
+    if out_buf.is_null() || out_len.is_null() || out_af.is_null() {
+        return -(HostAbiStatus::InvalidFrame as i32);
+    }
+    let session = sessions_map()
+        .read()
+        .ok()
+        .and_then(|m| m.get(&host_handle).cloned());
+    let Some(session) = session else {
+        return -(HostAbiStatus::InvalidHandle as i32);
+    };
+    let Ok(mut tb) = session.tunnel_bridge.lock() else {
+        return -(HostAbiStatus::InternalError as i32);
+    };
+    if !tb.attached {
+        return -(HostAbiStatus::InvalidHandle as i32);
+    }
+    let Some((af, pkt)) = tb.inbound_packets.front() else {
+        *out_len = 0;
+        *out_af = 0;
+        return 1; // Queue empty
+    };
+    if pkt.len() > out_cap {
+        *out_len = pkt.len();
+        *out_af = *af;
+        return -(HostAbiStatus::InvalidPayload as i32);
+    }
+    let (af, pkt) = tb.inbound_packets.pop_front().unwrap();
+    std::ptr::copy_nonoverlapping(pkt.as_ptr(), out_buf, pkt.len());
+    *out_len = pkt.len();
+    *out_af = af;
+    0
+}
+
+/// Notify Rust of a mobile network transition (`wifi` / `cellular` / `ethernet` / `other`).
+/// Emits a structured host event and triggers `on_network_changed()` on any active WireGuard tunnel.
+///
+/// # Safety
+/// If `transport_len > 0`, `transport_ptr` must be readable for `transport_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn nexus_host_tunnel_notify_network_transition(
+    host_handle: u64,
+    transport_ptr: *const u8,
+    transport_len: usize,
+) -> i32 {
+    let transport = if !transport_ptr.is_null() && transport_len > 0 {
+        let slice = std::slice::from_raw_parts(transport_ptr, transport_len);
+        String::from_utf8_lossy(slice).trim().to_string()
+    } else {
+        "unknown".to_string()
+    };
+    let session = sessions_map()
+        .read()
+        .ok()
+        .and_then(|m| m.get(&host_handle).cloned());
+    let Some(session) = session else {
+        return -(HostAbiStatus::InvalidHandle as i32);
+    };
+    {
+        let Ok(mut tb) = session.tunnel_bridge.lock() else {
+            return -(HostAbiStatus::InternalError as i32);
+        };
+        if !tb.attached {
+            return -(HostAbiStatus::InvalidHandle as i32);
+        }
+        tb.last_transport = Some(transport.clone());
+        tb.network_transitions = tb.network_transitions.saturating_add(1);
+    }
+    let seq = session.next_event_seq.fetch_add(1, Ordering::AcqRel) + 1;
+    if let Ok(mut q) = session.events.write() {
+        if q.len() >= 512 {
+            q.pop_front();
+        }
+        q.push_back(UiEvent {
+            seq,
+            node_id: 0,
+            event_type: "tunnel.network_transition".into(),
+            payload: transport,
+        });
+    }
+    #[cfg(feature = "net-vpn")]
+    {
+        let _ = notify_embedded_network_changed(host_handle);
+    }
+    HostAbiStatus::Ok as i32
+}
+
+/// Detach the mobile packet-tunnel bridge and clear queued packets idempotently.
+#[no_mangle]
+pub extern "C" fn nexus_host_tunnel_detach(host_handle: u64) -> i32 {
+    let session = sessions_map()
+        .read()
+        .ok()
+        .and_then(|m| m.get(&host_handle).cloned());
+    let Some(session) = session else {
+        return -(HostAbiStatus::InvalidHandle as i32);
+    };
+    let Ok(mut tb) = session.tunnel_bridge.lock() else {
+        return -(HostAbiStatus::InternalError as i32);
+    };
+    tb.attached = false;
+    tb.outbound_packets.clear();
+    tb.inbound_packets.clear();
+    HostAbiStatus::Ok as i32
 }
 
 // =============================================================================

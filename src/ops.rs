@@ -64,7 +64,12 @@ fn canonical_backup_signing_bytes(
     .into_bytes()
 }
 
-fn collect_cas_files_recursive(root: &Path, cur: &Path, out: &mut Vec<(String, Vec<u8>)>) -> Result<()> {
+fn collect_cas_files_recursive_with_prefix(
+    root: &Path,
+    cur: &Path,
+    prefix: &str,
+    out: &mut Vec<(String, Vec<u8>)>,
+) -> Result<()> {
     if !cur.exists() {
         return Ok(());
     }
@@ -75,13 +80,18 @@ fn collect_cas_files_recursive(root: &Path, cur: &Path, out: &mut Vec<(String, V
     for entry in entries {
         let p = entry.path();
         if p.is_dir() {
-            collect_cas_files_recursive(root, &p, out)?;
+            collect_cas_files_recursive_with_prefix(root, &p, prefix, out)?;
         } else if p.is_file() {
-            let rel = p
+            let rel_inner = p
                 .strip_prefix(root)
                 .unwrap_or(&p)
                 .to_string_lossy()
                 .replace('\\', "/");
+            let rel = if prefix.is_empty() {
+                rel_inner
+            } else {
+                format!("{}/{}", prefix.trim_end_matches('/'), rel_inner)
+            };
             let data = std::fs::read(&p)?;
             out.push((rel, data));
         }
@@ -89,11 +99,22 @@ fn collect_cas_files_recursive(root: &Path, cur: &Path, out: &mut Vec<(String, V
     Ok(())
 }
 
-/// Export a PQ-signed, BLAKE3-verified `NXBKUP01` archive containing `NexusDb`'s `NXDBSNAP`
-/// snapshot + every raw file in `cas_dir`.
-pub fn export_signed_backup(
+fn validate_safe_rel_path(rel: &str) -> Result<()> {
+    if rel.is_empty()
+        || rel.contains("..")
+        || rel.starts_with('/')
+        || rel.starts_with('\\')
+        || rel.contains(':')
+        || rel.contains('\0')
+    {
+        anyhow::bail!("Unsafe CAS relative path '{}' in backup archive", rel);
+    }
+    Ok(())
+}
+
+fn write_signed_backup_files(
     nexus_db: &nexus_db::NexusDb,
-    cas_dir: &Path,
+    cas_files: Vec<(String, Vec<u8>)>,
     out_file: &Path,
     signer_key_id: &str,
     sig_alg: SignatureAlgorithm,
@@ -101,8 +122,6 @@ pub fn export_signed_backup(
 ) -> Result<BackupArchiveManifest> {
     let (wal_term, wal_lsn) = nexus_db.wal_head()?;
     let db_snap = nexus_db.export_binary_snapshot()?;
-    let mut cas_files = Vec::new();
-    collect_cas_files_recursive(cas_dir, cas_dir, &mut cas_files)?;
 
     // Build deterministic binary payload:
     // [db_snap_len: u64 BE][db_snap_bytes][cas_count: u32 BE]
@@ -114,6 +133,7 @@ pub fn export_signed_backup(
 
     let mut cas_entries = Vec::with_capacity(cas_files.len());
     for (rel, data) in &cas_files {
+        validate_safe_rel_path(rel)?;
         let rel_b = rel.as_bytes();
         if rel_b.len() > u16::MAX as usize {
             anyhow::bail!("CAS relative path too long: {}", rel);
@@ -158,7 +178,9 @@ pub fn export_signed_backup(
     let manifest_bytes = serde_json::to_vec(&manifest)?;
 
     if let Some(parent) = out_file.parent() {
-        std::fs::create_dir_all(parent)?;
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
     }
     let mut archive = Vec::with_capacity(12 + manifest_bytes.len() + payload.len());
     archive.put_slice(BACKUP_ARCHIVE_MAGIC);
@@ -171,17 +193,63 @@ pub fn export_signed_backup(
     Ok(manifest)
 }
 
-/// Fail-closed restore of a PQ-signed `NXBKUP01` backup archive into `target_nexus_db` + `target_cas_dir`.
-/// Verifies BOTH the PQ/classical signature AND full payload BLAKE3 digest BEFORE mutating disk!
-pub fn restore_signed_backup(
-    archive_file: &Path,
-    target_nexus_db: &nexus_db::NexusDb,
-    target_cas_dir: &Path,
+/// Export a PQ-signed, BLAKE3-verified `NXBKUP01` archive containing `NexusDb`'s `NXDBSNAP`
+/// snapshot + every raw file in `cas_dir`.
+pub fn export_signed_backup(
+    nexus_db: &nexus_db::NexusDb,
+    cas_dir: &Path,
+    out_file: &Path,
+    signer_key_id: &str,
+    sig_alg: SignatureAlgorithm,
+    signer_sk_b64: &str,
+) -> Result<BackupArchiveManifest> {
+    let mut cas_files = Vec::new();
+    collect_cas_files_recursive_with_prefix(cas_dir, cas_dir, "", &mut cas_files)?;
+    write_signed_backup_files(
+        nexus_db,
+        cas_files,
+        out_file,
+        signer_key_id,
+        sig_alg,
+        signer_sk_b64,
+    )
+}
+
+/// Export a PQ-signed, BLAKE3-verified `NXBKUP01` archive from a Nexus-IO node `data_dir`.
+/// Archives both the authoritative `<data_dir>/nexus-blobs` CAS layout and any legacy
+/// `<data_dir>/cas` directory without dropping blobs from either location.
+pub fn export_signed_backup_data_dir(
+    nexus_db: &nexus_db::NexusDb,
+    data_dir: &Path,
+    out_file: &Path,
+    signer_key_id: &str,
+    sig_alg: SignatureAlgorithm,
+    signer_sk_b64: &str,
+) -> Result<BackupArchiveManifest> {
+    let mut cas_files = Vec::new();
+    let blobs_dir = data_dir.join("nexus-blobs");
+    if blobs_dir.exists() {
+        collect_cas_files_recursive_with_prefix(&blobs_dir, &blobs_dir, "nexus-blobs", &mut cas_files)?;
+    }
+    let legacy_cas_dir = data_dir.join("cas");
+    if legacy_cas_dir.exists() {
+        collect_cas_files_recursive_with_prefix(&legacy_cas_dir, &legacy_cas_dir, "cas", &mut cas_files)?;
+    }
+    write_signed_backup_files(
+        nexus_db,
+        cas_files,
+        out_file,
+        signer_key_id,
+        sig_alg,
+        signer_sk_b64,
+    )
+}
+
+fn parse_and_verify_backup_archive(
+    raw: &[u8],
     trusted_sig_alg: SignatureAlgorithm,
     trusted_pubkey_b64: &str,
-) -> Result<BackupArchiveManifest> {
-    let raw = std::fs::read(archive_file)
-        .with_context(|| format!("Failed reading backup archive '{}'", archive_file.display()))?;
+) -> Result<(BackupArchiveManifest, Vec<u8>, Vec<(String, Vec<u8>)>)> {
     if raw.len() < 12 || &raw[0..8] != BACKUP_ARCHIVE_MAGIC {
         anyhow::bail!("Invalid backup archive magic (expected NXBKUP01)");
     }
@@ -230,51 +298,143 @@ pub fn restore_signed_backup(
     )
     .map_err(|e| anyhow!("Backup archive signature verification failed: {}", e))?;
 
-    // Parse payload strictly before touching target DB or CAS!
+    // Parse and verify EVERY CAS entry strictly before touching target DB or disk!
     if payload.len() < 12 {
         anyhow::bail!("Truncated backup archive payload header");
     }
     let db_len = u64::from_be_bytes(payload[0..8].try_into().unwrap()) as usize;
+    if db_len as u64 != manifest.nexus_db_snapshot_bytes {
+        anyhow::bail!(
+            "Backup archive DB snapshot length mismatch: payload={}, manifest={}",
+            db_len,
+            manifest.nexus_db_snapshot_bytes
+        );
+    }
     if payload.len() < 8 + db_len + 4 {
         anyhow::bail!("Truncated NexusDb snapshot inside backup archive");
     }
-    let db_snap = &payload[8..8 + db_len];
+    let db_snap = payload[8..8 + db_len].to_vec();
     let mut pos = 8 + db_len;
     let cas_count = u32::from_be_bytes(payload[pos..pos + 4].try_into().unwrap()) as usize;
     pos += 4;
+    if cas_count != manifest.cas_entries.len() {
+        anyhow::bail!(
+            "Backup archive CAS entry count mismatch: payload={}, manifest={}",
+            cas_count,
+            manifest.cas_entries.len()
+        );
+    }
 
-    let mut cas_restores: Vec<(String, &[u8])> = Vec::with_capacity(cas_count);
-    for _ in 0..cas_count {
+    let mut cas_restores: Vec<(String, Vec<u8>)> = Vec::with_capacity(cas_count);
+    for (idx, expected) in manifest.cas_entries.iter().enumerate() {
         if pos + 2 > payload.len() {
-            anyhow::bail!("Truncated CAS path length in backup archive");
+            anyhow::bail!("Truncated CAS path length in backup archive at entry {}", idx);
         }
         let rel_len = u16::from_be_bytes(payload[pos..pos + 2].try_into().unwrap()) as usize;
         pos += 2;
         if pos + rel_len + 8 > payload.len() {
-            anyhow::bail!("Truncated CAS entry header in backup archive");
+            anyhow::bail!("Truncated CAS entry header in backup archive at entry {}", idx);
         }
         let rel = std::str::from_utf8(&payload[pos..pos + rel_len])
             .map_err(|_| anyhow!("Non-UTF8 CAS path in backup archive"))?
             .to_string();
-        if rel.contains("..") || rel.starts_with('/') || rel.starts_with('\\') {
-            anyhow::bail!("Unsafe CAS relative path '{}' in backup archive", rel);
+        validate_safe_rel_path(&rel)?;
+        if rel != expected.rel_path {
+            anyhow::bail!(
+                "Backup archive CAS entry {} path mismatch: payload='{}', manifest='{}'",
+                idx,
+                rel,
+                expected.rel_path
+            );
         }
         pos += rel_len;
         let data_len = u64::from_be_bytes(payload[pos..pos + 8].try_into().unwrap()) as usize;
         pos += 8;
+        if data_len as u64 != expected.size_bytes {
+            anyhow::bail!(
+                "Backup archive CAS entry '{}' size mismatch: payload={}, manifest={}",
+                rel,
+                data_len,
+                expected.size_bytes
+            );
+        }
         if pos + data_len > payload.len() {
-            anyhow::bail!("Truncated CAS blob payload in backup archive");
+            anyhow::bail!("Truncated CAS blob payload in backup archive for '{}'", rel);
         }
         let data = &payload[pos..pos + data_len];
         pos += data_len;
-        cas_restores.push((rel, data));
+        let actual_entry_hash = blake3::hash(data).to_hex().to_string();
+        if actual_entry_hash != expected.blake3_hex {
+            anyhow::bail!(
+                "Backup archive CAS entry '{}' BLAKE3 mismatch: expected {}, got {}",
+                rel,
+                expected.blake3_hex,
+                actual_entry_hash
+            );
+        }
+        cas_restores.push((rel, data.to_vec()));
+    }
+    if pos != payload.len() {
+        anyhow::bail!(
+            "Backup archive has {} unexpected trailing payload bytes",
+            payload.len() - pos
+        );
     }
 
-    // Verified! Now atomically install NexusDb snapshot & restore CAS files.
-    target_nexus_db.install_binary_snapshot(db_snap)?;
+    Ok((manifest, db_snap, cas_restores))
+}
+
+/// Fail-closed restore of a PQ-signed `NXBKUP01` backup archive into `target_nexus_db` + `target_cas_dir`.
+/// Verifies signature, payload BLAKE3, AND every individual CAS entry digest BEFORE mutating disk!
+pub fn restore_signed_backup(
+    archive_file: &Path,
+    target_nexus_db: &nexus_db::NexusDb,
+    target_cas_dir: &Path,
+    trusted_sig_alg: SignatureAlgorithm,
+    trusted_pubkey_b64: &str,
+) -> Result<BackupArchiveManifest> {
+    let raw = std::fs::read(archive_file)
+        .with_context(|| format!("Failed reading backup archive '{}'", archive_file.display()))?;
+    let (manifest, db_snap, cas_restores) =
+        parse_and_verify_backup_archive(&raw, trusted_sig_alg, trusted_pubkey_b64)?;
+
+    target_nexus_db.install_binary_snapshot(&db_snap)?;
     std::fs::create_dir_all(target_cas_dir)?;
     for (rel, data) in cas_restores {
         let dst = target_cas_dir.join(&rel);
+        if let Some(p) = dst.parent() {
+            std::fs::create_dir_all(p)?;
+        }
+        std::fs::write(&dst, data)?;
+    }
+
+    Ok(manifest)
+}
+
+/// Fail-closed restore of a PQ-signed `NXBKUP01` backup archive into a Nexus-IO node `target_data_dir`.
+/// Restores `nexus-blobs/...` into `<target_data_dir>/nexus-blobs/...`, preserves `cas/...`
+/// under `<target_data_dir>/cas/...`, and maps legacy unprefixed CAS entries into
+/// `<target_data_dir>/nexus-blobs/...` so no blobs are dropped.
+pub fn restore_signed_backup_data_dir(
+    archive_file: &Path,
+    target_nexus_db: &nexus_db::NexusDb,
+    target_data_dir: &Path,
+    trusted_sig_alg: SignatureAlgorithm,
+    trusted_pubkey_b64: &str,
+) -> Result<BackupArchiveManifest> {
+    let raw = std::fs::read(archive_file)
+        .with_context(|| format!("Failed reading backup archive '{}'", archive_file.display()))?;
+    let (manifest, db_snap, cas_restores) =
+        parse_and_verify_backup_archive(&raw, trusted_sig_alg, trusted_pubkey_b64)?;
+
+    target_nexus_db.install_binary_snapshot(&db_snap)?;
+    std::fs::create_dir_all(target_data_dir)?;
+    for (rel, data) in cas_restores {
+        let dst = if rel.starts_with("nexus-blobs/") || rel.starts_with("cas/") {
+            target_data_dir.join(&rel)
+        } else {
+            target_data_dir.join("nexus-blobs").join(&rel)
+        };
         if let Some(p) = dst.parent() {
             std::fs::create_dir_all(p)?;
         }

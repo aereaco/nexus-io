@@ -110,6 +110,153 @@ pub trait PhysicalDeviceSession: Send + Sync {
     fn close(&self);
 }
 
+/// Structured outcome when attempting to attach a real OS physical peripheral driver to an
+/// authorized lease session (IO-D3). Core capability/authorization contracts remain 100%
+/// independent of `hw-*` driver feature flags; this enum honestly distinguishes missing/disabled
+/// driver support from unavailable hardware, denied OS permissions, and driver init errors.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PhysicalDriverAttachOutcome {
+    Attached { driver_name: String },
+    UnsupportedOrDisabled { reason: String },
+    DeviceUnavailable { reason: String },
+    PermissionDenied { reason: String },
+    InitError { reason: String },
+}
+
+fn classify_driver_open_error(err: String) -> PhysicalDriverAttachOutcome {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("errno=13")
+        || lower.contains("errno=1)")
+        || lower.contains("permission")
+        || lower.contains("access denied")
+    {
+        PhysicalDriverAttachOutcome::PermissionDenied { reason: err }
+    } else if lower.contains("errno=2)")
+        || lower.contains("errno=19")
+        || lower.contains("errno=6)")
+        || lower.contains("errno=16")
+        || lower.contains("no such")
+        || lower.contains("unavailable")
+        || lower.contains("not found")
+        || lower.contains("busy")
+    {
+        PhysicalDriverAttachOutcome::DeviceUnavailable { reason: err }
+    } else {
+        PhysicalDriverAttachOutcome::InitError { reason: err }
+    }
+}
+
+/// Feature-gated OS physical peripheral driver factory matching canonical probed device IDs
+/// (`serial:*`, `bus:spidev*`, `audio:alsa:*`, `bt:hci*`, `camera:v4l2:*`, `audio:winmm:out:*`,
+/// `audio:winmm:in:*`, `camera:win32:*`).
+///
+/// Never fabricates a virtual driver; returns an explicit `PhysicalDriverAttachOutcome` when the
+/// relevant `hw-*` feature is not compiled, the device requires runtime bus parameters (e.g. I2C
+/// slave address or GPIO line offsets), or the OS hardware cannot be opened.
+pub fn open_physical_driver_for_device(
+    device_id: &str,
+) -> Result<std::sync::Arc<dyn PhysicalDeviceSession>, PhysicalDriverAttachOutcome> {
+    #[cfg(all(target_os = "linux", feature = "hw-embedded"))]
+    {
+        if let Some(tty) = device_id.strip_prefix("serial:") {
+            let path = format!("/dev/{}", tty);
+            return linux::LinuxSerialDriver::open(device_id, &path, 115_200)
+                .map(|d| std::sync::Arc::new(d) as std::sync::Arc<dyn PhysicalDeviceSession>)
+                .map_err(classify_driver_open_error);
+        }
+        if let Some(spi) = device_id.strip_prefix("bus:") {
+            if spi.starts_with("spidev") {
+                let path = format!("/dev/{}", spi);
+                return linux::LinuxSpiDriver::open(device_id, &path, 1_000_000, 0)
+                    .map(|d| std::sync::Arc::new(d) as std::sync::Arc<dyn PhysicalDeviceSession>)
+                    .map_err(classify_driver_open_error);
+            }
+            if spi.starts_with("i2c-") {
+                return Err(PhysicalDriverAttachOutcome::UnsupportedOrDisabled {
+                    reason: format!(
+                        "I2C bus '{}' requires explicit slave address configuration before opening",
+                        device_id
+                    ),
+                });
+            }
+        }
+        if device_id.starts_with("gpio:") {
+            return Err(PhysicalDriverAttachOutcome::UnsupportedOrDisabled {
+                reason: format!(
+                    "GPIO controller '{}' requires explicit line offset/direction configuration",
+                    device_id
+                ),
+            });
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "hw-audio"))]
+    if let Some(card_s) = device_id.strip_prefix("audio:alsa:") {
+        if let Ok(card) = card_s.parse::<u32>() {
+            return linux::LinuxAlsaPcmDriver::open(device_id, card, 0, false, 48_000, 2)
+                .map(|d| std::sync::Arc::new(d) as std::sync::Arc<dyn PhysicalDeviceSession>)
+                .map_err(classify_driver_open_error);
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "hw-bluetooth"))]
+    if let Some(hci_name) = device_id.strip_prefix("bt:") {
+        if let Some(num_s) = hci_name.strip_prefix("hci") {
+            if let Ok(hci_id) = num_s.parse::<u16>() {
+                return linux::LinuxBluetoothHciDriver::open(device_id, hci_id)
+                    .map(|d| std::sync::Arc::new(d) as std::sync::Arc<dyn PhysicalDeviceSession>)
+                    .map_err(classify_driver_open_error);
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "hw-camera"))]
+    if let Some(v_num) = device_id.strip_prefix("camera:v4l2:") {
+        let path = format!("/dev/video{}", v_num);
+        return camera::LinuxV4l2CameraDriver::open(device_id, &path, 640, 480)
+            .map(|d| std::sync::Arc::new(d) as std::sync::Arc<dyn PhysicalDeviceSession>)
+            .map_err(classify_driver_open_error);
+    }
+
+    #[cfg(all(target_os = "windows", feature = "hw-audio"))]
+    {
+        if let Some(idx_s) = device_id.strip_prefix("audio:winmm:out:") {
+            if let Ok(idx) = idx_s.parse::<u32>() {
+                return windows_audio::WindowsWaveOutDriver::open(device_id, idx, 48_000, 2, 16)
+                    .map(|d| std::sync::Arc::new(d) as std::sync::Arc<dyn PhysicalDeviceSession>)
+                    .map_err(classify_driver_open_error);
+            }
+        }
+        if let Some(idx_s) = device_id.strip_prefix("audio:winmm:in:") {
+            if let Ok(idx) = idx_s.parse::<u32>() {
+                return windows_audio::WindowsWaveInDriver::open(device_id, idx, 48_000, 2, 16)
+                    .map(|d| std::sync::Arc::new(d) as std::sync::Arc<dyn PhysicalDeviceSession>)
+                    .map_err(classify_driver_open_error);
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "windows", feature = "hw-camera"))]
+    if let Some(idx_s) = device_id.strip_prefix("camera:win32:") {
+        if let Ok(idx) = idx_s.parse::<u16>() {
+            return camera::WindowsCameraCaptureDriver::open(device_id, idx)
+                .map(|d| std::sync::Arc::new(d) as std::sync::Arc<dyn PhysicalDeviceSession>)
+                .map_err(classify_driver_open_error);
+        }
+    }
+
+    let _ = classify_driver_open_error;
+    Err(PhysicalDriverAttachOutcome::UnsupportedOrDisabled {
+        reason: format!(
+            "No compiled OS physical driver matches device '{}' on {}/{}",
+            device_id,
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ),
+    })
+}
+
 // =============================================================================
 // 1. Linux Kernel ABI Physical Peripheral Drivers (Zero External Crates!)
 // =============================================================================

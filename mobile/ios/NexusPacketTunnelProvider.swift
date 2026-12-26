@@ -27,7 +27,9 @@ public struct NexusOverlayRouteConfig: Codable, Equatable {
 open class NexusPacketTunnelProvider: NEPacketTunnelProvider {
     private let tunnelQueue = DispatchQueue(label: "io.aerea.nexus.packet-tunnel", qos: .userInitiated)
     private var pathMonitor: NWPathMonitor?
+    private var inboundTimer: DispatchSourceTimer?
     private var activeConfig: NexusOverlayRouteConfig?
+    private var hostHandle: UInt64 = 0
     private var isRunning = false
     private let stateLock = NSLock()
 
@@ -44,10 +46,18 @@ open class NexusPacketTunnelProvider: NEPacketTunnelProvider {
             return
         }
 
+        // Initialize or reuse the authoritative Rust host session + packet-tunnel bridge BEFORE
+        // bringing up network settings so packets never drop into an uninitialized handle.
+        if let attachErr = attachRustTunnel(config: config) {
+            completionHandler(attachErr)
+            return
+        }
+
         let settings = buildNetworkSettings(for: config)
         setTunnelNetworkSettings(settings) { [weak self] error in
             guard let self = self else { return }
             if let error = error {
+                self.detachRustTunnel()
                 completionHandler(error)
                 return
             }
@@ -57,6 +67,7 @@ open class NexusPacketTunnelProvider: NEPacketTunnelProvider {
             self.stateLock.unlock()
 
             self.startPathMonitor()
+            self.startInboundDrainLoop()
             self.pumpOutboundPackets()
             completionHandler(nil)
         }
@@ -71,8 +82,11 @@ open class NexusPacketTunnelProvider: NEPacketTunnelProvider {
         activeConfig = nil
         stateLock.unlock()
 
+        inboundTimer?.cancel()
+        inboundTimer = nil
         pathMonitor?.cancel()
         pathMonitor = nil
+        detachRustTunnel()
         completionHandler()
     }
 
@@ -170,13 +184,120 @@ open class NexusPacketTunnelProvider: NEPacketTunnelProvider {
         packetFlow.writePackets([packet], withProtocols: [proto])
     }
 
+    private func attachRustTunnel(config: NexusOverlayRouteConfig) -> Error? {
+        #if canImport(CNexusHostABI)
+        let initJson = "{\"app_id\":\"io.aerea.nexus.tunnel\",\"granted_capabilities\":[\"hw.info\"]}"
+        let handleVal: Int64 = initJson.withCString { cstr in
+            let len = strlen(cstr)
+            return cstr.withMemoryRebound(to: UInt8.self, capacity: len) { ptr in
+                nexus_host_init(ptr, len)
+            }
+        }
+        guard handleVal > 0 else {
+            return NSError(
+                domain: "io.aerea.nexus.tunnel",
+                code: Int(handleVal),
+                userInfo: [NSLocalizedDescriptionKey: "nexus_host_init failed (\(handleVal))"]
+            )
+        }
+        let h = UInt64(handleVal)
+        let cfgBytes = (try? JSONEncoder().encode(config)) ?? Data()
+        let attachRc: Int32 = cfgBytes.withUnsafeBytes { rawBuf in
+            let ptr = rawBuf.bindMemory(to: UInt8.self).baseAddress
+            return nexus_host_tunnel_attach(h, ptr, cfgBytes.count)
+        }
+        if attachRc != 0 {
+            _ = nexus_host_shutdown(h)
+            return NSError(
+                domain: "io.aerea.nexus.tunnel",
+                code: Int(attachRc),
+                userInfo: [NSLocalizedDescriptionKey: "nexus_host_tunnel_attach failed (\(attachRc))"]
+            )
+        }
+        stateLock.lock()
+        hostHandle = h
+        stateLock.unlock()
+        return nil
+        #else
+        return NSError(
+            domain: "io.aerea.nexus.tunnel",
+            code: 501,
+            userInfo: [NSLocalizedDescriptionKey: "CNexusHostABI XCFramework is not linked"]
+        )
+        #endif
+    }
+
+    private func detachRustTunnel() {
+        stateLock.lock()
+        let h = hostHandle
+        hostHandle = 0
+        stateLock.unlock()
+        guard h > 0 else { return }
+        #if canImport(CNexusHostABI)
+        _ = nexus_host_tunnel_detach(h)
+        _ = nexus_host_shutdown(h)
+        #endif
+    }
+
+    private func startInboundDrainLoop() {
+        #if canImport(CNexusHostABI)
+        let timer = DispatchSource.makeTimerSource(queue: tunnelQueue)
+        timer.schedule(deadline: .now(), repeating: .milliseconds(5), leeway: .milliseconds(2))
+        var scratch = [UInt8](repeating: 0, count: 65_536)
+        timer.setEventHandler { [weak self] in
+            guard let self = self else { return }
+            self.stateLock.lock()
+            let running = self.isRunning
+            let h = self.hostHandle
+            self.stateLock.unlock()
+            guard running, h > 0 else { return }
+
+            for _ in 0..<64 {
+                var outLen: Int = 0
+                var outAf: Int32 = 0
+                let rc = scratch.withUnsafeMutableBufferPointer { buf -> Int32 in
+                    guard let base = buf.baseAddress else { return -1 }
+                    return nexus_host_tunnel_pop_inbound(h, base, buf.count, &outLen, &outAf)
+                }
+                if rc == 0 && outLen > 0 {
+                    let pkt = Data(bytes: scratch, count: outLen)
+                    self.injectInboundPacketFromRust(pkt, isIpv6: outAf == AF_INET6)
+                } else {
+                    break
+                }
+            }
+        }
+        inboundTimer = timer
+        timer.resume()
+        #endif
+    }
+
     private func forwardTunPacketToRust(packet: Data, addressFamily: Int32) {
-        // Dispatches raw IP packet bytes into the authoritative Rust BoringTun engine over FFI.
-        _ = (packet, addressFamily)
+        stateLock.lock()
+        let h = hostHandle
+        stateLock.unlock()
+        guard h > 0, !packet.isEmpty else { return }
+        #if canImport(CNexusHostABI)
+        packet.withUnsafeBytes { rawBuf in
+            guard let ptr = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return }
+            _ = nexus_host_tunnel_push_outbound(h, ptr, packet.count, addressFamily)
+        }
+        #else
+        _ = addressFamily
+        #endif
     }
 
     private func notifyRustNetworkTransition(transport: String) {
-        _ = transport
+        stateLock.lock()
+        let h = hostHandle
+        stateLock.unlock()
+        guard h > 0 else { return }
+        #if canImport(CNexusHostABI)
+        let bytes = Array(transport.utf8)
+        bytes.withUnsafeBufferPointer { buf in
+            _ = nexus_host_tunnel_notify_network_transition(h, buf.baseAddress, buf.count)
+        }
+        #endif
     }
 
     private static func parseConfig(

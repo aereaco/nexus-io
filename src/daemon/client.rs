@@ -168,22 +168,23 @@ pub async fn daemon_api_raw_with_headers(
         .await
 }
 
-/// Send an Ed25519-signed request with raw bytes (binary objects, L7 proxy, WAL replication, Wasm shards)
-/// returning a zero-copy `Bytes` slice directly over the received HTTP buffer!
+/// Send a signature-algorithm-agile signed request with raw bytes returning zero-copy `Bytes`.
 #[allow(clippy::too_many_arguments)]
-pub async fn daemon_api_bytes_signed_tls(
+pub async fn daemon_api_bytes_signed_with_alg_tls(
     method: &str,
     base_url: &str,
     path_and_query: &str,
     content_type: Option<&str>,
     body_bytes: &[u8],
     extra_headers: &[(String, String)],
+    sig_alg: SignatureAlgorithm,
     key_id: &str,
     privkey_b64: &str,
     tls: Option<&DaemonTlsClientConfig>,
 ) -> Result<(u16, Vec<(String, String)>, Bytes)> {
     let (canonical_path, canonical_query) = split_path_query(path_and_query);
-    let headers = sign_api_request(
+    let headers = sign_api_request_with_alg(
+        sig_alg,
         key_id,
         privkey_b64,
         method,
@@ -199,6 +200,35 @@ pub async fn daemon_api_bytes_signed_tls(
         body_bytes,
         Some(&headers),
         extra_headers,
+        tls,
+    )
+    .await
+}
+
+/// Send an Ed25519-signed request with raw bytes (binary objects, L7 proxy, WAL replication, Wasm shards)
+/// returning a zero-copy `Bytes` slice directly over the received HTTP buffer!
+#[allow(clippy::too_many_arguments)]
+pub async fn daemon_api_bytes_signed_tls(
+    method: &str,
+    base_url: &str,
+    path_and_query: &str,
+    content_type: Option<&str>,
+    body_bytes: &[u8],
+    extra_headers: &[(String, String)],
+    key_id: &str,
+    privkey_b64: &str,
+    tls: Option<&DaemonTlsClientConfig>,
+) -> Result<(u16, Vec<(String, String)>, Bytes)> {
+    daemon_api_bytes_signed_with_alg_tls(
+        method,
+        base_url,
+        path_and_query,
+        content_type,
+        body_bytes,
+        extra_headers,
+        SignatureAlgorithm::Ed25519,
+        key_id,
+        privkey_b64,
         tls,
     )
     .await

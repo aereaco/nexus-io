@@ -441,16 +441,77 @@ pub async fn api_devices_acquire_lease(req: &mut Request, depot: &mut Depot, res
                 device_id,
                 fencing_epoch,
                 committed_index,
-            } => res.render(Json(serde_json::json!({
-                "ok": true,
-                "lease_id": lease_id,
-                "node_id": node_id,
-                "device_id": device_id,
-                "access_mode": payload.access_mode,
-                "fencing_epoch": fencing_epoch,
-                "clock_sync_enabled": payload.clock_sync_enabled,
-                "committed_index": committed_index,
-            }))),
+            } => {
+                // IO-D3: Provision lease-scoped session & attempt real physical driver attachment
+                // on the hosting node, reporting honest `driver_attached` + `driver_outcome`!
+                let driver_outcome = if node_id == st.node_id {
+                    st.device_sessions
+                        .open_session_with_physical_driver(&lease_id, &device_id, fencing_epoch)
+                        .unwrap_or_else(|e| {
+                            crate::hardware::drivers::PhysicalDriverAttachOutcome::InitError {
+                                reason: e,
+                            }
+                        })
+                } else if let Some(entry) = st.find_node_by_id(&node_id) {
+                    let url = st.peer_api_url(&entry.api_addr);
+                    let path = format!("/mesh/v1/devices/sessions/{}/open", lease_id);
+                    let body = serde_json::json!({
+                        "device_id": device_id,
+                        "fencing_epoch": fencing_epoch,
+                    });
+                    match client::daemon_api_json_signed_tls(
+                        "POST",
+                        &url,
+                        &path,
+                        Some(&body),
+                        &st.current_node_key_id(),
+                        &st.current_privkey(),
+                        st.tls_client.as_ref(),
+                    )
+                    .await
+                    {
+                        Ok((200, val)) => serde_json::from_value(val["driver_outcome"].clone())
+                            .unwrap_or_else(|_| {
+                                crate::hardware::drivers::PhysicalDriverAttachOutcome::InitError {
+                                    reason: "Invalid driver_outcome from host".to_string(),
+                                }
+                            }),
+                        Ok((code, val)) => {
+                            crate::hardware::drivers::PhysicalDriverAttachOutcome::InitError {
+                                reason: format!("Host session open HTTP {}: {}", code, val),
+                            }
+                        }
+                        Err(e) => {
+                            crate::hardware::drivers::PhysicalDriverAttachOutcome::InitError {
+                                reason: format!("Host session open unreachable: {}", e),
+                            }
+                        }
+                    }
+                } else {
+                    crate::hardware::drivers::PhysicalDriverAttachOutcome::DeviceUnavailable {
+                        reason: format!("Hosting node '{}' not found", node_id),
+                    }
+                };
+                let (driver_attached, driver_name) = match &driver_outcome {
+                    crate::hardware::drivers::PhysicalDriverAttachOutcome::Attached {
+                        driver_name,
+                    } => (true, Some(driver_name.clone())),
+                    _ => (false, None),
+                };
+                res.render(Json(serde_json::json!({
+                    "ok": true,
+                    "lease_id": lease_id,
+                    "node_id": node_id,
+                    "device_id": device_id,
+                    "access_mode": payload.access_mode,
+                    "fencing_epoch": fencing_epoch,
+                    "clock_sync_enabled": payload.clock_sync_enabled,
+                    "committed_index": committed_index,
+                    "driver_attached": driver_attached,
+                    "driver_name": driver_name,
+                    "driver_outcome": driver_outcome,
+                })))
+            }
             NexusRaftResponse::Rejected { reason } => {
                 res.status_code(StatusCode::CONFLICT);
                 res.render(Json(serde_json::json!({ "error": reason })));
@@ -708,7 +769,7 @@ pub async fn api_device_session_push_frame(
                 HeaderName::from_static("content-type"),
                 HeaderValue::from_static("application/json"),
             );
-            res.write_body(resp_bytes.to_vec()).ok();
+            res.write_body(resp_bytes).ok();
         }
         Err(e) => {
             res.status_code(StatusCode::BAD_GATEWAY);
@@ -786,7 +847,7 @@ pub async fn api_device_session_pop_frame(
                 HeaderName::from_static("content-type"),
                 HeaderValue::from_static("application/octet-stream"),
             );
-            res.write_body(resp_bytes.to_vec()).ok();
+            res.write_body(resp_bytes).ok();
         }
     } else {
         res.status_code(StatusCode::BAD_GATEWAY);
@@ -837,9 +898,220 @@ pub async fn mesh_device_session_pop_frame(
             HeaderName::from_static("content-type"),
             HeaderValue::from_static("application/octet-stream"),
         );
-        res.write_body(frame.to_vec()).ok();
+        res.write_body(frame).ok();
     } else {
         res.status_code(StatusCode::NO_CONTENT);
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct MeshOpenSessionRequest {
+    pub device_id: String,
+    pub fencing_epoch: u64,
+}
+
+/// IO-D3: `POST /mesh/v1/devices/sessions/{lease_id}/open` — Node-authenticated lease session
+/// initialization attempting real OS physical driver attachment on the hosting node.
+#[handler]
+pub async fn mesh_device_session_open(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    let Some((_, raw_body)) = authenticate_node_peer(req, &st, true, res).await else {
+        return;
+    };
+    let lease_id = req.param::<String>("lease_id").unwrap_or_default();
+    let payload: MeshOpenSessionRequest = match serde_json::from_slice(&raw_body) {
+        Ok(p) => p,
+        Err(e) => {
+            res.status_code(StatusCode::BAD_REQUEST);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+            return;
+        }
+    };
+    if let Err((code, msg)) = check_local_host_authority(&st, &payload.device_id) {
+        res.status_code(code);
+        res.render(Json(serde_json::json!({ "error": msg })));
+        return;
+    }
+    match st.device_sessions.open_session_with_physical_driver(
+        &lease_id,
+        &payload.device_id,
+        payload.fencing_epoch,
+    ) {
+        Ok(outcome) => {
+            let attached = matches!(
+                outcome,
+                crate::hardware::drivers::PhysicalDriverAttachOutcome::Attached { .. }
+            );
+            res.render(Json(serde_json::json!({
+                "ok": true,
+                "lease_id": lease_id,
+                "host_node_id": st.node_id,
+                "driver_attached": attached,
+                "driver_outcome": outcome,
+            })));
+        }
+        Err(e) => {
+            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+            res.render(Json(serde_json::json!({ "error": e })));
+        }
+    }
+}
+
+fn discard_tx_fault_local(
+    st: &DaemonState,
+    lease_id: &str,
+) -> Result<(usize, Option<crate::hardware::fabric::TxFailureRecord>), (StatusCode, String)> {
+    let Some((tx_fenced, prev_fault)) = st.device_sessions.session_tx_fault_status(lease_id) else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            format!("No active local device session for lease '{}'", lease_id),
+        ));
+    };
+    if !tx_fenced {
+        return Err((
+            StatusCode::CONFLICT,
+            format!(
+                "Refusing to discard TX frame for lease '{}': TX path is active and NOT fenced",
+                lease_id
+            ),
+        ));
+    }
+    let discarded = st
+        .device_sessions
+        .discard_faulted_tx_frame(lease_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok((discarded.map(|b| b.len()).unwrap_or(0), prev_fault))
+}
+
+/// IO-D3: `POST /api/v1/devices/sessions/{lease_id}/discard-tx-fault` — Explicitly discard a
+/// retained partial/ambiguous faulted TX frame and clear the TX fence.
+/// Authorization: restricted strictly to the lease owner (`lease.lessee_id == principal.key_id`)
+/// or a `ClusterAdmin`. Rejects (`409 Conflict`) when TX is NOT fenced!
+#[handler]
+pub async fn api_device_session_discard_tx_fault(
+    req: &mut Request,
+    depot: &mut Depot,
+    res: &mut Response,
+) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    let Some((principal, _)) =
+        authenticate_operator(req, &st, OperatorRole::Deployer, false, res).await
+    else {
+        return;
+    };
+    let lease_id = req.param::<String>("lease_id").unwrap_or_default();
+    let lease = match st.openraft.state_machine.read_applied_state() {
+        Ok((_, applied)) => match applied.peripheral_leases.get(&lease_id) {
+            Some(l) => l.clone(),
+            None => {
+                res.status_code(StatusCode::NOT_FOUND);
+                res.render(Json(serde_json::json!({
+                    "error": format!("Peripheral lease '{}' not found", lease_id)
+                })));
+                return;
+            }
+        },
+        Err(e) => {
+            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+            return;
+        }
+    };
+    if lease.state != PeripheralLeaseState::Active || lease.expires_at_ms <= now_ms() {
+        res.status_code(StatusCode::GONE);
+        res.render(Json(serde_json::json!({
+            "error": format!("Peripheral lease '{}' is not active", lease_id)
+        })));
+        return;
+    }
+    let is_owner = lease.lessee_id == principal.key_id;
+    let is_admin = principal.role == OperatorRole::ClusterAdmin;
+    if !is_owner && !is_admin {
+        res.status_code(StatusCode::FORBIDDEN);
+        res.render(Json(serde_json::json!({
+            "error": format!(
+                "Principal '{}' is not the lessee ('{}') or ClusterAdmin for lease '{}'",
+                principal.key_id, lease.lessee_id, lease_id
+            )
+        })));
+        return;
+    }
+
+    if lease.node_id == st.node_id {
+        match discard_tx_fault_local(&st, &lease_id) {
+            Ok((discarded_bytes, cleared_fault)) => res.render(Json(serde_json::json!({
+                "ok": true,
+                "lease_id": lease_id,
+                "host_node_id": st.node_id,
+                "discarded_bytes": discarded_bytes,
+                "tx_fenced": false,
+                "cleared_fault": cleared_fault,
+            }))),
+            Err((code, msg)) => {
+                res.status_code(code);
+                res.render(Json(serde_json::json!({ "error": msg })));
+            }
+        }
+        return;
+    }
+
+    let Some(host_entry) = st.find_node_by_id(&lease.node_id) else {
+        res.status_code(StatusCode::BAD_GATEWAY);
+        res.render(Json(serde_json::json!({
+            "error": format!("Host '{}' not found", lease.node_id)
+        })));
+        return;
+    };
+    let host_url = st.peer_api_url(&host_entry.api_addr);
+    let path = format!("/mesh/v1/devices/sessions/{}/discard-tx-fault", lease_id);
+    match client::daemon_api_json_signed_tls(
+        "POST",
+        &host_url,
+        &path,
+        Some(&serde_json::json!({})),
+        &st.current_node_key_id(),
+        &st.current_privkey(),
+        st.tls_client.as_ref(),
+    )
+    .await
+    {
+        Ok((code, val)) => {
+            res.status_code(StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY));
+            res.render(Json(val));
+        }
+        Err(e) => {
+            res.status_code(StatusCode::BAD_GATEWAY);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+        }
+    }
+}
+
+/// IO-D3: `POST /mesh/v1/devices/sessions/{lease_id}/discard-tx-fault` — Internal peer endpoint
+/// clearing a fenced TX fault on the hosting node.
+#[handler]
+pub async fn mesh_device_session_discard_tx_fault(
+    req: &mut Request,
+    depot: &mut Depot,
+    res: &mut Response,
+) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    if authenticate_node_peer(req, &st, true, res).await.is_none() {
+        return;
+    }
+    let lease_id = req.param::<String>("lease_id").unwrap_or_default();
+    match discard_tx_fault_local(&st, &lease_id) {
+        Ok((discarded_bytes, cleared_fault)) => res.render(Json(serde_json::json!({
+            "ok": true,
+            "lease_id": lease_id,
+            "host_node_id": st.node_id,
+            "discarded_bytes": discarded_bytes,
+            "tx_fenced": false,
+            "cleared_fault": cleared_fault,
+        }))),
+        Err((code, msg)) => {
+            res.status_code(code);
+            res.render(Json(serde_json::json!({ "error": msg })));
+        }
     }
 }
 

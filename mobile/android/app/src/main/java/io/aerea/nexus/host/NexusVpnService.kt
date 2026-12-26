@@ -44,26 +44,115 @@ import java.net.Inet6Address
 import java.net.InetAddress
 
 object NexusSharedHostRuntime {
+    private const val TAG = "NexusSharedHostRuntime"
+
     @Volatile
     var hostHandle: Long = 0L
 
+    /**
+     * Canonical single-DB runtime initialization with strict configuration precedence (IO-D4):
+     * 1. App-private platform config (`<filesDir>/nexus-mesh/host-config.json`), if present.
+     * 2. Validated launch/enrollment `overrides` (e.g. from `NexusHostActivity` Intent extras).
+     * 3. Validated defaults (`<filesDir>/nexus.db`, `mobile/app`, default mobile capability set).
+     *
+     * Security invariants:
+     * - NEVER logs private keys (`mesh_privkey_b64`) or PEM material.
+     * - NEVER writes transient launch credentials back to plaintext files.
+     * - Rejects non-HTTPS non-loopback `mesh_api_url` overrides.
+     */
     @Synchronized
-    fun ensureInitialized(context: Context): Long {
-        if (hostHandle > 0L) return hostHandle
+    fun ensureInitialized(context: Context, overrides: JSONObject? = null): Long {
+        if (hostHandle > 0L) {
+            if (overrides != null && overrides.length() > 0) {
+                Log.w(TAG, "Shared host runtime already initialized; ignoring late launch overrides")
+            }
+            return hostHandle
+        }
+
+        // Layer 3: Validated defaults (canonical single DB path: `<filesDir>/nexus.db`)
+        val canonicalDbPath = File(context.filesDir, "nexus.db").absolutePath
         val initCfg = JSONObject()
             .put("app_id", context.packageName)
-            .put("db_path", "${context.filesDir.absolutePath}/nexus-host.db")
+            .put("db_path", canonicalDbPath)
             .put("allowed_db_ns", "mobile")
             .put("allowed_db_name", "app")
             .put(
                 "granted_capabilities",
-                JSONArray(listOf("hw.info", "hw.audio", "hw.camera", "hw.sensor", "hw.bus", "os.ui", "os.clipboard", "db.read", "db.write"))
+                JSONArray(
+                    listOf(
+                        "hw.info",
+                        "hw.audio",
+                        "hw.camera",
+                        "hw.sensor",
+                        "hw.bus",
+                        "os.ui",
+                        "os.clipboard",
+                        "db.read",
+                        "db.write"
+                    )
+                )
             )
+
+        // Layer 2: Validated launch/enrollment overrides (transient in-memory only)
+        if (overrides != null) {
+            applyValidatedHostOverrides(initCfg, overrides)
+        }
+
+        // Layer 1 (highest precedence): App-private persisted host-config.json
+        val privateCfgFile = File(File(context.filesDir, "nexus-mesh"), "host-config.json")
+        if (privateCfgFile.isFile && privateCfgFile.canRead()) {
+            try {
+                val diskCfg = JSONObject(privateCfgFile.readText(Charsets.UTF_8))
+                applyValidatedHostOverrides(initCfg, diskCfg)
+            } catch (e: Exception) {
+                Log.w(TAG, "Ignoring unreadable host-config.json: ${e.message}")
+            }
+        }
+
         val h = NexusNativeAbi.hostInit(initCfg.toString().toByteArray(Charsets.UTF_8))
         if (h > 0L) {
             hostHandle = h
+            Log.i(
+                TAG,
+                "Initialized NexusSharedHostRuntime (db=nexus.db, mesh_api_configured=${initCfg.has("mesh_api_url")})"
+            )
         }
         return hostHandle
+    }
+
+    private fun applyValidatedHostOverrides(target: JSONObject, src: JSONObject) {
+        src.optString("org_id", "").takeIf { it.isNotBlank() }?.let {
+            target.put("org_id", it)
+        }
+        src.optString("allowed_db_ns", "").takeIf { it.isNotBlank() }?.let {
+            target.put("allowed_db_ns", it)
+        }
+        src.optString("allowed_db_name", "").takeIf { it.isNotBlank() }?.let {
+            target.put("allowed_db_name", it)
+        }
+        src.optJSONArray("granted_capabilities")?.takeIf { it.length() > 0 }?.let {
+            target.put("granted_capabilities", it)
+        }
+        src.optString("mesh_api_url", "").takeIf { it.isNotBlank() }?.let { url ->
+            val lower = url.lowercase()
+            val allowed = lower.startsWith("https://")
+                || lower.startsWith("http://127.0.0.1:")
+                || lower.startsWith("http://localhost:")
+            if (allowed) {
+                target.put("mesh_api_url", url)
+            } else {
+                Log.w(TAG, "Rejected insecure non-loopback mesh_api_url override")
+            }
+        }
+        src.optString("mesh_tls_ca_pem", "").takeIf { it.isNotBlank() }?.let {
+            target.put("mesh_tls_ca_pem", it)
+        }
+        src.optString("mesh_key_id", "").takeIf { it.isNotBlank() }?.let {
+            target.put("mesh_key_id", it)
+        }
+        src.optString("mesh_privkey_b64", "").takeIf { it.isNotBlank() }?.let {
+            target.put("mesh_privkey_b64", it)
+        }
     }
 }
 

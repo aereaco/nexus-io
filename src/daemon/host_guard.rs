@@ -1171,7 +1171,85 @@ impl OpenRaftHostGuard {
             env: spec.env.clone(),
         };
 
-        let report = execution.launch(&exec_spec, &auth, &artifact_bytes).await?;
+        let checkpoint_cid = applied.intent_checkpoints.get(intent_id).cloned();
+        let (report, actual_recovery_mode) = if let Some(ref ckpt_cid) = checkpoint_cid {
+            // IO-D2: Fetch & BLAKE3-verify the replicated `NXCKPT01` checkpoint bundle from local
+            // CAS, unpack & verify every snapshot file before calling backend `restore_checkpoint`.
+            // Fails closed on missing/corrupt bundle or unsupported backend — NEVER fakes restore!
+            let bundle_bytes = cas
+                .get_verified_blob(
+                    crate::daemon::fabric::CHECKPOINT_CAS_BUCKET,
+                    "blobs/",
+                    ckpt_cid,
+                )
+                .await
+                .map_err(|e| {
+                    anyhow!(
+                        "Checkpoint restore failed closed: unable to read verified bundle '{}' from CAS: {}",
+                        ckpt_cid,
+                        e
+                    )
+                })?;
+            let restore_dir = std::env::temp_dir().join(format!(
+                "nexus-restore-{}-{}-e{}-{}",
+                spec.cell_id,
+                spec.replica_id,
+                epoch,
+                uuid::Uuid::new_v4().simple()
+            ));
+            let manifest = match crate::execution::unpack_and_verify_checkpoint_bundle(
+                &bundle_bytes,
+                &restore_dir,
+            ) {
+                Ok(m) => m,
+                Err(e) => {
+                    let _ = std::fs::remove_dir_all(&restore_dir);
+                    anyhow::bail!(
+                        "Checkpoint restore failed closed: bundle '{}' integrity error: {}",
+                        ckpt_cid,
+                        e
+                    );
+                }
+            };
+            if manifest.backend != backend
+                || manifest.cell_id != spec.cell_id
+                || manifest.replica_id != spec.replica_id
+            {
+                let _ = std::fs::remove_dir_all(&restore_dir);
+                anyhow::bail!(
+                    "Checkpoint restore failed closed: bundle '{}' targets ({:?}, {}, {}), expected ({:?}, {}, {})",
+                    ckpt_cid,
+                    manifest.backend,
+                    manifest.cell_id,
+                    manifest.replica_id,
+                    backend,
+                    spec.cell_id,
+                    spec.replica_id
+                );
+            }
+            let restored = execution
+                .restore_checkpoint(&exec_spec, &auth, &artifact_bytes, &manifest, &restore_dir)
+                .await;
+            let _ = std::fs::remove_dir_all(&restore_dir);
+            let rep = restored.map_err(|e| {
+                anyhow!(
+                    "Checkpoint restore failed closed for bundle '{}': {}",
+                    ckpt_cid,
+                    e
+                )
+            })?;
+            (
+                rep,
+                crate::mesh::openraft_proto::RecoveryMode::CheckpointRestored,
+            )
+        } else {
+            let rep = execution.launch(&exec_spec, &auth, &artifact_bytes).await?;
+            (
+                rep,
+                crate::mesh::openraft_proto::RecoveryMode::ColdRedeployedFromArtifact,
+            )
+        };
+        let _ = actual_recovery_mode;
 
         // Post-launch ATOMIC fence & hold verification + ownership publication!
         // If a higher epoch arrived between pre-check and backend activation, abort WITHOUT

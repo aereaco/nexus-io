@@ -16,6 +16,18 @@ pub enum StartupPacket {
     },
 }
 
+/// Resolution result for a PostgreSQL v3 Extended Query `Execute ('E')` frame so a clustered
+/// daemon can execute prepared statements with typed parameter bindings through sharded/replicated
+/// `NexusDb` paths instead of falling back to local unreplicated execution or string interpolation.
+#[derive(Debug, Clone)]
+pub enum PgExecuteResolve {
+    Ready {
+        sql: String,
+        bindings: Vec<(String, Value)>,
+    },
+    Error(String),
+}
+
 /// Pure-Rust PostgreSQL v3 Wire Protocol handler (`feature = "pgwire"`).
 /// Supports:
 /// - `SSLRequest` (`80877103`) rejection (`'N'`) for clean plaintext loopback negotiation
@@ -227,6 +239,61 @@ impl PgWireSession {
         out
     }
 
+    /// Encode Extended Query `Execute ('E')` rows (`RowDescription + DataRow* + CommandComplete`)
+    /// WITHOUT `ReadyForQuery` (in PG v3 extended protocol, `ReadyForQuery` is emitted on `Sync`).
+    pub fn encode_extended_execute_result(rows: &[Value]) -> Vec<u8> {
+        let mut out = Vec::new();
+        encode_result_set(rows, &mut out);
+        write_command_complete(&format!("SELECT {}", rows.len()), &mut out);
+        out
+    }
+
+    /// Encode an Extended Query error (`ErrorResponse` WITHOUT `ReadyForQuery`).
+    pub fn encode_extended_error_response(msg: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        write_error_response(msg, &mut out);
+        out
+    }
+
+    /// Resolve a PostgreSQL v3 Extended Query `Execute ('E')` frame into `(sql, typed_bindings)`
+    /// without mutating session state or performing unsafe string interpolation.
+    pub fn resolve_execute_frame(&self, frame: &[u8]) -> Option<PgExecuteResolve> {
+        if frame.len() < 5 || frame[0] != b'E' {
+            return None;
+        }
+        let len = i32::from_be_bytes([frame[1], frame[2], frame[3], frame[4]]) as usize;
+        if frame.len() < 1 + len || len < 4 {
+            return Some(PgExecuteResolve::Error(
+                "Malformed PostgreSQL Execute frame".to_string(),
+            ));
+        }
+        if self.require_auth && !self.authenticated {
+            return Some(PgExecuteResolve::Error(
+                "authentication required before Execute".to_string(),
+            ));
+        }
+        let payload = &frame[5..1 + len];
+        let p_end = payload.iter().position(|&b| b == 0).unwrap_or(payload.len());
+        let portal_name = String::from_utf8_lossy(&payload[..p_end]).to_string();
+        let Some((stmt_name, params)) = self.portals.get(&portal_name) else {
+            return Some(PgExecuteResolve::Error(format!(
+                "Portal '{}' does not exist",
+                portal_name
+            )));
+        };
+        let Some(raw_sql) = self.prepared_stmts.get(stmt_name) else {
+            return Some(PgExecuteResolve::Error(format!(
+                "Prepared statement '{}' does not exist",
+                stmt_name
+            )));
+        };
+        let bindings = build_pg_typed_bindings(params);
+        Some(PgExecuteResolve::Ready {
+            sql: raw_sql.clone(),
+            bindings,
+        })
+    }
+
     /// Process a single PG v3 frontend message frame (`'p'` Password, `'Q'` Simple Query, or `'X'` Terminate).
     pub fn handle_frame(&mut self, frame: &[u8]) -> Result<Vec<u8>> {
         if frame.len() < 5 {
@@ -336,17 +403,49 @@ impl PgWireSession {
                 };
                 let stmt = String::from_utf8_lossy(&rest[..s_end]).to_string();
                 let mut pos = s_end + 1;
+                let mut param_formats: Vec<i16> = Vec::new();
+                if rest.len() >= pos + 2 {
+                    let fmt_cnt = i16::from_be_bytes([rest[pos], rest[pos + 1]]);
+                    if fmt_cnt < 0 {
+                        write_error_response("Invalid negative parameter format count in Bind", &mut out);
+                        return Ok(out);
+                    }
+                    pos += 2;
+                    let fmt_cnt = fmt_cnt as usize;
+                    if rest.len() < pos + fmt_cnt * 2 {
+                        write_error_response("Truncated parameter format codes in Bind", &mut out);
+                        return Ok(out);
+                    }
+                    for _ in 0..fmt_cnt {
+                        let code = i16::from_be_bytes([rest[pos], rest[pos + 1]]);
+                        if code != 0 {
+                            write_error_response(
+                                &format!(
+                                    "Unsupported PostgreSQL binary parameter format code {}; text format (0) is required",
+                                    code
+                                ),
+                                &mut out,
+                            );
+                            return Ok(out);
+                        }
+                        param_formats.push(code);
+                        pos += 2;
+                    }
+                }
+                let _ = param_formats;
                 let mut params: Vec<Option<String>> = Vec::new();
                 if rest.len() >= pos + 2 {
-                    let fmt_cnt = i16::from_be_bytes([rest[pos], rest[pos + 1]]) as usize;
-                    pos += 2 + fmt_cnt * 2;
-                }
-                if rest.len() >= pos + 2 {
-                    let param_cnt = i16::from_be_bytes([rest[pos], rest[pos + 1]]) as usize;
+                    let param_cnt = i16::from_be_bytes([rest[pos], rest[pos + 1]]);
+                    if param_cnt < 0 {
+                        write_error_response("Invalid negative parameter count in Bind", &mut out);
+                        return Ok(out);
+                    }
+                    let param_cnt = param_cnt as usize;
                     pos += 2;
                     for _ in 0..param_cnt {
                         if rest.len() < pos + 4 {
-                            break;
+                            write_error_response("Truncated parameter length in Bind", &mut out);
+                            return Ok(out);
                         }
                         let plen = i32::from_be_bytes([rest[pos], rest[pos + 1], rest[pos + 2], rest[pos + 3]]);
                         pos += 4;
@@ -354,9 +453,21 @@ impl PgWireSession {
                             params.push(None);
                         } else {
                             let ulen = plen as usize;
-                            let end = (pos + ulen).min(rest.len());
-                            params.push(Some(String::from_utf8_lossy(&rest[pos..end]).to_string()));
-                            pos = end;
+                            if rest.len() < pos + ulen {
+                                write_error_response("Truncated parameter payload in Bind", &mut out);
+                                return Ok(out);
+                            }
+                            match std::str::from_utf8(&rest[pos..pos + ulen]) {
+                                Ok(s) => params.push(Some(s.to_string())),
+                                Err(_) => {
+                                    write_error_response(
+                                        "Invalid UTF-8 text parameter value in Bind",
+                                        &mut out,
+                                    );
+                                    return Ok(out);
+                                }
+                            }
+                            pos += ulen;
                         }
                     }
                 }
@@ -384,29 +495,23 @@ impl PgWireSession {
             }
             b'E' => {
                 // Extended Query Protocol: Execute (`portal\0 max_rows:i32`)
-                if self.require_auth && !self.authenticated {
-                    write_error_response("authentication required before Execute", &mut out);
-                    return Ok(out);
-                }
-                let p_end = payload.iter().position(|&b| b == 0).unwrap_or(payload.len());
-                let portal_name = String::from_utf8_lossy(&payload[..p_end]).to_string();
-                let Some((stmt_name, params)) = self.portals.get(&portal_name).cloned() else {
-                    write_error_response(&format!("Portal '{}' does not exist", portal_name), &mut out);
-                    return Ok(out);
-                };
-                let Some(raw_sql) = self.prepared_stmts.get(&stmt_name).cloned() else {
-                    write_error_response(&format!("Prepared statement '{}' does not exist", stmt_name), &mut out);
-                    return Ok(out);
-                };
-                let sql = substitute_pg_params(&raw_sql, &params);
-                let exec = self.execute_scoped_sql(&sql);
-                match exec {
-                    Ok(rows) => {
-                        encode_result_set(&rows, &mut out);
-                        write_command_complete(&format!("SELECT {}", rows.len()), &mut out);
+                match self.resolve_execute_frame(frame) {
+                    Some(PgExecuteResolve::Ready { sql, bindings }) => {
+                        match self.execute_scoped_sql_with_bindings(&sql, bindings) {
+                            Ok(rows) => {
+                                encode_result_set(&rows, &mut out);
+                                write_command_complete(&format!("SELECT {}", rows.len()), &mut out);
+                            }
+                            Err(e) => {
+                                write_error_response(&e.to_string(), &mut out);
+                            }
+                        }
                     }
-                    Err(e) => {
-                        write_error_response(&e.to_string(), &mut out);
+                    Some(PgExecuteResolve::Error(msg)) => {
+                        write_error_response(&msg, &mut out);
+                    }
+                    None => {
+                        write_error_response("Malformed Execute frame", &mut out);
                     }
                 }
             }
@@ -444,19 +549,56 @@ impl PgWireSession {
         }
         Ok(out)
     }
-    fn execute_scoped_sql(&self, sql: &str) -> Result<Vec<Value>> {
+    fn execute_scoped_sql_with_bindings(
+        &self,
+        sql: &str,
+        bindings: Vec<(String, Value)>,
+    ) -> Result<Vec<Value>> {
         #[cfg(feature = "auth")]
         if let Some(ref auth) = self.auth {
             return self.db.query_scoped_with_auth(
                 &self.ns,
                 &self.database,
                 sql,
-                vec![],
+                bindings,
                 auth.clone(),
             );
         }
-        self.db.query_scoped(&self.ns, &self.database, sql, vec![])
+        self.db.query_scoped(&self.ns, &self.database, sql, bindings)
     }
+}
+
+/// Convert PG v3 text-format Bind parameters into native typed `NexusDb` `$1`, `$2`, ...
+/// parameter bindings — ZERO string interpolation!
+fn build_pg_typed_bindings(params: &[Option<String>]) -> Vec<(String, Value)> {
+    params
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let key = (i + 1).to_string();
+            let val = match p {
+                None => Value::Null,
+                Some(s) => {
+                    if let Ok(n) = s.parse::<i64>() {
+                        Value::Int(n)
+                    } else if let Ok(f) = s.parse::<f64>() {
+                        if f.is_finite() {
+                            Value::Float(f)
+                        } else {
+                            Value::String(s.clone())
+                        }
+                    } else if s == "true" {
+                        Value::Bool(true)
+                    } else if s == "false" {
+                        Value::Bool(false)
+                    } else {
+                        Value::String(s.clone())
+                    }
+                }
+            };
+            (key, val)
+        })
+        .collect()
 }
 
 fn pg_oid_for_value(v: Option<&Value>) -> i32 {
@@ -490,26 +632,6 @@ fn count_pg_placeholders(sql: &str) -> usize {
         }
     }
     max_idx
-}
-
-fn substitute_pg_params(sql: &str, params: &[Option<String>]) -> String {
-    let mut out = sql.to_string();
-    // Replace highest index first so `$10` isn't corrupted by `$1`.
-    for idx in (1..=params.len()).rev() {
-        let placeholder = format!("${}", idx);
-        let replacement = match &params[idx - 1] {
-            None => "NONE".to_string(),
-            Some(s) => {
-                if s.parse::<i64>().is_ok() || s.parse::<f64>().is_ok() || s == "true" || s == "false" {
-                    s.clone()
-                } else {
-                    format!("'{}'", s.replace('\'', "''"))
-                }
-            }
-        };
-        out = out.replace(&placeholder, &replacement);
-    }
-    out
 }
 
 fn write_startup_parameters(out: &mut Vec<u8>) {

@@ -1506,6 +1506,11 @@ pub struct MigrateCellRequest {
     /// Workstream 5: If true, attempt a real runtime checkpoint (CRIU / QMP `savevm`) before moving.
     #[serde(default)]
     pub prefer_checkpoint: bool,
+    /// IO-D2: If true, fail closed (`409` / `502`, `RecoveryMode::RecoveryFailed`) unless a real
+    /// checkpoint bundle is captured, persisted to CAS, replicated to the target node, and the
+    /// target backend declares `LifecycleOp::Recover` support. Never silently cold-restarts!
+    #[serde(default)]
+    pub require_checkpoint: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1520,11 +1525,16 @@ struct MeshCheckpointRequest {
     pub cell_id: String,
     pub replica_id: String,
     pub snapshot_name: String,
+    #[serde(default)]
+    pub artifact_cid: String,
 }
 
-/// Workstream 5: Internal node-authenticated checkpoint execution hook (`POST /mesh/v1/workloads/checkpoint`).
-/// Invokes the concrete backend's real checkpoint primitive (CRIU for Containers, QMP `savevm` for VMs)
-/// and fails closed honestly when the host driver lacks checkpoint support!
+/// Workstream 5 + IO-D2: Internal node-authenticated checkpoint execution hook
+/// (`POST /mesh/v1/workloads/checkpoint`).
+/// Invokes the concrete backend's real checkpoint primitive (CRIU for Containers, QMP `savevm`
+/// for VMs), packs ALL snapshot files from `ckpt_dir` + manifest into a BLAKE3-verified
+/// `NXCKPT01` bundle, and persists it into local `CasStore`.
+/// **Fail-closed:** If CAS persistence fails, returns `500` — NEVER fabricates an unpersisted CID!
 #[handler]
 pub async fn mesh_workload_checkpoint(req: &mut Request, depot: &mut Depot, res: &mut Response) {
     let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
@@ -1548,10 +1558,21 @@ pub async fn mesh_workload_checkpoint(req: &mut Request, depot: &mut Depot, res:
         }
     };
     let ckpt_dir = std::env::temp_dir().join(format!(
-        "nexus-ckpt-{}-{}-{}",
-        payload.cell_id, payload.replica_id, payload.snapshot_name
+        "nexus-ckpt-{}-{}-{}-{}",
+        payload.cell_id,
+        payload.replica_id,
+        payload.snapshot_name,
+        uuid::Uuid::new_v4().simple()
     ));
-    let _ = std::fs::create_dir_all(&ckpt_dir);
+    if let Err(e) = std::fs::create_dir_all(&ckpt_dir) {
+        res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+        res.render(Json(serde_json::json!({
+            "ok": false,
+            "error": format!("Failed creating checkpoint staging dir: {}", e),
+            "recovery_mode": crate::mesh::openraft_proto::RecoveryMode::RecoveryFailed,
+        })));
+        return;
+    }
     match st
         .execution
         .checkpoint_instance(
@@ -1564,23 +1585,58 @@ pub async fn mesh_workload_checkpoint(req: &mut Request, depot: &mut Depot, res:
         .await
     {
         Ok(outcome) => {
-            let manifest = serde_json::json!({
-                "cell_id": payload.cell_id,
-                "replica_id": payload.replica_id,
-                "host_node_id": st.node_id,
-                "outcome": outcome,
-                "captured_at_ms": now_ms(),
-            });
-            let raw = Bytes::from(serde_json::to_vec(&manifest).unwrap_or_default());
-            let ckpt_cid = st
-                .cas
-                .put_verified_blob(CHECKPOINT_CAS_BUCKET, "blobs/", raw.clone())
-                .await
-                .unwrap_or_else(|_| format!("blake3:{}", blake3::hash(&raw).to_hex()));
+            let base_manifest = crate::execution::CheckpointBundleManifest {
+                version: crate::execution::CHECKPOINT_BUNDLE_VERSION,
+                backend,
+                runtime_name: outcome.runtime_name.clone(),
+                checkpoint_kind: outcome.checkpoint_kind.clone(),
+                snapshot_name: outcome.snapshot_name.clone(),
+                cell_id: payload.cell_id.clone(),
+                replica_id: payload.replica_id.clone(),
+                host_node_id: st.node_id.clone(),
+                artifact_cid: payload.artifact_cid.clone(),
+                captured_at_ms: now_ms(),
+                live_state_captured: outcome.live_state_captured,
+                enforcement: outcome.enforcement,
+                files: Vec::new(),
+            };
+            let packed = crate::execution::pack_checkpoint_bundle(base_manifest, &ckpt_dir);
             let _ = std::fs::remove_dir_all(&ckpt_dir);
+            let (bundle_manifest, bundle_bytes) = match packed {
+                Ok(v) => v,
+                Err(e) => {
+                    res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+                    res.render(Json(serde_json::json!({
+                        "ok": false,
+                        "error": format!("Failed packing checkpoint bundle: {}", e),
+                        "recovery_mode": crate::mesh::openraft_proto::RecoveryMode::RecoveryFailed,
+                    })));
+                    return;
+                }
+            };
+            let bundle_size_bytes = bundle_bytes.len();
+            let ckpt_cid = match st
+                .cas
+                .put_verified_blob(CHECKPOINT_CAS_BUCKET, "blobs/", bundle_bytes)
+                .await
+            {
+                Ok(cid) => cid,
+                Err(e) => {
+                    res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+                    res.render(Json(serde_json::json!({
+                        "ok": false,
+                        "error": format!("Checkpoint CAS persistence failed closed (no fake CID): {}", e),
+                        "recovery_mode": crate::mesh::openraft_proto::RecoveryMode::RecoveryFailed,
+                    })));
+                    return;
+                }
+            };
             res.render(Json(serde_json::json!({
                 "ok": true,
                 "checkpoint_cid": ckpt_cid,
+                "bundle_size_bytes": bundle_size_bytes,
+                "bundle_file_count": bundle_manifest.files.len(),
+                "bundle_manifest": bundle_manifest,
                 "outcome": outcome,
                 "recovery_mode_on_restore": crate::mesh::openraft_proto::RecoveryMode::CheckpointRestored,
             })));
@@ -1601,6 +1657,152 @@ pub async fn mesh_workload_checkpoint(req: &mut Request, depot: &mut Depot, res:
             })));
         }
     }
+}
+
+/// IO-D2: `GET /mesh/v1/checkpoints/{cid}` — Node-authenticated zero-copy binary fetch of a
+/// verified `NXCKPT01` checkpoint bundle from local CAS.
+#[handler]
+pub async fn mesh_checkpoint_get(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    if authenticate_node_peer(req, &st, false, res).await.is_none() {
+        return;
+    }
+    let cid = req.param::<String>("cid").unwrap_or_default();
+    match st
+        .cas
+        .get_verified_blob(CHECKPOINT_CAS_BUCKET, "blobs/", &cid)
+        .await
+    {
+        Ok(bytes) => {
+            res.headers_mut().insert(
+                salvo::http::header::HeaderName::from_static("content-type"),
+                salvo::http::header::HeaderValue::from_static("application/octet-stream"),
+            );
+            res.write_body(bytes).ok();
+        }
+        Err(e) => {
+            res.status_code(StatusCode::NOT_FOUND);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+        }
+    }
+}
+
+/// IO-D2: `POST /mesh/v1/checkpoints/replicate` — Node-authenticated zero-copy binary persistence
+/// of a `NXCKPT01` checkpoint bundle into the target node's local CAS BEFORE `RescheduleWorkload`.
+#[handler]
+pub async fn mesh_checkpoint_replicate(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let st = depot.get_typed::<Arc<DaemonState>>().unwrap().clone();
+    let Some((_, raw_body)) = authenticate_node_peer(req, &st, false, res).await else {
+        return;
+    };
+    let expected_cid = req.query::<String>("expected_cid");
+    if raw_body.len() < 16 || &raw_body[0..8] != crate::execution::CHECKPOINT_BUNDLE_MAGIC {
+        res.status_code(StatusCode::BAD_REQUEST);
+        res.render(Json(serde_json::json!({
+            "error": "Invalid checkpoint bundle payload (missing NXCKPT01 magic)"
+        })));
+        return;
+    }
+    let body_bytes = Bytes::from(raw_body);
+    let actual_cid = format!("blake3:{}", blake3::hash(&body_bytes).to_hex());
+    if let Some(ref exp) = expected_cid {
+        if exp != &actual_cid {
+            res.status_code(StatusCode::CONFLICT);
+            res.render(Json(serde_json::json!({
+                "error": format!("Checkpoint CID mismatch: expected '{}', got '{}'", exp, actual_cid)
+            })));
+            return;
+        }
+    }
+    match st
+        .cas
+        .put_verified_blob(CHECKPOINT_CAS_BUCKET, "blobs/", body_bytes)
+        .await
+    {
+        Ok(cid) => res.render(Json(serde_json::json!({
+            "ok": true,
+            "checkpoint_cid": cid,
+            "node_id": st.node_id,
+        }))),
+        Err(e) => {
+            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+            res.render(Json(serde_json::json!({ "error": e.to_string() })));
+        }
+    }
+}
+
+async fn replicate_checkpoint_bundle_to_target(
+    st: &Arc<DaemonState>,
+    source_node_id: &str,
+    target_api_addr: &str,
+    checkpoint_cid: &str,
+) -> Result<()> {
+    let bundle_bytes = if source_node_id == st.node_id {
+        st.cas
+            .get_verified_blob(CHECKPOINT_CAS_BUCKET, "blobs/", checkpoint_cid)
+            .await?
+    } else {
+        let src_entry = st.find_node_by_id(source_node_id).ok_or_else(|| {
+            anyhow::anyhow!("Checkpoint source node '{}' not found", source_node_id)
+        })?;
+        let src_url = st.peer_api_url(&src_entry.api_addr);
+        let get_path = format!("/mesh/v1/checkpoints/{}", checkpoint_cid);
+        let (code, _, raw) = client::daemon_api_bytes_signed_tls(
+            "GET",
+            &src_url,
+            &get_path,
+            None,
+            &[],
+            &[],
+            &st.current_node_key_id(),
+            &st.current_privkey(),
+            st.tls_client.as_ref(),
+        )
+        .await?;
+        if code != 200 {
+            anyhow::bail!(
+                "Failed fetching checkpoint '{}' from source '{}': HTTP {}",
+                checkpoint_cid,
+                source_node_id,
+                code
+            );
+        }
+        let actual_cid = format!("blake3:{}", blake3::hash(&raw).to_hex());
+        if actual_cid != checkpoint_cid {
+            anyhow::bail!(
+                "Fetched checkpoint digest mismatch: expected {}, got {}",
+                checkpoint_cid,
+                actual_cid
+            );
+        }
+        raw
+    };
+
+    let target_url = st.peer_api_url(target_api_addr);
+    let rep_path = format!(
+        "/mesh/v1/checkpoints/replicate?expected_cid={}",
+        checkpoint_cid
+    );
+    let (rep_code, _, rep_body) = client::daemon_api_bytes_signed_tls(
+        "POST",
+        &target_url,
+        &rep_path,
+        Some("application/octet-stream"),
+        &bundle_bytes,
+        &[],
+        &st.current_node_key_id(),
+        &st.current_privkey(),
+        st.tls_client.as_ref(),
+    )
+    .await?;
+    if rep_code != 200 {
+        anyhow::bail!(
+            "Target checkpoint replication failed (HTTP {}): {}",
+            rep_code,
+            String::from_utf8_lossy(&rep_body)
+        );
+    }
+    Ok(())
 }
 
 /// Workstream 5: `POST /api/v1/deployments/{cell_id}/{replica_id}/checkpoint` (and `/api/v1/cells/.../checkpoint`).
@@ -1664,6 +1866,7 @@ pub async fn api_checkpoint_cell(req: &mut Request, depot: &mut Depot, res: &mut
         "cell_id": dep.cell_id,
         "replica_id": dep.replica_id,
         "snapshot_name": snapshot_name,
+        "artifact_cid": dep.artifact_cid,
     });
     match client::daemon_api_json_signed_tls(
         "POST",
@@ -1855,20 +2058,45 @@ pub async fn api_migrate_cell(req: &mut Request, depot: &mut Depot, res: &mut Re
         return;
     }
 
-    // Attempt real runtime checkpoint when `prefer_checkpoint` is requested!
+    // IO-D2: Attempt real runtime checkpoint + CAS persistence + target replication ONLY when
+    // requested (`prefer_checkpoint` or `require_checkpoint`), and ONLY declare
+    // `CheckpointRestored` when target backend supports `LifecycleOp::Recover` and bundle
+    // replication succeeds BEFORE committing `RescheduleWorkload`!
     let mut recovery_mode =
         crate::mesh::openraft_proto::RecoveryMode::ColdRedeployedFromArtifact;
     let mut checkpoint_cid: Option<String> = None;
-    if payload.prefer_checkpoint {
-        if let Some(src_entry) = st.find_node_by_id(&dep.target_node_id) {
+    let mut checkpoint_fallback_reason: Option<String> = None;
+    let target_supports_recover = dst_desc.as_ref().is_some_and(|d| {
+        d.supported_ops
+            .contains(&crate::execution::LifecycleOp::Recover)
+    });
+    if payload.prefer_checkpoint || payload.require_checkpoint {
+        if !target_supports_recover {
+            let msg = format!(
+                "Target host '{}' backend {:?} does not support checkpoint restore (LifecycleOp::Recover)",
+                target_entry.node_id, backend
+            );
+            if payload.require_checkpoint {
+                res.status_code(StatusCode::CONFLICT);
+                res.render(Json(serde_json::json!({
+                    "ok": false,
+                    "error": msg,
+                    "recovery_mode": crate::mesh::openraft_proto::RecoveryMode::RecoveryFailed,
+                    "recovery_mode_available": crate::mesh::openraft_proto::RecoveryMode::ColdRedeployedFromArtifact,
+                })));
+                return;
+            }
+            checkpoint_fallback_reason = Some(msg);
+        } else if let Some(src_entry) = st.find_node_by_id(&dep.target_node_id) {
             let src_url = st.peer_api_url(&src_entry.api_addr);
             let ckpt_body = serde_json::json!({
                 "backend": dep.backend_tag,
                 "cell_id": dep.cell_id,
                 "replica_id": dep.replica_id,
                 "snapshot_name": format!("mig-e{}-{}", dep.fencing_epoch, now_ms()),
+                "artifact_cid": dep.artifact_cid,
             });
-            if let Ok((200, ckpt_json)) = client::daemon_api_json_signed_tls(
+            match client::daemon_api_json_signed_tls(
                 "POST",
                 &src_url,
                 "/mesh/v1/workloads/checkpoint",
@@ -1879,10 +2107,78 @@ pub async fn api_migrate_cell(req: &mut Request, depot: &mut Depot, res: &mut Re
             )
             .await
             {
-                if ckpt_json["ok"] == true {
-                    checkpoint_cid = ckpt_json["checkpoint_cid"].as_str().map(|s| s.to_string());
-                    recovery_mode =
-                        crate::mesh::openraft_proto::RecoveryMode::CheckpointRestored;
+                Ok((200, ckpt_json)) if ckpt_json["ok"] == true => {
+                    if let Some(cid) = ckpt_json["checkpoint_cid"].as_str() {
+                        match replicate_checkpoint_bundle_to_target(
+                            &st,
+                            &dep.target_node_id,
+                            &target_entry.api_addr,
+                            cid,
+                        )
+                        .await
+                        {
+                            Ok(()) => {
+                                checkpoint_cid = Some(cid.to_string());
+                                recovery_mode =
+                                    crate::mesh::openraft_proto::RecoveryMode::CheckpointRestored;
+                            }
+                            Err(e) => {
+                                let msg = format!(
+                                    "Checkpoint bundle '{}' replication to '{}' failed: {}",
+                                    cid, target_entry.node_id, e
+                                );
+                                if payload.require_checkpoint {
+                                    res.status_code(StatusCode::BAD_GATEWAY);
+                                    res.render(Json(serde_json::json!({
+                                        "ok": false,
+                                        "error": msg,
+                                        "recovery_mode": crate::mesh::openraft_proto::RecoveryMode::RecoveryFailed,
+                                    })));
+                                    return;
+                                }
+                                checkpoint_fallback_reason = Some(msg);
+                            }
+                        }
+                    } else if payload.require_checkpoint {
+                        res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+                        res.render(Json(serde_json::json!({
+                            "ok": false,
+                            "error": "Source checkpoint returned ok=true without checkpoint_cid",
+                            "recovery_mode": crate::mesh::openraft_proto::RecoveryMode::RecoveryFailed,
+                        })));
+                        return;
+                    }
+                }
+                Ok((code, ckpt_json)) => {
+                    let msg = format!(
+                        "Source checkpoint failed (HTTP {}): {}",
+                        code,
+                        ckpt_json["error"].as_str().unwrap_or("unsupported")
+                    );
+                    if payload.require_checkpoint {
+                        res.status_code(StatusCode::CONFLICT);
+                        res.render(Json(serde_json::json!({
+                            "ok": false,
+                            "error": msg,
+                            "recovery_mode": crate::mesh::openraft_proto::RecoveryMode::RecoveryFailed,
+                            "recovery_mode_available": crate::mesh::openraft_proto::RecoveryMode::ColdRedeployedFromArtifact,
+                        })));
+                        return;
+                    }
+                    checkpoint_fallback_reason = Some(msg);
+                }
+                Err(e) => {
+                    let msg = format!("Source checkpoint RPC failed: {}", e);
+                    if payload.require_checkpoint {
+                        res.status_code(StatusCode::BAD_GATEWAY);
+                        res.render(Json(serde_json::json!({
+                            "ok": false,
+                            "error": msg,
+                            "recovery_mode": crate::mesh::openraft_proto::RecoveryMode::RecoveryFailed,
+                        })));
+                        return;
+                    }
+                    checkpoint_fallback_reason = Some(msg);
                 }
             }
         }
@@ -2057,6 +2353,7 @@ pub async fn api_migrate_cell(req: &mut Request, depot: &mut Depot, res: &mut Re
         "recovery_mode": recovery_mode,
         "artifact_recovered_from_cas": true,
         "checkpoint_cid": checkpoint_cid,
+        "checkpoint_fallback_reason": checkpoint_fallback_reason,
         "source_enforcement": src_desc.as_ref().map(|d| d.enforcement),
         "target_enforcement": dst_desc.as_ref().map(|d| d.enforcement),
         "old_instance_terminated": old_terminated

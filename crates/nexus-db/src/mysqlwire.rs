@@ -18,6 +18,22 @@ const CLIENT_SECURE_CONNECTION: u32 = 0x0000_8000;
 const CLIENT_PLUGIN_AUTH: u32 = 0x0008_0000;
 const CLIENT_CONNECT_WITH_DB: u32 = 0x0000_0008;
 
+/// Resolution result for a MySQL v10 `COM_STMT_EXECUTE (0x17)` packet so a clustered daemon
+/// can execute prepared statements with typed parameter bindings through sharded/replicated
+/// `NexusDb` paths instead of falling back to local unreplicated execution or string interpolation.
+#[derive(Debug, Clone)]
+pub enum MySqlStmtExecuteResolve {
+    Ready {
+        sql: String,
+        bindings: Vec<(String, Value)>,
+    },
+    Error {
+        code: u16,
+        sql_state: &'static str,
+        msg: String,
+    },
+}
+
 /// Stateful MySQL v10 wire-protocol session backed by `NexusDb` with RBAC enforcement.
 pub struct MySqlWireSession {
     db: NexusDb,
@@ -162,6 +178,175 @@ impl MySqlWireSession {
         encode_err_packet(seq.wrapping_add(1), code, sql_state, msg)
     }
 
+    /// Handle standard MySQL client driver bootstrap queries (`SET NAMES`, `@@VERSION_COMMENT`,
+    /// `SELECT DATABASE()`) consistently across embedded and clustered daemon sessions.
+    pub fn try_handle_driver_bootstrap_query(&self, seq: u8, sql: &str) -> Option<Vec<u8>> {
+        let next_seq = seq.wrapping_add(1);
+        let upper = sql.trim().to_ascii_uppercase();
+        if upper.starts_with("SET NAMES")
+            || upper.starts_with("SET CHARACTER SET")
+            || upper.starts_with("SET SESSION")
+        {
+            return Some(encode_ok_packet(next_seq, 0));
+        }
+        if upper.contains("@@VERSION_COMMENT") {
+            let mut row = std::collections::BTreeMap::new();
+            row.insert(
+                "@@version_comment".to_string(),
+                Value::String("NexusDb Multi-Model Engine".to_string()),
+            );
+            return Some(encode_resultset(next_seq, &[Value::Object(row)]));
+        }
+        if upper == "SELECT DATABASE()" || upper == "SELECT DATABASE();" {
+            let mut row = std::collections::BTreeMap::new();
+            row.insert("DATABASE()".to_string(), Value::String(self.database.clone()));
+            return Some(encode_resultset(next_seq, &[Value::Object(row)]));
+        }
+        None
+    }
+
+    /// Resolve a MySQL v10 `COM_STMT_EXECUTE (0x17)` packet into `(sql, typed_bindings)` with
+    /// zero string interpolation. Rejects unsupported MySQL binary parameter types explicitly.
+    pub fn resolve_stmt_execute(&self, payload: &[u8]) -> Option<MySqlStmtExecuteResolve> {
+        if payload.first().copied() != Some(0x17) {
+            return None;
+        }
+        if self.require_auth && !self.authenticated {
+            return Some(MySqlStmtExecuteResolve::Error {
+                code: 1045,
+                sql_state: "28000",
+                msg: "Authentication required".to_string(),
+            });
+        }
+        if payload.len() < 10 {
+            return Some(MySqlStmtExecuteResolve::Error {
+                code: 1243,
+                sql_state: "HY000",
+                msg: "Truncated COM_STMT_EXECUTE".to_string(),
+            });
+        }
+        let stmt_id = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]);
+        let Some((rewritten_sql, param_count)) = self.prepared_stmts.get(&stmt_id) else {
+            return Some(MySqlStmtExecuteResolve::Error {
+                code: 1243,
+                sql_state: "HY000",
+                msg: "Unknown prepared statement handler".to_string(),
+            });
+        };
+        let param_count = *param_count;
+        let mut bindings = Vec::with_capacity(param_count);
+        if param_count > 0 {
+            let bitmap_len = (param_count + 7) / 8;
+            let mut pos = 10;
+            if payload.len() < pos + bitmap_len + 1 {
+                return Some(MySqlStmtExecuteResolve::Error {
+                    code: 1210,
+                    sql_state: "HY000",
+                    msg: "Truncated COM_STMT_EXECUTE parameter header".to_string(),
+                });
+            }
+            let null_bitmap = &payload[pos..pos + bitmap_len];
+            pos += bitmap_len;
+            let mut types = vec![0xFDu8; param_count];
+            if payload[pos] == 1 {
+                pos += 1;
+                if payload.len() < pos + param_count * 2 {
+                    return Some(MySqlStmtExecuteResolve::Error {
+                        code: 1210,
+                        sql_state: "HY000",
+                        msg: "Truncated COM_STMT_EXECUTE parameter type descriptors".to_string(),
+                    });
+                }
+                for t in types.iter_mut() {
+                    *t = payload[pos];
+                    pos += 2;
+                }
+            } else {
+                pos += 1;
+            }
+            for i in 0..param_count {
+                let pname = format!("p{}", i + 1);
+                let is_null = null_bitmap
+                    .get(i / 8)
+                    .map(|b| (b & (1 << (i % 8))) != 0)
+                    .unwrap_or(false);
+                if is_null {
+                    bindings.push((pname, Value::Null));
+                    continue;
+                }
+                let val = match types[i] {
+                    0x01 if pos + 1 <= payload.len() => {
+                        let v = payload[pos] as i8 as i64;
+                        pos += 1;
+                        Value::Int(v)
+                    }
+                    0x02 if pos + 2 <= payload.len() => {
+                        let v = i16::from_le_bytes(payload[pos..pos + 2].try_into().unwrap()) as i64;
+                        pos += 2;
+                        Value::Int(v)
+                    }
+                    0x03 if pos + 4 <= payload.len() => {
+                        let v = i32::from_le_bytes(payload[pos..pos + 4].try_into().unwrap()) as i64;
+                        pos += 4;
+                        Value::Int(v)
+                    }
+                    0x08 if pos + 8 <= payload.len() => {
+                        let v = i64::from_le_bytes(payload[pos..pos + 8].try_into().unwrap());
+                        pos += 8;
+                        Value::Int(v)
+                    }
+                    0x04 if pos + 4 <= payload.len() => {
+                        let v = f32::from_le_bytes(payload[pos..pos + 4].try_into().unwrap()) as f64;
+                        pos += 4;
+                        Value::Float(v)
+                    }
+                    0x05 if pos + 8 <= payload.len() => {
+                        let v = f64::from_le_bytes(payload[pos..pos + 8].try_into().unwrap());
+                        pos += 8;
+                        Value::Float(v)
+                    }
+                    0x0F | 0xFC | 0xFD | 0xFE => {
+                        let Some((slen, consumed)) = decode_lenenc_int(&payload[pos..]) else {
+                            return Some(MySqlStmtExecuteResolve::Error {
+                                code: 1210,
+                                sql_state: "HY000",
+                                msg: format!("Malformed length-encoded string at param {}", i + 1),
+                            });
+                        };
+                        pos += consumed;
+                        let end = pos.saturating_add(slen as usize);
+                        if end > payload.len() {
+                            return Some(MySqlStmtExecuteResolve::Error {
+                                code: 1210,
+                                sql_state: "HY000",
+                                msg: format!("Truncated string value at param {}", i + 1),
+                            });
+                        }
+                        let s = String::from_utf8_lossy(&payload[pos..end]).to_string();
+                        pos = end;
+                        Value::String(s)
+                    }
+                    other => {
+                        return Some(MySqlStmtExecuteResolve::Error {
+                            code: 1210,
+                            sql_state: "HY000",
+                            msg: format!(
+                                "Unsupported MySQL binary parameter type 0x{:02x} at param {}",
+                                other,
+                                i + 1
+                            ),
+                        });
+                    }
+                };
+                bindings.push((pname, val));
+            }
+        }
+        Some(MySqlStmtExecuteResolve::Ready {
+            sql: rewritten_sql.clone(),
+            bindings,
+        })
+    }
+
     /// Handle a client `HandshakeResponse41` packet and authenticate against `nexus-db`.
     pub fn handle_handshake_response(&mut self, seq: u8, payload: &[u8]) -> Result<Vec<u8>> {
         if payload.len() < 32 {
@@ -204,7 +389,7 @@ impl MySqlWireSession {
             String::new()
         };
 
-        // Optional database name
+        // Optional database name (supports `ns/db` for targeting sharded namespaces!)
         if (client_flags & CLIENT_CONNECT_WITH_DB) != 0 && pos < payload.len() {
             let db_end = payload[pos..]
                 .iter()
@@ -213,7 +398,16 @@ impl MySqlWireSession {
                 .unwrap_or(payload.len());
             let db_name = String::from_utf8_lossy(&payload[pos..db_end]).to_string();
             if !db_name.is_empty() {
-                self.database = db_name;
+                if let Some((ns_part, db_part)) = db_name.split_once('/') {
+                    if !ns_part.is_empty() && !db_part.is_empty() {
+                        self.ns = ns_part.to_string();
+                        self.database = db_part.to_string();
+                    } else {
+                        self.database = db_name;
+                    }
+                } else {
+                    self.database = db_name;
+                }
             }
         }
 
@@ -294,22 +488,10 @@ impl MySqlWireSession {
                     ));
                 }
                 let sql = String::from_utf8_lossy(&payload[1..]).trim().to_string();
-                let upper = sql.to_ascii_uppercase();
-                // Standard MySQL client driver bootstrap queries (`mysql` CLI, mysql2, PyMySQL, mysql_async)
-                if upper.starts_with("SET NAMES") || upper.starts_with("SET CHARACTER SET") || upper.starts_with("SET SESSION") {
-                    return Ok((false, encode_ok_packet(next_seq, 0)));
+                if let Some(reply) = self.try_handle_driver_bootstrap_query(seq, &sql) {
+                    return Ok((false, reply));
                 }
-                if upper.contains("@@VERSION_COMMENT") {
-                    let mut row = std::collections::BTreeMap::new();
-                    row.insert("@@version_comment".to_string(), Value::String("NexusDb Multi-Model Engine".to_string()));
-                    return Ok((false, encode_resultset(next_seq, &[Value::Object(row)])));
-                }
-                if upper == "SELECT DATABASE()" || upper == "SELECT DATABASE();" {
-                    let mut row = std::collections::BTreeMap::new();
-                    row.insert("DATABASE()".to_string(), Value::String(self.database.clone()));
-                    return Ok((false, encode_resultset(next_seq, &[Value::Object(row)])));
-                }
-                let exec = self.execute_scoped_sql(&sql);
+                let exec = self.execute_scoped_sql_with_bindings(&sql, vec![]);
                 match exec {
                     Ok(rows) => Ok((false, encode_resultset(next_seq, &rows))),
                     Err(e) => Ok((false, encode_err_packet(next_seq, 1064, "42000", &e.to_string()))),
@@ -320,11 +502,11 @@ impl MySqlWireSession {
                 if self.require_auth && !self.authenticated {
                     return Ok((false, encode_err_packet(next_seq, 1045, "28000", "Authentication required")));
                 }
-                let sql = String::from_utf8_lossy(&payload[1..]).trim().to_string();
-                let param_count = sql.bytes().filter(|&b| b == b'?').count();
+                let raw_sql = String::from_utf8_lossy(&payload[1..]).trim().to_string();
+                let (rewritten_sql, param_count) = rewrite_mysql_qmark_placeholders(&raw_sql);
                 let stmt_id = self.next_stmt_id;
                 self.next_stmt_id = self.next_stmt_id.wrapping_add(1).max(1);
-                self.prepared_stmts.insert(stmt_id, (sql, param_count));
+                self.prepared_stmts.insert(stmt_id, (rewritten_sql, param_count));
 
                 let mut out = Vec::new();
                 let mut ok = Vec::with_capacity(12);
@@ -346,78 +528,25 @@ impl MySqlWireSession {
                 Ok((false, out))
             }
             0x17 => {
-                // COM_STMT_EXECUTE (`[0x17][stmt_id:u32 LE][flags:u8][iter:u32 LE][null_bitmap][new_params_bound][types][values]`)
-                if self.require_auth && !self.authenticated {
-                    return Ok((false, encode_err_packet(next_seq, 1045, "28000", "Authentication required")));
-                }
-                if payload.len() < 10 {
-                    return Ok((false, encode_err_packet(next_seq, 1243, "HY000", "Truncated COM_STMT_EXECUTE")));
-                }
-                let stmt_id = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]);
-                let Some((template_sql, param_count)) = self.prepared_stmts.get(&stmt_id).cloned() else {
-                    return Ok((false, encode_err_packet(next_seq, 1243, "HY000", "Unknown prepared statement handler")));
-                };
-                let mut params = Vec::with_capacity(param_count);
-                if param_count > 0 {
-                    let bitmap_len = (param_count + 7) / 8;
-                    let mut pos = 10;
-                    let null_bitmap = payload.get(pos..pos + bitmap_len).unwrap_or(&[]);
-                    pos += bitmap_len;
-                    let mut types = vec![0xFDu8; param_count];
-                    if payload.get(pos).copied() == Some(1) {
-                        pos += 1;
-                        for t in types.iter_mut() {
-                            if pos + 2 <= payload.len() {
-                                *t = payload[pos];
-                                pos += 2;
-                            }
-                        }
-                    } else if pos < payload.len() {
-                        pos += 1;
-                    }
-                    for i in 0..param_count {
-                        let is_null = null_bitmap
-                            .get(i / 8)
-                            .map(|b| (b & (1 << (i % 8))) != 0)
-                            .unwrap_or(false);
-                        if is_null {
-                            params.push("NONE".to_string());
-                            continue;
-                        }
-                        match types[i] {
-                            0x08 if pos + 8 <= payload.len() => {
-                                let v = i64::from_le_bytes(payload[pos..pos + 8].try_into().unwrap());
-                                pos += 8;
-                                params.push(v.to_string());
-                            }
-                            0x03 if pos + 4 <= payload.len() => {
-                                let v = i32::from_le_bytes(payload[pos..pos + 4].try_into().unwrap());
-                                pos += 4;
-                                params.push(v.to_string());
-                            }
-                            _ => {
-                                if let Some((slen, consumed)) = decode_lenenc_int(&payload[pos..]) {
-                                    pos += consumed;
-                                    let end = (pos + slen as usize).min(payload.len());
-                                    let s = String::from_utf8_lossy(&payload[pos..end]).to_string();
-                                    pos = end;
-                                    params.push(format!("'{}'", s.replace('\'', "''")));
-                                } else {
-                                    params.push("NONE".to_string());
-                                }
+                // COM_STMT_EXECUTE
+                match self.resolve_stmt_execute(payload) {
+                    Some(MySqlStmtExecuteResolve::Ready { sql, bindings }) => {
+                        match self.execute_scoped_sql_with_bindings(&sql, bindings) {
+                            Ok(rows) => Ok((false, encode_resultset(next_seq, &rows))),
+                            Err(e) => {
+                                Ok((false, encode_err_packet(next_seq, 1064, "42000", &e.to_string())))
                             }
                         }
                     }
-                }
-                let mut sql = template_sql;
-                for p in params {
-                    if let Some(qpos) = sql.find('?') {
-                        sql.replace_range(qpos..qpos + 1, &p);
-                    }
-                }
-                match self.execute_scoped_sql(&sql) {
-                    Ok(rows) => Ok((false, encode_resultset(next_seq, &rows))),
-                    Err(e) => Ok((false, encode_err_packet(next_seq, 1064, "42000", &e.to_string()))),
+                    Some(MySqlStmtExecuteResolve::Error {
+                        code,
+                        sql_state,
+                        msg,
+                    }) => Ok((false, encode_err_packet(next_seq, code, sql_state, &msg))),
+                    None => Ok((
+                        false,
+                        encode_err_packet(next_seq, 1243, "HY000", "Malformed COM_STMT_EXECUTE"),
+                    )),
                 }
             }
             0x19 => {
@@ -440,19 +569,82 @@ impl MySqlWireSession {
         }
     }
 
-    fn execute_scoped_sql(&self, sql: &str) -> Result<Vec<Value>> {
+    fn execute_scoped_sql_with_bindings(
+        &self,
+        sql: &str,
+        bindings: Vec<(String, Value)>,
+    ) -> Result<Vec<Value>> {
         #[cfg(feature = "auth")]
         if let Some(ref auth) = self.auth {
             return self.db.query_scoped_with_auth(
                 &self.ns,
                 &self.database,
                 sql,
-                vec![],
+                bindings,
                 auth.clone(),
             );
         }
-        self.db.query_scoped(&self.ns, &self.database, sql, vec![])
+        self.db.query_scoped(&self.ns, &self.database, sql, bindings)
     }
+}
+
+/// Rewrite unquoted MySQL `?` placeholders into canonical `$p1`, `$p2`, ... SurrealQL parameter
+/// references while preserving `?` characters inside string literals, quoted identifiers, and comments.
+fn rewrite_mysql_qmark_placeholders(sql: &str) -> (String, usize) {
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len() + 16);
+    let mut i = 0usize;
+    let mut count = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' || b == b'"' || b == b'`' {
+            let quote = b;
+            out.push(quote as char);
+            i += 1;
+            while i < bytes.len() {
+                let c = bytes[i];
+                out.push(c as char);
+                i += 1;
+                if c == b'\\' && i < bytes.len() {
+                    out.push(bytes[i] as char);
+                    i += 1;
+                } else if c == quote {
+                    if i < bytes.len() && bytes[i] == quote {
+                        out.push(bytes[i] as char);
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        } else if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                out.push(bytes[i] as char);
+                i += 1;
+            }
+        } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            out.push_str("/*");
+            i += 2;
+            while i < bytes.len() {
+                if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    out.push_str("*/");
+                    i += 2;
+                    break;
+                }
+                out.push(bytes[i] as char);
+                i += 1;
+            }
+        } else if b == b'?' {
+            count += 1;
+            out.push_str(&format!("$p{}", count));
+            i += 1;
+        } else {
+            let ch = sql[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    (out, count)
 }
 
 fn decode_lenenc_int(buf: &[u8]) -> Option<(u64, usize)> {

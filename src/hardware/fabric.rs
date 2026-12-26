@@ -574,6 +574,63 @@ impl LocalDeviceSessionManager {
         Ok(())
     }
 
+    /// Attempt to open & attach a real OS physical driver via `open_physical_driver_for_device`.
+    /// Only eagerly allocates a local session + SHM arena ring when a real physical driver
+    /// actually opens (avoiding wasted SHM rings for idle leases without OS drivers; those lazily
+    /// allocate on first `push_frame` or explicit `attach_physical_driver`).
+    pub fn open_session_with_physical_driver(
+        &self,
+        lease_id: &str,
+        device_id: &str,
+        fencing_epoch: u64,
+    ) -> Result<crate::hardware::drivers::PhysicalDriverAttachOutcome, String> {
+        if let Some(existing_name) = self.physical_driver_name(lease_id) {
+            return Ok(crate::hardware::drivers::PhysicalDriverAttachOutcome::Attached {
+                driver_name: existing_name.to_string(),
+            });
+        }
+        match crate::hardware::drivers::open_physical_driver_for_device(device_id) {
+            Ok(drv) => {
+                let dname = drv.driver_name().to_string();
+                self.attach_physical_driver(lease_id, device_id, fencing_epoch, drv)?;
+                Ok(crate::hardware::drivers::PhysicalDriverAttachOutcome::Attached {
+                    driver_name: dname,
+                })
+            }
+            Err(outcome) => Ok(outcome),
+        }
+    }
+
+    /// Returns `true` if a real physical driver is currently attached to this lease session.
+    pub fn has_physical_driver(&self, lease_id: &str) -> bool {
+        self.sessions
+            .read()
+            .ok()
+            .and_then(|m| m.get(lease_id).map(|s| s.physical_driver.is_some()))
+            .unwrap_or(false)
+    }
+
+    /// Returns the attached physical driver name (if any) for observability.
+    pub fn physical_driver_name(&self, lease_id: &str) -> Option<&'static str> {
+        self.sessions
+            .read()
+            .ok()
+            .and_then(|m| {
+                m.get(lease_id)
+                    .and_then(|s| s.physical_driver.as_ref().map(|d| d.driver_name()))
+            })
+    }
+
+    /// Inspect `(tx_fenced, last_tx_failure)` for an active lease session.
+    pub fn session_tx_fault_status(
+        &self,
+        lease_id: &str,
+    ) -> Option<(bool, Option<TxFailureRecord>)> {
+        let map = self.sessions.read().ok()?;
+        let s = map.get(lease_id)?;
+        Some((s.tx_fenced, s.last_tx_failure.clone()))
+    }
+
     /// Inspect the active TX ring transport mode (`SharedMemory` vs `PortableCopy`) and OS `shm_name`.
     pub fn session_transport_info(&self, lease_id: &str) -> Option<(TransportMode, Option<String>)> {
         let map = self.sessions.read().ok()?;
